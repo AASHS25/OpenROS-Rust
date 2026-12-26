@@ -391,6 +391,10 @@ pub const MENUS: &[MenuSpec] = &[
             "local-as",
             "remote-as",
             "remote-address",
+            "router-id",
+            "input-filter",
+            "output-filter",
+            "use-bfd",
             "disabled",
         ],
         verbs: &[
@@ -399,22 +403,67 @@ pub const MENUS: &[MenuSpec] = &[
         description: "BGP peering connections (FRR bgpd)",
     },
     MenuSpec {
+        path: "routing/ospf/instance",
+        singleton: false,
+        columns: &["name", "router-id", "redistribute-static", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "OSPF routing instances (FRR ospfd)",
+    },
+    MenuSpec {
         path: "routing/ospf/area",
         singleton: false,
-        columns: &["name", "area-id", "disabled"],
+        columns: &["name", "area-id", "instance", "disabled"],
         verbs: &[
             "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
         ],
         description: "OSPF areas (FRR ospfd)",
     },
     MenuSpec {
+        path: "routing/ospf/interface-template",
+        singleton: false,
+        columns: &["area", "networks", "interfaces", "passive", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "OSPF interface templates (FRR ospfd)",
+    },
+    MenuSpec {
         path: "routing/filter/rule",
         singleton: false,
-        columns: &["chain", "prefix", "action", "disabled"],
+        columns: &["chain", "prefix", "action", "local-pref", "disabled"],
         verbs: &[
             "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
         ],
         description: "Routing filter chains (FRR route-map)",
+    },
+    MenuSpec {
+        path: "routing/bfd/configuration",
+        singleton: false,
+        columns: &["interfaces", "min-tx", "min-rx", "multiplier", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "Bidirectional Forwarding Detection (FRR bfdd)",
+    },
+    MenuSpec {
+        path: "routing/table",
+        singleton: false,
+        columns: &["name", "fib", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "Policy routing tables",
+    },
+    MenuSpec {
+        path: "mpls/ldp",
+        singleton: false,
+        columns: &["lsr-id", "transport-addresses", "interfaces", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "MPLS Label Distribution Protocol (FRR ldpd)",
     },
     MenuSpec {
         path: "interface/wireguard",
@@ -443,11 +492,82 @@ pub const MENUS: &[MenuSpec] = &[
     MenuSpec {
         path: "ip/ipsec/peer",
         singleton: false,
-        columns: &["name", "address", "profile", "exchange-mode", "disabled"],
+        columns: &[
+            "name",
+            "address",
+            "local-address",
+            "profile",
+            "exchange-mode",
+            "disabled",
+        ],
         verbs: &[
             "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
         ],
         description: "IPsec peers (strongSwan/swanctl)",
+    },
+    MenuSpec {
+        path: "ip/ipsec/identity",
+        singleton: false,
+        columns: &["peer", "auth-method", "secret", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "IPsec peer identities & PSK secrets (strongSwan)",
+    },
+    MenuSpec {
+        path: "ip/ipsec/policy",
+        singleton: false,
+        columns: &["peer", "src-address", "dst-address", "proposal", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "IPsec traffic selector policies (strongSwan)",
+    },
+    MenuSpec {
+        path: "ip/ipsec/profile",
+        singleton: false,
+        columns: &["name", "enc-algorithm", "hash-algorithm", "dh-group"],
+        verbs: &["print", "add", "set", "remove", "find", "export"],
+        description: "IPsec IKEv2 security profiles",
+    },
+    MenuSpec {
+        path: "ip/ipsec/proposal",
+        singleton: false,
+        columns: &["name", "enc-algorithms", "auth-algorithms", "pfs-group"],
+        verbs: &["print", "add", "set", "remove", "find", "export"],
+        description: "IPsec ESP phase-2 proposals",
+    },
+    MenuSpec {
+        path: "interface/pppoe-client",
+        singleton: false,
+        columns: &[
+            "name",
+            "interface",
+            "user",
+            "add-default-route",
+            "use-peer-dns",
+            "disabled",
+        ],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "PPPoE WAN client interfaces (pppd + rp-pppoe)",
+    },
+    MenuSpec {
+        path: "ppp/secret",
+        singleton: false,
+        columns: &["name", "service", "local-address", "remote-address", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "PPP / PPPoE / L2TP user secrets",
+    },
+    MenuSpec {
+        path: "ppp/profile",
+        singleton: false,
+        columns: &["name", "local-address", "remote-address", "dns-server"],
+        verbs: &["print", "add", "set", "remove", "find", "export"],
+        description: "PPP connection profiles",
     },
     MenuSpec {
         path: "ip/service",

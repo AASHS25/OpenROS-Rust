@@ -639,6 +639,67 @@ pub fn run_unified_daemon(
             });
         }
 
+        // 7d. Live `/tool/traffic-monitor` background threshold watcher (`openros_ebpf::TrafficMonitor`)
+        {
+            let eng = Arc::clone(&shared.engine);
+            tokio::spawn(async move {
+                let mut prev_bytes: BTreeMap<String, u64> = BTreeMap::new();
+                let mut monitors: BTreeMap<String, openros_ebpf::TrafficMonitor> = BTreeMap::new();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let rows = {
+                        let g = eng.lock().expect("engine mutex poisoned");
+                        g.backend().list_generic("tool/traffic-monitor")
+                    };
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    for r in rows {
+                        if r.get("disabled").map(String::as_str) == Some("yes") {
+                            continue;
+                        }
+                        let (Some(name), Some(iface)) = (r.get("name"), r.get("interface")) else {
+                            continue;
+                        };
+                        let thr: u64 = r
+                            .get("threshold")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(1_000_000);
+                        let trig = if r.get("trigger").map(String::as_str) == Some("below") {
+                            openros_ebpf::TriggerMode::Below
+                        } else {
+                            openros_ebpf::TriggerMode::Above
+                        };
+                        let rx: u64 = std::fs::read_to_string(format!(
+                            "/sys/class/net/{iface}/statistics/rx_bytes"
+                        ))
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0);
+                        let tx: u64 = std::fs::read_to_string(format!(
+                            "/sys/class/net/{iface}/statistics/tx_bytes"
+                        ))
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0);
+                        let total = rx.saturating_add(tx);
+                        let prev = prev_bytes.insert(iface.clone(), total).unwrap_or(total);
+                        let bps = total.saturating_sub(prev).saturating_mul(4); // bytes/2s -> bits/s
+                        let mon = monitors.entry(name.clone()).or_insert_with(|| {
+                            openros_ebpf::TrafficMonitor::new(name.clone(), iface.clone(), thr, trig)
+                        });
+                        if mon.observe(bps) {
+                            let mut g = eng.lock().expect("engine mutex poisoned");
+                            g.record_log(
+                                "info",
+                                format!("traffic-monitor '{name}' triggered on {iface} ({bps} bps)"),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+
         // 8. Local Unix-domain IPC server for CLI sessions (`openrosd cli`, `openrosd exec`)
         #[cfg(unix)]
         {

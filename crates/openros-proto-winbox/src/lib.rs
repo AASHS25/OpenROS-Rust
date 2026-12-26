@@ -512,6 +512,12 @@ fn dispatch_message<B: SystemBackend>(
         ([20, 10], _) => vec![windows::handle_queue_types(session, msg, cmd, engine)],
         // NTP Client ([47, 1])
         ([47, 1], _) => vec![windows::handle_ntp_client(session, msg, cmd, engine)],
+        // Tier 4: BGP Connections ([44, 34]), Routing Filters ([44, 81]), Routing Tables ([44, 20]), IPsec Peers ([85, 4]), Torch ([45, 5])
+        ([44, 34], _) => vec![windows::handle_bgp_connections(session, msg, cmd, engine)],
+        ([44, 81], _) => vec![windows::handle_routing_filters(session, msg, cmd, engine)],
+        ([44, 20], _) => vec![windows::handle_routing_tables(session, msg, cmd, engine)],
+        ([85, 4], _) => vec![windows::handle_ipsec_peers(session, msg, cmd, engine)],
+        ([45, 5], _) => vec![windows::handle_torch(session, msg, cmd, engine)],
         // IPv4 Addresses ([20, 1])
         ([20, 1], _) => vec![handle_ip_addresses(session, msg, cmd, engine)],
         // Firewall Filter ([20, 3]), NAT ([20, 5]), Mangle ([20, 7]), Raw ([20, 87]), Address-List ([20, 35]/[20, 34])

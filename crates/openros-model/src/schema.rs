@@ -1,9 +1,13 @@
 //! RouterOS 7.24.8 schema & refusal loader compatible with OpenROS
-//! `openros_model.json` and `openros_refusals.json`.
+//! `openros_model.json` (519 menus) and `openros_refusals.json` (379 refusal tables).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use serde::Deserialize;
+
+const EMBEDDED_MODEL_JSON: &str = include_str!("data/routeros_7248_model.json");
+const EMBEDDED_REFUSALS_JSON: &str = include_str!("data/routeros_7248_refusals.json");
 
 #[derive(Debug, Deserialize)]
 struct AboveEntry {
@@ -14,30 +18,57 @@ struct AboveEntry {
 }
 
 #[derive(Debug, Deserialize)]
+struct CompactMenuEntry {
+    #[serde(default)]
+    verbs: Vec<String>,
+    #[serde(default)]
+    props: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawModelFile {
     #[serde(default)]
     above: BTreeMap<String, AboveEntry>,
     #[serde(default)]
     exported: Vec<String>,
+    #[serde(default)]
+    menus: BTreeMap<String, CompactMenuEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RefusalMenuProps {
+    List(Vec<String>),
+    Map(BTreeMap<String, serde_json::Value>),
 }
 
 #[derive(Debug, Deserialize)]
 struct RawRefusalsFile {
     #[serde(default)]
-    menus: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    menus: BTreeMap<String, RefusalMenuProps>,
 }
 
-/// Loaded RouterOS 7.24.8 menu hierarchy and known properties per menu.
+/// Loaded RouterOS 7.24.8 menu hierarchy, verbs, properties, and refusal tables.
 #[derive(Debug, Clone, Default)]
 pub struct RouterOsSchema {
     pub menus: BTreeSet<String>,
     pub export_order: Vec<String>,
     pub menu_verbs: BTreeMap<String, Vec<String>>,
-    pub known_properties: BTreeMap<String, BTreeSet<String>>,
+    pub menu_properties: BTreeMap<String, BTreeSet<String>>,
+    pub refused_properties: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl RouterOsSchema {
-    /// Parse `openros_model.json` and optional `openros_refusals.json`.
+    /// Return the embedded 519-menu RouterOS 7.24.8 schema & refusal registry (parsed once).
+    pub fn embedded_7248() -> &'static Self {
+        static SCHEMA: OnceLock<RouterOsSchema> = OnceLock::new();
+        SCHEMA.get_or_init(|| {
+            Self::from_json(EMBEDDED_MODEL_JSON, Some(EMBEDDED_REFUSALS_JSON))
+                .expect("embedded RouterOS 7.24.8 schema must be valid")
+        })
+    }
+
+    /// Parse `openros_model.json` (or compact model JSON) and optional `openros_refusals.json`.
     pub fn from_json(model_json: &str, refusals_json: Option<&str>) -> Result<Self, String> {
         let raw: RawModelFile = serde_json::from_str(model_json)
             .map_err(|e| format!("invalid openros_model.json: {e}"))?;
@@ -46,7 +77,8 @@ impl RouterOsSchema {
             menus: BTreeSet::new(),
             export_order: raw.exported,
             menu_verbs: BTreeMap::new(),
-            known_properties: BTreeMap::new(),
+            menu_properties: BTreeMap::new(),
+            refused_properties: BTreeMap::new(),
         };
 
         for m in &schema.export_order {
@@ -65,17 +97,72 @@ impl RouterOsSchema {
                 schema.menus.insert(full);
             }
         }
+        for (menu_path, entry) in raw.menus {
+            schema.menus.insert(menu_path.clone());
+            if !entry.verbs.is_empty() {
+                schema.menu_verbs.insert(menu_path.clone(), entry.verbs);
+            }
+            if !entry.props.is_empty() {
+                schema
+                    .menu_properties
+                    .insert(menu_path, entry.props.into_iter().collect());
+            }
+        }
 
         if let Some(ref_json) = refusals_json {
             let raw_ref: RawRefusalsFile = serde_json::from_str(ref_json)
                 .map_err(|e| format!("invalid openros_refusals.json: {e}"))?;
             for (menu, props) in raw_ref.menus {
                 schema.menus.insert(menu.clone());
-                let keys: BTreeSet<String> = props.into_keys().collect();
-                schema.known_properties.insert(menu, keys);
+                let keys: BTreeSet<String> = match props {
+                    RefusalMenuProps::List(v) => v.into_iter().collect(),
+                    RefusalMenuProps::Map(m) => m.into_keys().collect(),
+                };
+                schema
+                    .menu_properties
+                    .entry(menu.clone())
+                    .or_default()
+                    .extend(keys.iter().cloned());
+                schema.refused_properties.insert(menu, keys);
             }
         }
         Ok(schema)
+    }
+
+    /// Child menu segments directly below `path_parts` across all 519 RouterOS 7.24.8 menus.
+    pub fn child_segments(&self, path_parts: &[String]) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        for m in &self.menus {
+            let segs: Vec<&str> = m.split('/').collect();
+            if segs.len() > path_parts.len()
+                && segs[..path_parts.len()]
+                    .iter()
+                    .zip(path_parts.iter())
+                    .all(|(a, b)| *a == b.as_str())
+            {
+                out.insert(segs[path_parts.len()].to_string());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Verbs known for `menu` in the 7.24.8 schema (defaults to standard CRUD + print/export).
+    pub fn verbs_for(&self, menu: &str) -> Vec<&str> {
+        if let Some(v) = self.menu_verbs.get(menu)
+            && !v.is_empty()
+        {
+            return v.iter().map(String::as_str).collect();
+        }
+        vec![
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ]
+    }
+
+    /// Check if `property` on `menu` is explicitly refused in RouterOS 7.24.8 (`openros_refusals.json`).
+    pub fn is_refused(&self, menu: &str, property: &str) -> bool {
+        self.refused_properties
+            .get(menu)
+            .is_some_and(|props| props.contains(property))
     }
 
     /// Validate a property on `menu` against `supported_props` without silent ignore:
@@ -91,10 +178,11 @@ impl RouterOsSchema {
         if supported_props.contains(&property) {
             return Ok(());
         }
-        if self
-            .known_properties
-            .get(menu)
-            .is_some_and(|props| props.contains(property))
+        if self.is_refused(menu, property)
+            || self
+                .menu_properties
+                .get(menu)
+                .is_some_and(|props| props.contains(property))
         {
             return Err(format!(
                 "refused: property '{property}' on '/{menu}' is recognized in RouterOS 7.24.8 but not supported by this backend"
@@ -107,6 +195,22 @@ impl RouterOsSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_routeros_7248_schema_has_all_519_menus_and_refusals() {
+        let schema = RouterOsSchema::embedded_7248();
+        assert!(schema.menus.len() >= 519, "menus={}", schema.menus.len());
+        assert_eq!(schema.export_order.len(), 519);
+        assert!(schema.menus.contains("routing/bgp/connection"));
+        assert!(schema.menus.contains("ip/ipsec/peer"));
+        assert!(schema.menus.contains("interface/pppoe-client"));
+        assert!(schema.is_refused("caps-man/aaa", "mac-caching"));
+
+        let err = schema
+            .validate_property("interface/eoip", "clamp-tcp-mss", &["name", "tunnel-id"])
+            .unwrap_err();
+        assert!(err.contains("refused"), "got: {err}");
+    }
 
     #[test]
     fn loads_model_and_refuses_unsupported_7248_properties_explicitly() {

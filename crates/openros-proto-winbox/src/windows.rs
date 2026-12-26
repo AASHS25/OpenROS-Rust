@@ -1135,842 +1135,6 @@ pub(crate) fn handle_scheduler<B: SystemBackend>(
     }
 }
 
-// ---- WireGuard Peers ([20, 110]) ----
-
-pub(crate) fn handle_wireguard_peers<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    match cmd {
-        STD_LIST => {
-            let guard = engine.lock().expect("engine mutex poisoned");
-            let ifaces = guard.backend().list_interfaces();
-            let rows = guard.backend().list_generic("interface/wireguard/peers");
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                o.add_u32(STD_ID, id);
-                if let Some(name) = r.get("name") {
-                    o.add_string(STD_NAME, name);
-                }
-                if let Some(iface_name) = r.get("interface")
-                    && let Some(pos) = ifaces.iter().position(|i| i.name == *iface_name)
-                {
-                    o.add_u32(0x3EF, (pos + 1) as u32);
-                }
-                if let Some(pk) = r.get("public-key") {
-                    o.add_string(0x3ED, pk);
-                }
-                if let Some(ep_port) = r
-                    .get("endpoint-port")
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    o.add_u32(0x3F6, ep_port);
-                }
-                if let Some(ka) = r
-                    .get("persistent-keepalive")
-                    .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
-                {
-                    o.add_u32(0x3F2, ka);
-                }
-                if let Some(allowed) = r.get("allowed-address") {
-                    let cidrs: Vec<M2Message> = allowed
-                        .split(',')
-                        .map(str::trim)
-                        .filter_map(|c| {
-                            let (std::net::IpAddr::V4(ip), pfx) =
-                                openros_model::Value::parse_cidr(c)?
-                            else {
-                                return None;
-                            };
-                            let mut sub = M2Message::new();
-                            sub.add_u32(0x01, ipv4_to_le_u32(ip));
-                            sub.add_u32(0x02, prefix_to_mask_le(pfx));
-                            Some(sub)
-                        })
-                        .collect();
-                    if !cidrs.is_empty() {
-                        o.add_msg_array(0x3F0, cidrs);
-                    }
-                }
-                o.add_bool(
-                    STD_DISABLED,
-                    r.get("disabled").map(String::as_str) == Some("yes"),
-                );
-                if let Some(c) = r.get("comment")
-                    && !c.is_empty()
-                {
-                    o.add_string(STD_COMMENT, c);
-                }
-                objs.push(o);
-            }
-            list_reply(msg, objs)
-        }
-        STD_ADD => {
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let ifaces = guard.backend().list_interfaces();
-            let iface_id = msg.get_u32(0x3EF).unwrap_or(1);
-            let iface_name = ifaces
-                .get(iface_id.saturating_sub(1) as usize)
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "wg0".into());
-            let Some(pubkey) = msg.get_text(0x3ED) else {
-                return error_reply(msg, ERR_FAILED, "Missing public-key");
-            };
-            let mut allowed_parts = Vec::new();
-            for (k, v) in &msg.fields {
-                if *k == 0x3F0
-                    && let crate::m2::M2Value::MsgArray(arr) = v
-                {
-                    for sub in arr {
-                        if let Some(ip_u32) = sub.get_u32(0x01) {
-                            let mask = sub.get_u32(0x02).unwrap_or(0xFFFF_FFFF);
-                            let pfx = u32::from(le_u32_to_ipv4(mask)).leading_ones();
-                            allowed_parts.push(format!("{}/{pfx}", le_u32_to_ipv4(ip_u32)));
-                        }
-                    }
-                }
-            }
-            let allowed = if allowed_parts.is_empty() {
-                "0.0.0.0/0".to_string()
-            } else {
-                allowed_parts.join(",")
-            };
-            let mut parts = vec![format!(
-                "/interface wireguard peers add interface={iface_name} public-key=\"{}\" allowed-address={allowed}",
-                escape_q(&pubkey)
-            )];
-            if let Some(name) = msg.get_text(STD_NAME)
-                && !name.is_empty()
-            {
-                parts.push(format!("name=\"{}\"", escape_q(&name)));
-            }
-            if let Some(port) = msg.get_u32(0x3F6)
-                && port > 0
-            {
-                parts.push(format!("endpoint-port={port}"));
-            }
-            if let Some(ka) = msg.get_u32(0x3F2)
-                && ka > 0
-            {
-                parts.push(format!("persistent-keepalive={ka}s"));
-            }
-            match guard.execute(&parts.join(" "), &session.username) {
-                Ok(out) => {
-                    let id = out
-                        .rows
-                        .first()
-                        .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
-                    let mut rep = base_reply(msg);
-                    rep.add_u32(STD_ID, id);
-                    rep
-                }
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
-            }
-        }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing peer id");
-            };
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let rows = guard.backend().list_generic("interface/wireguard/peers");
-            let Some(row) = rows.iter().find(|r| {
-                r.get(".id")
-                    .map(|s| stable_obj_id(s) == id)
-                    .unwrap_or(false)
-            }) else {
-                return error_reply(msg, ERR_NO_ITEM, "Peer not found");
-            };
-            let raw_id = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) = guard.execute(
-                &format!("/interface wireguard peers remove {raw_id}"),
-                &session.username,
-            ) {
-                return error_reply(msg, ERR_FAILED, &e);
-            }
-            base_reply(msg)
-        }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
-    }
-}
-
-// ---- Simple Queues ([20, 9]) & Queue Types ([20, 10]) ----
-
-pub(crate) fn handle_simple_queues<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    match cmd {
-        STD_LIST => {
-            let rows = {
-                let guard = engine.lock().expect("engine mutex poisoned");
-                guard.backend().list_generic("queue/simple")
-            };
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                let name = r.get("name").map(String::as_str).unwrap_or("");
-                o.add_u32(STD_ID, id);
-                o.add_string(0x02, name);
-                o.add_string(STD_NAME, name);
-                if let Some(prio) = r.get("priority").and_then(|s| s.parse::<u32>().ok()) {
-                    o.add_u32(0x56, prio);
-                }
-                o.add_bool(
-                    STD_DISABLED,
-                    r.get("disabled").map(String::as_str) == Some("yes"),
-                );
-                if let Some(c) = r.get("comment")
-                    && !c.is_empty()
-                {
-                    o.add_string(STD_COMMENT, c);
-                }
-                objs.push(o);
-            }
-            list_reply(msg, objs)
-        }
-        STD_ADD => {
-            let name = msg
-                .get_text(0x02)
-                .or_else(|| msg.get_text(STD_NAME))
-                .unwrap_or_else(|| "queue1".into());
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let default_iface = guard
-                .backend()
-                .list_interfaces()
-                .first()
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "ether1".into());
-            let prio = msg.get_u32(0x56).unwrap_or(8);
-            match guard.execute(
-                &format!(
-                    "/queue simple add name=\"{}\" target={default_iface} max-limit=10M/10M priority={prio}",
-                    escape_q(&name)
-                ),
-                &session.username,
-            ) {
-                Ok(out) => {
-                    let id = out
-                        .rows
-                        .first()
-                        .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
-                    let mut rep = base_reply(msg);
-                    rep.add_u32(STD_ID, id);
-                    rep
-                }
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
-            }
-        }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing queue id");
-            };
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let rows = guard.backend().list_generic("queue/simple");
-            let Some(row) = rows.iter().find(|r| {
-                r.get(".id")
-                    .map(|s| stable_obj_id(s) == id)
-                    .unwrap_or(false)
-            }) else {
-                return error_reply(msg, ERR_NO_ITEM, "Queue not found");
-            };
-            let raw_id = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) = guard.execute(&format!("/queue simple remove {raw_id}"), &session.username)
-            {
-                return error_reply(msg, ERR_FAILED, &e);
-            }
-            base_reply(msg)
-        }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
-    }
-}
-
-pub(crate) fn handle_queue_types<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    let kind_to_code = |k: &str| -> u32 {
-        match k {
-            "pfifo" => 0,
-            "bfifo" => 1,
-            "sfq" => 2,
-            "pcq" => 4,
-            "fq-codel" => 6,
-            "cake" => 7,
-            _ => 6,
-        }
-    };
-    let code_to_kind = |c: u32| -> &'static str {
-        match c {
-            0 => "pfifo",
-            1 => "bfifo",
-            2 => "sfq",
-            4 => "pcq",
-            7 => "cake",
-            _ => "fq-codel",
-        }
-    };
-    match cmd {
-        STD_LIST => {
-            let rows = {
-                let guard = engine.lock().expect("engine mutex poisoned");
-                guard.backend().list_generic("queue/type")
-            };
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                let name = r.get("name").map(String::as_str).unwrap_or("");
-                let kind = r.get("kind").map(String::as_str).unwrap_or("fq-codel");
-                o.add_u32(STD_ID, id);
-                o.add_string(0x16, name);
-                o.add_string(STD_NAME, name);
-                o.add_u32(0x15, kind_to_code(kind));
-                objs.push(o);
-            }
-            list_reply(msg, objs)
-        }
-        STD_ADD => {
-            let Some(name) = msg.get_text(0x16).or_else(|| msg.get_text(STD_NAME)) else {
-                return error_reply(msg, ERR_FAILED, "Missing queue type name");
-            };
-            let kind = msg.get_u32(0x15).map(code_to_kind).unwrap_or("fq-codel");
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            match guard.execute(
-                &format!("/queue type add name=\"{}\" kind={kind}", escape_q(&name)),
-                &session.username,
-            ) {
-                Ok(out) => {
-                    let id = out
-                        .rows
-                        .first()
-                        .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
-                    let mut rep = base_reply(msg);
-                    rep.add_u32(STD_ID, id);
-                    rep
-                }
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
-            }
-        }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing queue type id");
-            };
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let rows = guard.backend().list_generic("queue/type");
-            let Some(row) = rows.iter().find(|r| {
-                r.get(".id")
-                    .map(|s| stable_obj_id(s) == id)
-                    .unwrap_or(false)
-            }) else {
-                return error_reply(msg, ERR_NO_ITEM, "Queue type not found");
-            };
-            let raw_id = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) = guard.execute(&format!("/queue type remove {raw_id}"), &session.username)
-            {
-                return error_reply(msg, ERR_FAILED, &e);
-            }
-            base_reply(msg)
-        }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
-    }
-}
-
-// ---- NTP Client ([47, 1]) ----
-
-pub(crate) fn handle_ntp_client<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    match cmd {
-        STD_ITEM_GET | STD_GET => {
-            let row = {
-                let guard = engine.lock().expect("engine mutex poisoned");
-                guard
-                    .backend()
-                    .list_generic("system/ntp/client")
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
-            };
-            let enabled = row.get("enabled").map(String::as_str) == Some("yes");
-            let status_code = match row.get("status").map(String::as_str).unwrap_or("stopped") {
-                "synchronized" => 2,
-                "waiting" => 1,
-                _ => 0,
-            };
-            let mut rep = base_reply(msg);
-            rep.add_bool(0x04, enabled);
-            rep.add_u32(0x01, 0); // unicast
-            rep.add_u32(0x03, status_code);
-            rep.add_u32(0x65, if status_code == 2 { 2 } else { 0 });
-            rep
-        }
-        STD_ITEM_SET => {
-            let mut parts = vec!["/system ntp client set".to_string()];
-            if let Some(en) = msg.get_bool(0x04) {
-                parts.push(format!("enabled={}", if en { "yes" } else { "no" }));
-            }
-            if parts.len() > 1 {
-                let mut guard = engine.lock().expect("engine mutex poisoned");
-                if let Err(e) = guard.execute(&parts.join(" "), &session.username) {
-                    return error_reply(msg, ERR_FAILED, &e);
-                }
-            }
-            base_reply(msg)
-        }
-        STD_LIST => list_reply(msg, Vec::new()),
-        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
-    }
-}
-
-// ---- WireGuard Peers ([20, 110]) ----
-
-pub(crate) fn handle_wireguard_peers<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    match cmd {
-        STD_LIST => {
-            let guard = engine.lock().expect("engine mutex poisoned");
-            let ifaces = guard.backend().list_interfaces();
-            let rows = guard.backend().list_generic("interface/wireguard/peers");
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                o.add_u32(STD_ID, id);
-                if let Some(name) = r.get("name") {
-                    o.add_string(STD_NAME, name);
-                }
-                if let Some(iface_name) = r.get("interface")
-                    && let Some(pos) = ifaces.iter().position(|i| i.name == *iface_name)
-                {
-                    o.add_u32(0x3EF, (pos + 1) as u32);
-                }
-                if let Some(pk) = r.get("public-key") {
-                    o.add_string(0x3ED, pk);
-                }
-                if let Some(ep_port) = r
-                    .get("endpoint-port")
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    o.add_u32(0x3F6, ep_port);
-                }
-                if let Some(ka) = r
-                    .get("persistent-keepalive")
-                    .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
-                {
-                    o.add_u32(0x3F2, ka);
-                }
-                if let Some(allowed) = r.get("allowed-address") {
-                    let cidrs: Vec<M2Message> = allowed
-                        .split(',')
-                        .map(str::trim)
-                        .filter_map(|c| {
-                            let (std::net::IpAddr::V4(ip), pfx) =
-                                openros_model::Value::parse_cidr(c)?
-                            else {
-                                return None;
-                            };
-                            let mut sub = M2Message::new();
-                            sub.add_u32(0x01, ipv4_to_le_u32(ip));
-                            sub.add_u32(0x02, prefix_to_mask_le(pfx));
-                            Some(sub)
-                        })
-                        .collect();
-                    if !cidrs.is_empty() {
-                        o.add_msg_array(0x3F0, cidrs);
-                    }
-                }
-                o.add_bool(
-                    STD_DISABLED,
-                    r.get("disabled").map(String::as_str) == Some("yes"),
-                );
-                if let Some(c) = r.get("comment")
-                    && !c.is_empty()
-                {
-                    o.add_string(STD_COMMENT, c);
-                }
-                objs.push(o);
-            }
-            list_reply(msg, objs)
-        }
-        STD_ADD => {
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let ifaces = guard.backend().list_interfaces();
-            let iface_id = msg.get_u32(0x3EF).unwrap_or(1);
-            let iface_name = ifaces
-                .get(iface_id.saturating_sub(1) as usize)
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "wg0".into());
-            let Some(pubkey) = msg.get_text(0x3ED) else {
-                return error_reply(msg, ERR_FAILED, "Missing public-key");
-            };
-            let mut allowed_parts = Vec::new();
-            for (k, v) in &msg.fields {
-                if *k == 0x3F0
-                    && let crate::m2::M2Value::MsgArray(arr) = v
-                {
-                    for sub in arr {
-                        if let Some(ip_u32) = sub.get_u32(0x01) {
-                            let mask = sub.get_u32(0x02).unwrap_or(0xFFFF_FFFF);
-                            let pfx = u32::from(le_u32_to_ipv4(mask)).leading_ones();
-                            allowed_parts.push(format!("{}/{pfx}", le_u32_to_ipv4(ip_u32)));
-                        }
-                    }
-                }
-            }
-            let allowed = if allowed_parts.is_empty() {
-                "0.0.0.0/0".to_string()
-            } else {
-                allowed_parts.join(",")
-            };
-            let mut parts = vec![format!(
-                "/interface wireguard peers add interface={iface_name} public-key=\"{}\" allowed-address={allowed}",
-                escape_q(&pubkey)
-            )];
-            if let Some(name) = msg.get_text(STD_NAME)
-                && !name.is_empty()
-            {
-                parts.push(format!("name=\"{}\"", escape_q(&name)));
-            }
-            if let Some(port) = msg.get_u32(0x3F6)
-                && port > 0
-            {
-                parts.push(format!("endpoint-port={port}"));
-            }
-            if let Some(ka) = msg.get_u32(0x3F2)
-                && ka > 0
-            {
-                parts.push(format!("persistent-keepalive={ka}s"));
-            }
-            match guard.execute(&parts.join(" "), &session.username) {
-                Ok(out) => {
-                    let id = out
-                        .rows
-                        .first()
-                        .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
-                    let mut rep = base_reply(msg);
-                    rep.add_u32(STD_ID, id);
-                    rep
-                }
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
-            }
-        }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing peer id");
-            };
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let rows = guard.backend().list_generic("interface/wireguard/peers");
-            let Some(row) = rows.iter().find(|r| {
-                r.get(".id")
-                    .map(|s| stable_obj_id(s) == id)
-                    .unwrap_or(false)
-            }) else {
-                return error_reply(msg, ERR_NO_ITEM, "Peer not found");
-            };
-            let raw_id = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) = guard.execute(
-                &format!("/interface wireguard peers remove {raw_id}"),
-                &session.username,
-            ) {
-                return error_reply(msg, ERR_FAILED, &e);
-            }
-            base_reply(msg)
-        }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
-    }
-}
-
-// ---- Simple Queues ([20, 9]) & Queue Types ([20, 10]) ----
-
-pub(crate) fn handle_simple_queues<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    match cmd {
-        STD_LIST => {
-            let rows = {
-                let guard = engine.lock().expect("engine mutex poisoned");
-                guard.backend().list_generic("queue/simple")
-            };
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                let name = r.get("name").map(String::as_str).unwrap_or("");
-                o.add_u32(STD_ID, id);
-                o.add_string(0x02, name);
-                o.add_string(STD_NAME, name);
-                if let Some(prio) = r.get("priority").and_then(|s| s.parse::<u32>().ok()) {
-                    o.add_u32(0x56, prio);
-                }
-                o.add_bool(
-                    STD_DISABLED,
-                    r.get("disabled").map(String::as_str) == Some("yes"),
-                );
-                if let Some(c) = r.get("comment")
-                    && !c.is_empty()
-                {
-                    o.add_string(STD_COMMENT, c);
-                }
-                objs.push(o);
-            }
-            list_reply(msg, objs)
-        }
-        STD_ADD => {
-            let name = msg
-                .get_text(0x02)
-                .or_else(|| msg.get_text(STD_NAME))
-                .unwrap_or_else(|| "queue1".into());
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let default_iface = guard
-                .backend()
-                .list_interfaces()
-                .first()
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "ether1".into());
-            let prio = msg.get_u32(0x56).unwrap_or(8);
-            match guard.execute(
-                &format!(
-                    "/queue simple add name=\"{}\" target={default_iface} max-limit=10M/10M priority={prio}",
-                    escape_q(&name)
-                ),
-                &session.username,
-            ) {
-                Ok(out) => {
-                    let id = out
-                        .rows
-                        .first()
-                        .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
-                    let mut rep = base_reply(msg);
-                    rep.add_u32(STD_ID, id);
-                    rep
-                }
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
-            }
-        }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing queue id");
-            };
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let rows = guard.backend().list_generic("queue/simple");
-            let Some(row) = rows.iter().find(|r| {
-                r.get(".id")
-                    .map(|s| stable_obj_id(s) == id)
-                    .unwrap_or(false)
-            }) else {
-                return error_reply(msg, ERR_NO_ITEM, "Queue not found");
-            };
-            let raw_id = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) = guard.execute(&format!("/queue simple remove {raw_id}"), &session.username)
-            {
-                return error_reply(msg, ERR_FAILED, &e);
-            }
-            base_reply(msg)
-        }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
-    }
-}
-
-pub(crate) fn handle_queue_types<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    let kind_to_code = |k: &str| -> u32 {
-        match k {
-            "pfifo" => 0,
-            "bfifo" => 1,
-            "sfq" => 2,
-            "pcq" => 4,
-            "fq-codel" => 6,
-            "cake" => 7,
-            _ => 6,
-        }
-    };
-    let code_to_kind = |c: u32| -> &'static str {
-        match c {
-            0 => "pfifo",
-            1 => "bfifo",
-            2 => "sfq",
-            4 => "pcq",
-            7 => "cake",
-            _ => "fq-codel",
-        }
-    };
-    match cmd {
-        STD_LIST => {
-            let rows = {
-                let guard = engine.lock().expect("engine mutex poisoned");
-                guard.backend().list_generic("queue/type")
-            };
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                let name = r.get("name").map(String::as_str).unwrap_or("");
-                let kind = r.get("kind").map(String::as_str).unwrap_or("fq-codel");
-                o.add_u32(STD_ID, id);
-                o.add_string(0x16, name);
-                o.add_string(STD_NAME, name);
-                o.add_u32(0x15, kind_to_code(kind));
-                objs.push(o);
-            }
-            list_reply(msg, objs)
-        }
-        STD_ADD => {
-            let Some(name) = msg.get_text(0x16).or_else(|| msg.get_text(STD_NAME)) else {
-                return error_reply(msg, ERR_FAILED, "Missing queue type name");
-            };
-            let kind = msg.get_u32(0x15).map(code_to_kind).unwrap_or("fq-codel");
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            match guard.execute(
-                &format!("/queue type add name=\"{}\" kind={kind}", escape_q(&name)),
-                &session.username,
-            ) {
-                Ok(out) => {
-                    let id = out
-                        .rows
-                        .first()
-                        .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
-                    let mut rep = base_reply(msg);
-                    rep.add_u32(STD_ID, id);
-                    rep
-                }
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
-            }
-        }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing queue type id");
-            };
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            let rows = guard.backend().list_generic("queue/type");
-            let Some(row) = rows.iter().find(|r| {
-                r.get(".id")
-                    .map(|s| stable_obj_id(s) == id)
-                    .unwrap_or(false)
-            }) else {
-                return error_reply(msg, ERR_NO_ITEM, "Queue type not found");
-            };
-            let raw_id = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) = guard.execute(&format!("/queue type remove {raw_id}"), &session.username)
-            {
-                return error_reply(msg, ERR_FAILED, &e);
-            }
-            base_reply(msg)
-        }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
-    }
-}
-
-// ---- NTP Client ([47, 1]) ----
-
-pub(crate) fn handle_ntp_client<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    match cmd {
-        STD_ITEM_GET | STD_GET => {
-            let row = {
-                let guard = engine.lock().expect("engine mutex poisoned");
-                guard
-                    .backend()
-                    .list_generic("system/ntp/client")
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
-            };
-            let enabled = row.get("enabled").map(String::as_str) == Some("yes");
-            let status_code = match row.get("status").map(String::as_str).unwrap_or("stopped") {
-                "synchronized" => 2,
-                "waiting" => 1,
-                _ => 0,
-            };
-            let mut rep = base_reply(msg);
-            rep.add_bool(0x04, enabled);
-            rep.add_u32(0x01, 0); // unicast
-            rep.add_u32(0x03, status_code);
-            rep.add_u32(0x65, if status_code == 2 { 2 } else { 0 });
-            rep
-        }
-        STD_ITEM_SET => {
-            let mut parts = vec!["/system ntp client set".to_string()];
-            if let Some(en) = msg.get_bool(0x04) {
-                parts.push(format!("enabled={}", if en { "yes" } else { "no" }));
-            }
-            if parts.len() > 1 {
-                let mut guard = engine.lock().expect("engine mutex poisoned");
-                if let Err(e) = guard.execute(&parts.join(" "), &session.username) {
-                    return error_reply(msg, ERR_FAILED, &e);
-                }
-            }
-            base_reply(msg)
-        }
-        STD_LIST => list_reply(msg, Vec::new()),
-        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
-    }
-}
-
 // ---- Log ([3, 4], [3, 3] topics, [3, 5] buffers) ----
 
 pub(crate) fn handle_log<B: SystemBackend>(
@@ -2506,4 +1670,266 @@ pub(crate) fn handle_ntp_client<B: SystemBackend>(
         STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
         _ => base_reply(msg),
     }
+}
+
+// ---- Tier 4: BGP ([44, 34]), Routing Filters ([44, 81]), Routing Tables ([44, 20]), IPsec Peers ([85, 4]), Torch ([45, 5]) ----
+
+pub(crate) fn handle_bgp_connections<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic("routing/bgp/connection")
+            };
+            let mut objs = Vec::new();
+            for (idx, r) in rows.iter().enumerate() {
+                let mut o = M2Message::new();
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 1) as u32);
+                let name = r.get("name").map(String::as_str).unwrap_or("");
+                o.add_u32(STD_ID, id);
+                o.add_string(STD_NAME, name);
+                o.add_bool(
+                    STD_DISABLED,
+                    r.get("disabled").map(String::as_str) == Some("yes"),
+                );
+                if let Some(c) = r.get("comment")
+                    && !c.is_empty()
+                {
+                    o.add_string(STD_COMMENT, c);
+                }
+                objs.push(o);
+            }
+            list_reply(msg, objs)
+        }
+        STD_REMOVE => {
+            if let Some(id) = msg.get_u32(STD_ID) {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let rows = g.backend().list_generic("routing/bgp/connection");
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
+                    && let Some(rid) = row.get(".id").cloned()
+                {
+                    let _ = g.execute(&format!("/routing bgp connection remove {rid}"), &session.username);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_routing_filters<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic("routing/filter/rule")
+            };
+            let mut objs = Vec::new();
+            for (idx, r) in rows.iter().enumerate() {
+                let mut o = M2Message::new();
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 1) as u32);
+                let chain = r.get("chain").map(String::as_str).unwrap_or("");
+                let prefix = r.get("prefix").map(String::as_str).unwrap_or("0.0.0.0/0");
+                let action = r.get("action").map(String::as_str).unwrap_or("accept");
+                o.add_u32(STD_ID, id);
+                o.add_string(0x2C5101, chain);
+                o.add_string(0x2C5102, format!("if (dst in {prefix}) {{ {action}; }}"));
+                o.add_bool(
+                    STD_DISABLED,
+                    r.get("disabled").map(String::as_str) == Some("yes"),
+                );
+                objs.push(o);
+            }
+            list_reply(msg, objs)
+        }
+        STD_REMOVE => {
+            if let Some(id) = msg.get_u32(STD_ID) {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let rows = g.backend().list_generic("routing/filter/rule");
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
+                    && let Some(rid) = row.get(".id").cloned()
+                {
+                    let _ = g.execute(&format!("/routing filter rule remove {rid}"), &session.username);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_routing_tables<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic("routing/table")
+            };
+            let mut objs = Vec::new();
+            let mut main_row = M2Message::new();
+            main_row.add_u32(STD_ID, 1);
+            main_row.add_string(STD_NAME, "main");
+            main_row.add_bool(0x02, true);
+            objs.push(main_row);
+            for (idx, r) in rows.iter().enumerate() {
+                let mut o = M2Message::new();
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 2) as u32);
+                let name = r.get("name").map(String::as_str).unwrap_or("");
+                o.add_u32(STD_ID, id);
+                o.add_string(STD_NAME, name);
+                o.add_bool(0x02, r.get("fib").map(String::as_str) != Some("no"));
+                o.add_bool(
+                    STD_DISABLED,
+                    r.get("disabled").map(String::as_str) == Some("yes"),
+                );
+                objs.push(o);
+            }
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let Some(name) = msg.get_text(STD_NAME) else {
+                return error_reply(msg, ERR_FAILED, "Missing routing table name");
+            };
+            let fib = if msg.get_bool(0x02).unwrap_or(true) {
+                "yes"
+            } else {
+                "no"
+            };
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            match g.execute(
+                &format!("/routing table add name=\"{}\" fib={fib}", escape_q(&name)),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(2);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_ipsec_peers<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic("ip/ipsec/peer")
+            };
+            let mut objs = Vec::new();
+            for (idx, r) in rows.iter().enumerate() {
+                let mut o = M2Message::new();
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 1) as u32);
+                let name = r.get("name").map(String::as_str).unwrap_or("");
+                o.add_u32(STD_ID, id);
+                o.add_string(STD_NAME, name);
+                o.add_u32(0x02, 500);
+                o.add_u32(0x04, 2); // IKEv2
+                o.add_bool(
+                    STD_DISABLED,
+                    r.get("disabled").map(String::as_str) == Some("yes"),
+                );
+                objs.push(o);
+            }
+            list_reply(msg, objs)
+        }
+        STD_REMOVE => {
+            if let Some(id) = msg.get_u32(STD_ID) {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let rows = g.backend().list_generic("ip/ipsec/peer");
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
+                    && let Some(rid) = row.get(".id").cloned()
+                {
+                    let _ = g.execute(&format!("/ip ipsec peer remove {rid}"), &session.username);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_torch<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    if cmd != STD_LIST {
+        return base_reply(msg);
+    }
+    let rows = {
+        let mut g = engine.lock().expect("engine mutex poisoned");
+        g.execute("/tool torch print", &session.username)
+            .map(|o| o.rows)
+            .unwrap_or_default()
+    };
+    let mut objs = Vec::new();
+    for (idx, r) in rows.iter().enumerate() {
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, (idx + 1) as u32);
+        let proto_num = match r.get("protocol").map(String::as_str) {
+            Some("tcp") => 6,
+            Some("udp") => 17,
+            _ => 1,
+        };
+        o.add_u32(0x09, proto_num);
+        o.add_u32(
+            0x0E,
+            r.get("tx").and_then(|s| s.parse().ok()).unwrap_or(0),
+        );
+        o.add_u32(
+            0x0F,
+            r.get("rx").and_then(|s| s.parse().ok()).unwrap_or(0),
+        );
+        objs.push(o);
+    }
+    list_reply(msg, objs)
 }

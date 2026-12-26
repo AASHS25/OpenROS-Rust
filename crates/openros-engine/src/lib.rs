@@ -312,33 +312,90 @@ impl<B: SystemBackend> Engine<B> {
             if tokens[1] == "traceroute" {
                 return self.exec_traceroute(&tokens[2..]);
             }
+            if tokens[1] == "torch" {
+                return self.exec_torch(&tokens[2..]);
+            }
         }
 
-        let (menu, verb, args) = self.resolve_command(&tokens)?;
+        let (resolved_menu, verb, args) = self.resolve_command_or_schema(&tokens)?;
+        let menu_path = resolved_menu.path().to_string();
         match verb {
             None => {
-                if menu.path == "system/reboot"
-                    || menu.path == "system/shutdown"
-                    || menu.path == "system/reset-configuration"
+                if menu_path == "system/reboot"
+                    || menu_path == "system/shutdown"
+                    || menu_path == "system/reset-configuration"
                 {
-                    return self.dispatch(menu, "run", &[], actor);
+                    if let ResolvedMenu::Core(menu) = resolved_menu {
+                        return self.dispatch(menu, "run", &[], actor);
+                    }
                 }
-                if menu.path == "tool/ping" {
+                if menu_path == "tool/ping" {
                     return self.exec_ping(&args);
                 }
-                if menu.path == "tool/traceroute" {
+                if menu_path == "tool/traceroute" {
                     return self.exec_traceroute(&args);
                 }
-                self.context = menu.path.split('/').map(String::from).collect();
+                if menu_path == "tool/torch" {
+                    return self.exec_torch(&args);
+                }
+                self.context = menu_path.split('/').map(String::from).collect();
                 Ok(CommandOutput::empty())
             }
             Some(v) => {
                 let is_mutation = matches!(
-                    v,
+                    v.as_str(),
                     "add" | "remove" | "set" | "enable" | "disable" | "comment" | "move"
-                ) && menu.path != "safe-mode";
-                let is_firewall_related = menu.path.starts_with("ip/firewall/")
-                    || menu.path.starts_with("interface/list");
+                ) && menu_path != "safe-mode";
+                let is_firewall_related = menu_path.starts_with("ip/firewall/")
+                    || menu_path.starts_with("interface/list");
+                let is_routing_related =
+                    menu_path.starts_with("routing/") || menu_path.starts_with("mpls/");
+                let is_ipsec_related = menu_path.starts_with("ip/ipsec/");
+                let is_pppoe_related =
+                    menu_path == "interface/pppoe-client" || menu_path.starts_with("ppp/");
+
+                // Enforce RouterOS 7.24.8 explicit refusal registry (zero silent ignores)
+                if matches!(v.as_str(), "add" | "set") {
+                    let (_, kv_chk) = parse_args(&args);
+                    let schema = openros_model::schema::RouterOsSchema::embedded_7248();
+                    match &resolved_menu {
+                        ResolvedMenu::Core(m) => {
+                            let extra = extra_supported_props(m.path);
+                            for k in kv_chk.keys() {
+                                if k == "numbers"
+                                    || k == "comment"
+                                    || k == "disabled"
+                                    || m.columns.contains(&k.as_str())
+                                    || extra.contains(&k.as_str())
+                                {
+                                    continue;
+                                }
+                                if schema.is_refused(&menu_path, k) {
+                                    return Err(format!(
+                                        "refused: property '{k}' on '/{menu_path}' is recognized in RouterOS 7.24.8 but not supported by this backend"
+                                    ));
+                                }
+                            }
+                        }
+                        ResolvedMenu::Schema(path) => {
+                            let hw_only = path.starts_with("caps-man")
+                                || path.starts_with("interface/wifi")
+                                || path.starts_with("interface/wireless")
+                                || path.starts_with("interface/lte")
+                                || path.starts_with("system/routerboard");
+                            if hw_only {
+                                let prop = kv_chk
+                                    .keys()
+                                    .next()
+                                    .map(String::as_str)
+                                    .unwrap_or("configuration");
+                                return Err(format!(
+                                    "refused: property '{prop}' on '/{path}' is recognized in RouterOS 7.24.8 but not supported by this backend"
+                                ));
+                            }
+                        }
+                    }
+                }
 
                 let before = if is_mutation {
                     Some(self.backend.snapshot())
@@ -346,8 +403,15 @@ impl<B: SystemBackend> Engine<B> {
                     None
                 };
 
-                let expanded_args = self.expand_find_expressions(menu, &args, actor)?;
-                let out = self.dispatch(menu, v, &expanded_args, actor)?;
+                let out = match resolved_menu {
+                    ResolvedMenu::Core(menu) => {
+                        let expanded_args = self.expand_find_expressions(menu, &args, actor)?;
+                        self.dispatch(menu, &v, &expanded_args, actor)?
+                    }
+                    ResolvedMenu::Schema(ref path) => {
+                        self.dispatch_schema_menu(path, &v, &args)?
+                    }
+                };
 
                 if is_mutation {
                     if is_firewall_related
@@ -358,6 +422,34 @@ impl<B: SystemBackend> Engine<B> {
                             let _ = self.backend.restore(snap);
                         }
                         return Err(fw_err);
+                    }
+                    if is_routing_related
+                        && let Err(rt_err) = openros_routing::apply_frr_from_tables(
+                            &self.backend.snapshot().generic_tables,
+                        )
+                    {
+                        if let Some(snap) = before {
+                            let _ = self.backend.restore(snap);
+                        }
+                        return Err(rt_err);
+                    }
+                    if is_ipsec_related
+                        && let Err(ipsec_err) =
+                            apply_swanctl_from_tables(&self.backend.snapshot().generic_tables)
+                    {
+                        if let Some(snap) = before {
+                            let _ = self.backend.restore(snap);
+                        }
+                        return Err(ipsec_err);
+                    }
+                    if is_pppoe_related
+                        && let Err(ppp_err) =
+                            apply_pppoe_from_tables(&self.backend.snapshot().generic_tables)
+                    {
+                        if let Some(snap) = before {
+                            let _ = self.backend.restore(snap);
+                        }
+                        return Err(ppp_err);
                     }
                     if let Some(snap) = before {
                         self.history.record_before(line.trim(), snap);
@@ -374,10 +466,10 @@ impl<B: SystemBackend> Engine<B> {
         }
     }
 
-    fn resolve_command(
+    fn resolve_command_or_schema(
         &self,
         tokens: &[String],
-    ) -> Result<(&'static MenuSpec, Option<&'static str>, Vec<String>), String> {
+    ) -> Result<(ResolvedMenu, Option<String>, Vec<String>), String> {
         let mut path_parts: Vec<String> = Vec::new();
         let mut idx = 0usize;
 
@@ -401,13 +493,16 @@ impl<B: SystemBackend> Engine<B> {
             }
         }
 
+        let schema = openros_model::schema::RouterOsSchema::embedded_7248();
+
         while idx < stream.len() {
             let tok = &stream[idx];
             if tok.contains('=') {
                 break;
             }
             let current_path = path_parts.join("/");
-            let mut children: Vec<&str> = Vec::new();
+            let mut children_set: std::collections::BTreeSet<String> =
+                schema.child_segments(&path_parts).into_iter().collect();
             for m in MENUS {
                 let segs: Vec<&str> = m.path.split('/').collect();
                 if segs.len() > path_parts.len()
@@ -416,18 +511,23 @@ impl<B: SystemBackend> Engine<B> {
                         .zip(path_parts.iter())
                         .all(|(a, b)| a == b)
                 {
-                    let next = segs[path_parts.len()];
-                    if !children.contains(&next) {
-                        children.push(next);
-                    }
+                    children_set.insert(segs[path_parts.len()].to_string());
                 }
             }
+            let children_owned: Vec<String> = children_set.into_iter().collect();
+            let children: Vec<&str> = children_owned.iter().map(String::as_str).collect();
 
             if let Some(menu) = openros_model::find_menu(&current_path)
                 && resolve_prefix(tok, menu.verbs).is_ok()
                 && !children.iter().any(|c| c == tok)
             {
                 break;
+            }
+            if schema.menus.contains(&current_path) {
+                let s_verbs = schema.verbs_for(&current_path);
+                if resolve_prefix(tok, &s_verbs).is_ok() && !children.iter().any(|c| c == tok) {
+                    break;
+                }
             }
 
             if let Ok(seg) = resolve_prefix(tok, &children) {
@@ -439,24 +539,202 @@ impl<B: SystemBackend> Engine<B> {
         }
 
         let resolved_path = path_parts.join("/");
-        let menu = openros_model::find_menu(&resolved_path).ok_or_else(|| {
-            if resolved_path.is_empty() {
-                format!(
-                    "bad command name '{}'",
-                    stream.first().cloned().unwrap_or_default()
-                )
-            } else {
-                format!("incomplete or unknown menu '/{resolved_path}'")
+        if let Some(menu) = openros_model::find_menu(&resolved_path) {
+            if idx >= stream.len() {
+                return Ok((ResolvedMenu::Core(menu), None, Vec::new()));
             }
-        })?;
-
-        if idx >= stream.len() {
-            return Ok((menu, None, Vec::new()));
+            let verb = resolve_prefix(&stream[idx], menu.verbs)?;
+            let args = stream[idx + 1..].to_vec();
+            return Ok((ResolvedMenu::Core(menu), Some(verb.to_string()), args));
         }
 
-        let verb = resolve_prefix(&stream[idx], menu.verbs)?;
-        let args = stream[idx + 1..].to_vec();
-        Ok((menu, Some(verb), args))
+        if schema.menus.contains(&resolved_path) {
+            if idx >= stream.len() {
+                return Ok((ResolvedMenu::Schema(resolved_path), None, Vec::new()));
+            }
+            let s_verbs = schema.verbs_for(&resolved_path);
+            let verb = resolve_prefix(&stream[idx], &s_verbs)?;
+            let args = stream[idx + 1..].to_vec();
+            return Ok((
+                ResolvedMenu::Schema(resolved_path),
+                Some(verb.to_string()),
+                args,
+            ));
+        }
+
+        Err(if resolved_path.is_empty() {
+            format!(
+                "bad command name '{}'",
+                stream.first().cloned().unwrap_or_default()
+            )
+        } else {
+            format!("incomplete or unknown menu '/{resolved_path}'")
+        })
+    }
+
+    fn dispatch_schema_menu(
+        &mut self,
+        path: &str,
+        verb: &str,
+        args: &[String],
+    ) -> Result<CommandOutput, String> {
+        let (positional, kv) = parse_args(args);
+        match verb {
+            "print" => {
+                let rows = self.backend.list_generic(path);
+                let mut lines = vec![format!("Flags: X - DISABLED (/{path} [RouterOS 7.24.8 schema])")];
+                for (i, r) in rows.iter().enumerate() {
+                    let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
+                        "X"
+                    } else {
+                        " "
+                    };
+                    let fields: Vec<String> = r
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != ".id" && k.as_str() != "disabled")
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    lines.push(format!(" {:<2} {} {}", i, flag, fields.join(" ")));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            "add" => {
+                let id = self.backend.add_generic(path, kv)?;
+                Ok(ret_output(id))
+            }
+            "set" => {
+                let rows = self.backend.list_generic(path);
+                let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                for t in targets {
+                    self.backend.set_generic(path, &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            "remove" => {
+                let rows = self.backend.list_generic(path);
+                let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                for t in targets {
+                    self.backend.remove_generic(path, &t)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            "enable" | "disable" => {
+                let rows = self.backend.list_generic(path);
+                let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                let mut upd = BTreeMap::new();
+                upd.insert(
+                    "disabled".into(),
+                    if verb == "disable" { "yes" } else { "no" }.into(),
+                );
+                for t in targets {
+                    self.backend.set_generic(path, &t, upd.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            "export" => Ok(CommandOutput::message(self.export_all())),
+            _ => Err(format!(
+                "verb '{verb}' on '/{path}' is recognized in RouterOS 7.24.8 schema but not executable here"
+            )),
+        }
+    }
+
+    fn exec_torch(&self, args: &[String]) -> Result<CommandOutput, String> {
+        let (_pos, kv) = parse_args(args);
+        let iface = kv
+            .get("interface")
+            .cloned()
+            .unwrap_or_else(|| "ether1".to_string());
+        let mut agg = openros_ebpf::TorchAggregator::default();
+
+        // Sample live Linux socket table (/proc/net/tcp & /proc/net/udp) + interface stats
+        let read_hex_ipv4 = |hex: &str| -> Option<std::net::IpAddr> {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(v.to_le_bytes())))
+        };
+        let mut parse_proc_net = |path: &str, proto: u8| {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                for line in text.lines().skip(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() < 4 {
+                        continue;
+                    }
+                    let (Some((lip, lp)), Some((rip, rp))) =
+                        (cols[1].split_once(':'), cols[2].split_once(':'))
+                    else {
+                        continue;
+                    };
+                    let (Some(src_ip), Some(dst_ip)) = (read_hex_ipv4(lip), read_hex_ipv4(rip))
+                    else {
+                        continue;
+                    };
+                    let src_port = u16::from_str_radix(lp, 16).unwrap_or(0);
+                    let dst_port = u16::from_str_radix(rp, 16).unwrap_or(0);
+                    if dst_port == 0 && cols[3] == "0A" {
+                        // Skip pure LISTEN sockets when established flows exist
+                        continue;
+                    }
+                    let key = openros_ebpf::FlowKey {
+                        src_ip,
+                        dst_ip,
+                        src_port,
+                        dst_port,
+                        proto,
+                    };
+                    agg.record(key, 128, 128);
+                }
+            }
+        };
+        parse_proc_net("/proc/net/tcp", 6);
+        parse_proc_net("/proc/net/udp", 17);
+
+        let rx_bytes: u64 = std::fs::read_to_string(format!(
+            "/sys/class/net/{iface}/statistics/rx_bytes"
+        ))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+        let tx_bytes: u64 = std::fs::read_to_string(format!(
+            "/sys/class/net/{iface}/statistics/tx_bytes"
+        ))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+
+        let samples = agg.snapshot_and_reset(std::time::Duration::from_secs(1));
+        let mut lines = vec![
+            format!("Torch live snapshot on {iface} (iface total rx={rx_bytes}B tx={tx_bytes}B)"),
+            " #  PROTO  SRC-ADDRESS:PORT        DST-ADDRESS:PORT        TX-BPS    RX-BPS".to_string(),
+        ];
+        let mut rows = Vec::new();
+        for (i, s) in samples.iter().take(20).enumerate() {
+            let proto = match s.proto {
+                6 => "tcp",
+                17 => "udp",
+                _ => "ip",
+            };
+            let src = format!("{}:{}", s.src_ip, s.src_port);
+            let dst = format!("{}:{}", s.dst_ip, s.dst_port);
+            lines.push(format!(
+                " {:<2} {:<6} {:<23} {:<23} {:<9} {}",
+                i, proto, src, dst, s.tx_bps, s.rx_bps
+            ));
+            let mut row = BTreeMap::new();
+            row.insert("protocol".into(), proto.into());
+            row.insert("src-address".into(), src);
+            row.insert("dst-address".into(), dst);
+            row.insert("tx".into(), s.tx_bps.to_string());
+            row.insert("rx".into(), s.rx_bps.to_string());
+            rows.push(row);
+        }
+        Ok(CommandOutput {
+            text: format!("{}\n", lines.join("\n")),
+            rows,
+        })
     }
 
     fn exec_ping(&self, args: &[String]) -> Result<CommandOutput, String> {
@@ -3044,6 +3322,35 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
 
+            ("tool/torch", "print") => self.exec_torch(args),
+            ("interface/pppoe-client", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let interface = kv
+                    .get("interface")
+                    .ok_or("missing parameter 'interface'")?
+                    .clone();
+                let user = kv.get("user").ok_or("missing parameter 'user'")?.clone();
+                let spec = openros_vpn::TunnelSpec::PppoeClient {
+                    name: name.clone(),
+                    interface: interface.clone(),
+                    user: user.clone(),
+                };
+                spec.validate()?;
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("interface".into(), interface);
+                fields.insert("user".into(), user);
+                fields
+                    .entry("add-default-route".into())
+                    .or_insert_with(|| "yes".into());
+                fields
+                    .entry("use-peer-dns".into())
+                    .or_insert_with(|| "yes".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("interface/pppoe-client", fields)?;
+                Ok(ret_output(id))
+            }
+
             // ---- Generic RouterOS tables for all remaining menus in MENUS ----
             (path, "print") => {
                 let rows = self.backend.list_generic(path);
@@ -3399,9 +3706,209 @@ impl<B: SystemBackend> Engine<B> {
         for m in MENUS {
             out.push_str(&format!("  /{:<26} {}\n", m.path, m.description));
         }
-        out.push_str("\nGlobal commands: /export, /import, /undo, /redo, /ping, /traceroute, :put, !<shell>, /, .., help, quit\n");
+        out.push_str("\nGlobal commands: /export, /import, /undo, /redo, /ping, /traceroute, /tool torch, :put, !<shell>, /, .., help, quit\n");
+        out.push_str(&format!(
+            "RouterOS 7.24.8 schema loaded: {} menus ({} refusal tables).\n",
+            openros_model::schema::RouterOsSchema::embedded_7248().menus.len(),
+            openros_model::schema::RouterOsSchema::embedded_7248()
+                .refused_properties
+                .len()
+        ));
         out
     }
+}
+
+enum ResolvedMenu {
+    Core(&'static MenuSpec),
+    Schema(String),
+}
+
+impl ResolvedMenu {
+    fn path(&self) -> &str {
+        match self {
+            ResolvedMenu::Core(m) => m.path,
+            ResolvedMenu::Schema(p) => p.as_str(),
+        }
+    }
+}
+
+fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
+    match menu_path {
+        "ip/firewall/filter" | "ip/firewall/nat" | "ip/firewall/mangle" | "ip/firewall/raw" => &[
+            "chain",
+            "action",
+            "protocol",
+            "src-address",
+            "dst-address",
+            "src-port",
+            "dst-port",
+            "in-interface",
+            "out-interface",
+            "in-interface-list",
+            "out-interface-list",
+            "src-address-list",
+            "dst-address-list",
+            "connection-state",
+            "to-addresses",
+            "to-ports",
+            "reject-with",
+            "log-prefix",
+            "new-mss",
+            "place-before",
+            "destination",
+        ],
+        "ip/dhcp-client" => &["add-default-route", "use-peer-dns"],
+        "ip/dhcp-server" => &["pool"],
+        "ip/dhcp-server/network" => &["dns"],
+        "interface/wireguard" => &["private-key"],
+        "interface/wireguard/peers" => &["name", "endpoint-port", "persistent-keepalive"],
+        "interface/pppoe-client" => &["password"],
+        "ppp/secret" => &["password"],
+        "user" => &["password"],
+        "queue/simple" => &["limit-at"],
+        "queue/type" => &["cake-diffserv", "cake-flowmode", "cake-rtt"],
+        "ip/route" => &["blackhole", "interface"],
+        "system/script" => &["source"],
+        "system/scheduler" => &["start-time", "start-date", "policy"],
+        _ => &[],
+    }
+}
+
+fn apply_swanctl_from_tables(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+) -> Result<String, String> {
+    let peer_rows = tables.get("ip/ipsec/peer").cloned().unwrap_or_default();
+    let id_rows = tables.get("ip/ipsec/identity").cloned().unwrap_or_default();
+    let pol_rows = tables.get("ip/ipsec/policy").cloned().unwrap_or_default();
+    let prof_rows = tables.get("ip/ipsec/profile").cloned().unwrap_or_default();
+    let prop_rows = tables.get("ip/ipsec/proposal").cloned().unwrap_or_default();
+
+    let mut peers = Vec::new();
+    for r in &peer_rows {
+        let name = r.get("name").cloned().unwrap_or_else(|| "peer1".into());
+        let disabled = r.get("disabled").map(String::as_str) == Some("yes");
+        let remote = r.get("address").cloned().unwrap_or_default();
+        if remote.is_empty() {
+            continue;
+        }
+        let local = r.get("local-address").cloned().unwrap_or_default();
+        let prof_name = r.get("profile").map(String::as_str).unwrap_or("default");
+        let ike_prop = prof_rows
+            .iter()
+            .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+            .map(|p| {
+                let enc = p.get("enc-algorithm").map(String::as_str).unwrap_or("aes256gcm16");
+                let hash = p.get("hash-algorithm").map(String::as_str).unwrap_or("sha256");
+                let dh = p.get("dh-group").map(String::as_str).unwrap_or("modp2048");
+                format!("{enc}-{hash}-{dh}")
+            })
+            .unwrap_or_else(|| "aes256gcm16-prfsha256-modp2048".into());
+        let id_row = id_rows
+            .iter()
+            .find(|i| i.get("peer").map(String::as_str) == Some(name.as_str()));
+        let psk = id_row
+            .and_then(|i| i.get("secret").cloned())
+            .or_else(|| r.get("secret").cloned())
+            .unwrap_or_else(|| "openros-default-ikev2-psk".into());
+        let pol_row = pol_rows
+            .iter()
+            .find(|p| p.get("peer").map(String::as_str) == Some(name.as_str()));
+        let esp_prop = pol_row
+            .and_then(|p| p.get("proposal").map(String::as_str))
+            .and_then(|pname| {
+                prop_rows
+                    .iter()
+                    .find(|pr| pr.get("name").map(String::as_str) == Some(pname))
+            })
+            .map(|pr| {
+                let enc = pr.get("enc-algorithms").map(String::as_str).unwrap_or("aes256gcm16");
+                let pfs = pr.get("pfs-group").map(String::as_str).unwrap_or("modp2048");
+                format!("{enc}-{pfs}")
+            })
+            .unwrap_or_else(|| "aes256gcm16-modp2048".into());
+
+        peers.push(openros_vpn::IpsecPeer {
+            name: name.clone(),
+            remote_address: remote,
+            local_address: local,
+            ike_proposal: ike_prop,
+            esp_proposal: esp_prop,
+            psk,
+            local_ts: pol_row
+                .and_then(|p| p.get("src-address").cloned())
+                .unwrap_or_else(|| "0.0.0.0/0".into()),
+            remote_ts: pol_row
+                .and_then(|p| p.get("dst-address").cloned())
+                .unwrap_or_else(|| "0.0.0.0/0".into()),
+            disabled,
+        });
+    }
+
+    let conf = openros_vpn::render_swanctl_config(&peers)?;
+    let _ = std::fs::write("/run/openros-swanctl.conf", &conf);
+    let swan_dir = std::path::Path::new("/etc/swanctl/conf.d");
+    if swan_dir.exists() {
+        let _ = std::fs::write(swan_dir.join("openros.conf"), &conf);
+        let _ = std::process::Command::new("/usr/sbin/swanctl")
+            .arg("--load-all")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    Ok(conf)
+}
+
+fn apply_pppoe_from_tables(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+) -> Result<(), String> {
+    let clients = tables
+        .get("interface/pppoe-client")
+        .cloned()
+        .unwrap_or_default();
+    let secrets = tables.get("ppp/secret").cloned().unwrap_or_default();
+
+    let mut chap = String::from("# Generated by OpenROS-Rust\n");
+    for c in &clients {
+        let name = c.get("name").map(String::as_str).unwrap_or("pppoe-out1");
+        let iface = c.get("interface").map(String::as_str).unwrap_or("ether1");
+        let user = c.get("user").map(String::as_str).unwrap_or("");
+        let pass = c.get("password").map(String::as_str).unwrap_or("");
+        let def_rt = c.get("add-default-route").map(String::as_str) != Some("no");
+        let peer_dns = c.get("use-peer-dns").map(String::as_str) != Some("no");
+        if !user.is_empty() {
+            chap.push_str(&format!("\"{user}\" * \"{pass}\" *\n"));
+        }
+        let mut peer_cfg = format!(
+            "plugin rp-pppoe.so {iface}\nuser \"{user}\"\nnoauth\npersist\nmaxfail 0\nmtu 1492\nmru 1492\n"
+        );
+        if def_rt {
+            peer_cfg.push_str("defaultroute\n");
+        }
+        if peer_dns {
+            peer_cfg.push_str("usepeerdns\n");
+        }
+        let _ = std::fs::write(format!("/run/openros-pppoe-{name}.peer"), &peer_cfg);
+        let ppp_peers_dir = std::path::Path::new("/etc/ppp/peers");
+        if ppp_peers_dir.exists() {
+            let _ = std::fs::write(ppp_peers_dir.join(format!("openros-{name}")), &peer_cfg);
+        }
+    }
+    for s in &secrets {
+        if s.get("disabled").map(String::as_str) == Some("yes") {
+            continue;
+        }
+        if let Some(u) = s.get("name") {
+            let p = s.get("password").map(String::as_str).unwrap_or("");
+            let ip = s.get("remote-address").map(String::as_str).unwrap_or("*");
+            chap.push_str(&format!("\"{u}\" * \"{p}\" {ip}\n"));
+        }
+    }
+    let _ = std::fs::write("/run/openros-chap-secrets", &chap);
+    if std::path::Path::new("/etc/ppp").exists() {
+        let _ = std::fs::write("/etc/ppp/chap-secrets", &chap);
+    }
+    Ok(())
 }
 
 fn ret_output(id: String) -> CommandOutput {

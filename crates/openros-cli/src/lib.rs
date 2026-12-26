@@ -218,9 +218,12 @@ impl<B: SystemBackend> CliSession for LocalSession<'_, B> {
     }
 }
 
-/// Child menu segment names directly below `path_parts`.
+/// Child menu segment names directly below `path_parts` across core `MENUS` and all 519 RouterOS 7.24.8 schema menus.
 fn child_segments(path_parts: &[String]) -> Vec<String> {
-    let mut out = BTreeSet::new();
+    let mut out: BTreeSet<String> = openros_model::schema::RouterOsSchema::embedded_7248()
+        .child_segments(path_parts)
+        .into_iter()
+        .collect();
     for m in MENUS {
         let segs: Vec<&str> = m.path.split('/').collect();
         if segs.len() > path_parts.len()
@@ -418,11 +421,69 @@ fn parameters_for(menu: &MenuSpec, verb: &str) -> Vec<&'static str> {
         ],
         ("queue/type", "add" | "set") => vec!["name", "kind", "cake-diffserv", "cake-flowmode"],
         ("system/ntp/client", "set") => vec!["enabled", "mode", "servers"],
-        ("routing/bgp/connection", "add" | "set") => {
-            vec!["name", "local-as", "remote-as", "remote-address", "disabled"]
+        ("routing/bgp/connection", "add" | "set") => vec![
+            "name",
+            "local-as",
+            "remote-as",
+            "remote-address",
+            "router-id",
+            "input-filter",
+            "output-filter",
+            "use-bfd",
+            "redistribute-static",
+            "redistribute-connected",
+            "disabled",
+        ],
+        ("routing/ospf/instance", "add" | "set") => {
+            vec!["name", "router-id", "redistribute-static", "disabled"]
         }
-        ("routing/ospf/area", "add" | "set") => vec!["name", "area-id", "disabled"],
-        ("routing/filter/rule", "add" | "set") => vec!["chain", "prefix", "action", "disabled"],
+        ("routing/ospf/area", "add" | "set") => vec!["name", "area-id", "instance", "disabled"],
+        ("routing/ospf/interface-template", "add" | "set") => {
+            vec!["area", "networks", "interfaces", "passive", "disabled"]
+        }
+        ("routing/filter/rule", "add" | "set") => {
+            vec!["chain", "prefix", "action", "local-pref", "disabled"]
+        }
+        ("routing/bfd/configuration", "add" | "set") => {
+            vec!["interfaces", "min-tx", "min-rx", "multiplier", "disabled"]
+        }
+        ("routing/table", "add" | "set") => vec!["name", "fib", "disabled", "comment"],
+        ("mpls/ldp", "add" | "set") => {
+            vec!["lsr-id", "transport-addresses", "interfaces", "disabled"]
+        }
+        ("ip/ipsec/peer", "add" | "set") => vec![
+            "name",
+            "address",
+            "local-address",
+            "profile",
+            "exchange-mode",
+            "disabled",
+        ],
+        ("ip/ipsec/identity", "add" | "set") => vec!["peer", "auth-method", "secret", "disabled"],
+        ("ip/ipsec/policy", "add" | "set") => {
+            vec!["peer", "src-address", "dst-address", "proposal", "disabled"]
+        }
+        ("ip/ipsec/profile", "add" | "set") => {
+            vec!["name", "enc-algorithm", "hash-algorithm", "dh-group"]
+        }
+        ("ip/ipsec/proposal", "add" | "set") => {
+            vec!["name", "enc-algorithms", "auth-algorithms", "pfs-group"]
+        }
+        ("interface/pppoe-client", "add" | "set") => vec![
+            "name",
+            "interface",
+            "user",
+            "password",
+            "add-default-route",
+            "use-peer-dns",
+            "disabled",
+        ],
+        ("ppp/secret", "add" | "set") => {
+            vec!["name", "password", "service", "local-address", "remote-address", "disabled"]
+        }
+        ("ppp/profile", "add" | "set") => {
+            vec!["name", "local-address", "remote-address", "dns-server"]
+        }
         ("system/identity", "set") => vec!["name"],
         ("system/script", "add" | "set") => vec!["name", "source", "comment"],
         ("system/scheduler", "add" | "set") => {

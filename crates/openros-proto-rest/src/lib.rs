@@ -66,10 +66,12 @@ const WEBFIG_HTML: &str = r#"<!doctype html>
   <button onclick="showTab('vlans',this)">VLANs</button>
   <button onclick="showTab('wireguard',this)">WireGuard VPN</button>
   <button onclick="showTab('tunnels',this)">VXLAN / Bonding / VRRP</button>
+  <button onclick="showTab('ipsec_ppp',this)">IPsec &amp; PPPoE</button>
   <button onclick="showTab('queues',this)">Queues (QoS)</button>
   <div class="sec">IP &amp; Routing</div>
   <button onclick="showTab('addresses',this)">IP Addresses</button>
   <button onclick="showTab('routes',this)">IP Routes</button>
+  <button onclick="showTab('bgp_ospf',this)">BGP / OSPF / FRR</button>
   <button onclick="showTab('arp',this)">ARP Table</button>
   <button onclick="showTab('dhcp',this)">DHCP Client / Server</button>
   <button onclick="showTab('dns',this)">DNS Settings &amp; Static</button>
@@ -81,6 +83,7 @@ const WEBFIG_HTML: &str = r#"<!doctype html>
   <button onclick="showTab('scripts',this)">Scripts &amp; Scheduler</button>
   <button onclick="showTab('files',this)">Files &amp; Backup</button>
   <button onclick="showTab('log',this)">Log</button>
+  <button onclick="showTab('torch',this)">Torch Live Monitor</button>
   <button onclick="showTab('terminal',this)">Web Terminal</button>
   <div id="authbar">
     <input id="u" value="admin" placeholder="User">
@@ -297,6 +300,37 @@ async function renderTab(){
         <button class="btn" onclick="execQuick('/queue simple add name='+document.getElementById('q_n').value+' target='+document.getElementById('q_t').value+' max-limit='+document.getElementById('q_m').value+' queue='+document.getElementById('q_k').value)">Add Queue</button></div>
         ${tbl(['.id','name','target','max-limit','queue','priority'], qs, r=>`<button class="btn del" onclick="execQuick('/queue simple remove ${esc(r['.id'])}')">Remove</button>`)}</div>
       <div class="card"><h2>Queue Types</h2>${tbl(['.id','name','kind'], qt)}</div>`;
+    } else if(currentTab==='bgp_ospf'){
+      const [bgp, ospf, flt, tbls] = await Promise.all([
+        api('GET','/rest/routing/bgp/connection'), api('GET','/rest/routing/ospf/area'),
+        api('GET','/rest/routing/filter/rule'), api('GET','/rest/routing/table')
+      ]);
+      el.innerHTML = `<div class="card"><h2>BGP Connections (FRR bgpd)</h2>
+        <div class="row"><input id="bg_n" placeholder="isp1"><input id="bg_la" placeholder="local-as (65001)"><input id="bg_ra" placeholder="remote-as (65002)"><input id="bg_ip" placeholder="remote-address">
+        <button class="btn" onclick="execQuick('/routing bgp connection add name='+document.getElementById('bg_n').value+' local-as='+document.getElementById('bg_la').value+' remote-as='+document.getElementById('bg_ra').value+' remote-address='+document.getElementById('bg_ip').value)">Add BGP</button></div>
+        ${tbl(['.id','name','local-as','remote-as','remote-address','disabled'], bgp, r=>`<button class="btn del" onclick="execQuick('/routing bgp connection remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>OSPF Areas (FRR ospfd)</h2>
+        <div class="row"><input id="os_n" placeholder="backbone"><input id="os_a" placeholder="0.0.0.0" value="0.0.0.0">
+        <button class="btn" onclick="execQuick('/routing ospf area add name='+document.getElementById('os_n').value+' area-id='+document.getElementById('os_a').value)">Add Area</button></div>
+        ${tbl(['.id','name','area-id','disabled'], ospf)}</div>
+      <div class="card"><h2>Routing Filters &amp; Tables</h2>
+        ${tbl(['.id','chain','prefix','action','local-pref'], flt)}
+        ${tbl(['.id','name','fib','disabled'], tbls)}</div>`;
+    } else if(currentTab==='ipsec_ppp'){
+      const [peers, pppoe] = await Promise.all([
+        api('GET','/rest/ip/ipsec/peer'), api('GET','/rest/interface/pppoe-client')
+      ]);
+      el.innerHTML = `<div class="card"><h2>IPsec Peers (strongSwan / swanctl)</h2>
+        <div class="row"><input id="is_n" placeholder="hq"><input id="is_a" placeholder="remote-ip">
+        <button class="btn" onclick="execQuick('/ip ipsec peer add name='+document.getElementById('is_n').value+' address='+document.getElementById('is_a').value)">Add IPsec Peer</button></div>
+        ${tbl(['.id','name','address','profile','exchange-mode','disabled'], peers, r=>`<button class="btn del" onclick="execQuick('/ip ipsec peer remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>PPPoE Clients (pppd)</h2>
+        <div class="row"><input id="pp_n" placeholder="pppoe-out1"><input id="pp_i" value="ether1"><input id="pp_u" placeholder="username"><input id="pp_p" type="password" placeholder="password">
+        <button class="btn" onclick="execQuick('/interface pppoe-client add name='+document.getElementById('pp_n').value+' interface='+document.getElementById('pp_i').value+' user='+document.getElementById('pp_u').value+' password='+JSON.stringify(document.getElementById('pp_p').value))">Add PPPoE</button></div>
+        ${tbl(['.id','name','interface','user','disabled'], pppoe, r=>`<button class="btn del" onclick="execQuick('/interface pppoe-client remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
+    } else if(currentTab==='torch'){
+      const res = await execCmd('/tool torch print');
+      el.innerHTML = `<div class="card"><h2>Torch Live Flow Monitor</h2><pre>${esc(res.text||'(no flows)')}</pre></div>`;
     } else if(currentTab==='ntp'){
       const rows = await api('GET','/rest/system/ntp/client');
       const n = rows[0]||{};

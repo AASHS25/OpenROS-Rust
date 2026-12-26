@@ -9,6 +9,7 @@ openros-auth = { path = "../../crates/openros-auth" }
 openros-backup = { path = "../../crates/openros-backup" }
 openros-cli = { path = "../../crates/openros-cli" }
 openros-daemons = { path = "../../crates/openros-daemons" }
+openros-ebpf = { path = "../../crates/openros-ebpf" }
 openros-engine = { path = "../../crates/openros-engine" }
 openros-firewall = { path = "../../crates/openros-firewall" }
 openros-model = { path = "../../crates/openros-model" }
