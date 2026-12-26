@@ -168,11 +168,25 @@ pub const MENUS: &[MenuSpec] = &[
         description: "Reboot the router",
     },
     MenuSpec {
+        path: "system/restart",
+        singleton: true,
+        columns: &[],
+        verbs: &["run"],
+        description: "Reboot the router (alias for /system reboot)",
+    },
+    MenuSpec {
         path: "system/shutdown",
         singleton: true,
         columns: &[],
         verbs: &["run"],
         description: "Power off the router",
+    },
+    MenuSpec {
+        path: "disk",
+        singleton: false,
+        columns: &["slot", "device", "type", "model", "size", "fs", "label", "mount-point"],
+        verbs: &["print"],
+        description: "Detected storage block devices (/dev/vda, /dev/sda, /dev/nvme*)",
     },
     MenuSpec {
         path: "system/reset-configuration",

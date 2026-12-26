@@ -328,6 +328,7 @@ impl<B: SystemBackend> Engine<B> {
         match verb {
             None => {
                 if menu_path == "system/reboot"
+                    || menu_path == "system/restart"
                     || menu_path == "system/shutdown"
                     || menu_path == "system/reset-configuration"
                     || menu_path == "system/install"
@@ -1104,19 +1105,67 @@ impl<B: SystemBackend> Engine<B> {
                     rows: vec![row],
                 })
             }
-            ("system/reboot", "run") => {
+            ("system/reboot" | "system/restart", "run") => {
                 if self.backend.backend_name() == "mock" {
                     return Ok(CommandOutput::message("Rebooting (mock)...\n"));
                 }
-                let _ = std::process::Command::new("reboot").status();
+                let _ = self.persist_if_enabled();
+                self.record_log("system,warning", format!("system reboot initiated by {actor}"));
+                trigger_linux_power(true);
                 Ok(CommandOutput::message("System is rebooting...\n"))
             }
             ("system/shutdown", "run") => {
                 if self.backend.backend_name() == "mock" {
                     return Ok(CommandOutput::message("Shutting down (mock)...\n"));
                 }
-                let _ = std::process::Command::new("poweroff").status();
+                let _ = self.persist_if_enabled();
+                self.record_log("system,warning", format!("system shutdown initiated by {actor}"));
+                trigger_linux_power(false);
                 Ok(CommandOutput::message("System is shutting down...\n"))
+            }
+            ("disk", "print") => {
+                let disks = if self.backend.backend_name() == "mock" {
+                    Vec::new()
+                } else {
+                    openros_sys::discover_block_disks()
+                };
+                let mut rows = Vec::new();
+                let mut lines = vec![
+                    " #  SLOT        DEVICE          TYPE         SIZE       FS        LABEL          MOUNT        MODEL".to_string(),
+                ];
+                for (i, d) in disks.iter().enumerate() {
+                    let size_str = format_disk_size(d.size_bytes);
+                    lines.push(format!(
+                        " {:<2} {:<11} {:<15} {:<12} {:<10} {:<9} {:<14} {:<12} {}",
+                        i,
+                        d.slot,
+                        d.device,
+                        d.interface,
+                        size_str,
+                        if d.fs.is_empty() { "-" } else { &d.fs },
+                        if d.label.is_empty() { "-" } else { &d.label },
+                        if d.mount_point.is_empty() { "-" } else { &d.mount_point },
+                        d.model,
+                    ));
+                    let mut row = BTreeMap::new();
+                    row.insert(".id".into(), format!("*D{:X}", i + 1));
+                    row.insert("slot".into(), d.slot.clone());
+                    row.insert("device".into(), d.device.clone());
+                    row.insert("type".into(), d.interface.clone());
+                    row.insert("model".into(), d.model.clone());
+                    row.insert("size".into(), size_str);
+                    row.insert("fs".into(), d.fs.clone());
+                    row.insert("label".into(), d.label.clone());
+                    row.insert("mount-point".into(), d.mount_point.clone());
+                    rows.push(row);
+                }
+                if disks.is_empty() {
+                    lines.push(" (no block storage disks detected)".to_string());
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
             }
             ("system/reset-configuration", "run") => {
                 let mut fresh = openros_sys::MockBackend::new().snapshot();
@@ -3849,69 +3898,298 @@ impl<B: SystemBackend> Engine<B> {
                 let status = if let Some(ref dev) = persistent {
                     format!("persistent ({dev} mounted on /rw)")
                 } else {
-                    "volatile (tmpfs on /rw; run '/system install disk=/dev/vda' to persist)".into()
+                    "volatile (tmpfs on /rw; run '/system install disk=/dev/vda' or '/dev/sda' to install)".into()
                 };
+                let disks = if self.backend.backend_name() == "mock" {
+                    Vec::new()
+                } else {
+                    openros_sys::discover_block_disks()
+                };
+                let mut text = format!("  status: {status}\n");
+                let installable: Vec<&openros_sys::BlockDiskInfo> =
+                    disks.iter().filter(|d| !d.is_cdrom).collect();
+                if installable.is_empty() {
+                    text.push_str("  available-disks: none detected (attach a VirtIO/SATA/SCSI/NVMe disk)\n");
+                } else {
+                    text.push_str("  available-disks:\n");
+                    for d in &installable {
+                        text.push_str(&format!(
+                            "    - {} ({}, {}, {})\n",
+                            d.device,
+                            format_disk_size(d.size_bytes),
+                            d.interface,
+                            d.model
+                        ));
+                    }
+                }
                 let mut row = BTreeMap::new();
                 row.insert("disk".into(), persistent.unwrap_or_else(|| "none".into()));
-                row.insert("status".into(), status.clone());
+                row.insert("status".into(), status);
                 Ok(CommandOutput {
-                    text: format!("  status: {status}\n"),
+                    text,
                     rows: vec![row],
                 })
             }
             ("system/install", "run") => {
-                let disk = kv
-                    .get("disk")
-                    .or_else(|| positional.first())
-                    .ok_or("usage: /system install disk=/dev/vda")?
-                    .clone();
+                let raw_disk = match kv.get("disk").or_else(|| positional.first()) {
+                    Some(d) => d.clone(),
+                    None => {
+                        let disks = if self.backend.backend_name() == "mock" {
+                            Vec::new()
+                        } else {
+                            openros_sys::discover_block_disks()
+                        };
+                        let avail: Vec<String> = disks
+                            .iter()
+                            .filter(|d| !d.is_cdrom)
+                            .map(|d| format!("{} ({})", d.device, format_disk_size(d.size_bytes)))
+                            .collect();
+                        let hint = if avail.is_empty() {
+                            "no target disks detected".into()
+                        } else {
+                            format!("detected disks: {}", avail.join(", "))
+                        };
+                        return Err(format!("usage: /system install disk=/dev/vda ({hint})"));
+                    }
+                };
+                let disk = if raw_disk.starts_with("/dev/") {
+                    raw_disk
+                } else {
+                    format!("/dev/{raw_disk}")
+                };
                 if !disk.starts_with("/dev/") || disk.contains("..") {
                     return Err(format!("invalid target block device '{disk}'"));
                 }
                 if self.backend.backend_name() == "mock" {
                     return Ok(CommandOutput::message(format!(
-                        "Simulated persistent install on {disk} (OPENROS-DATA)\n"
+                        "Simulated bootable install on {disk} (OPENROSBOOT + OPENROS-DATA)\n"
                     )));
                 }
                 if !std::path::Path::new(&disk).exists() {
-                    return Err(format!("block device '{disk}' not found"));
+                    let disks = openros_sys::discover_block_disks();
+                    let avail: Vec<String> = disks
+                        .iter()
+                        .filter(|d| !d.is_cdrom)
+                        .map(|d| {
+                            format!(
+                                "{} ({}, {})",
+                                d.device,
+                                format_disk_size(d.size_bytes),
+                                d.interface
+                            )
+                        })
+                        .collect();
+                    let hint = if avail.is_empty() {
+                        "no disks detected in /sys/block".into()
+                    } else {
+                        format!("detected disks: {}", avail.join(", "))
+                    };
+                    return Err(format!("block device '{disk}' not found ({hint})"));
                 }
-                let mkfs = if std::path::Path::new("/sbin/mkfs.ext4").exists() {
+
+                // Refuse to overwrite the live boot medium currently mounted on /mnt/iso
+                if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+                    for line in mounts.lines() {
+                        let cols: Vec<&str> = line.split_whitespace().collect();
+                        if cols.len() >= 2
+                            && cols[1] == "/mnt/iso"
+                            && (cols[0] == disk || cols[0].starts_with(&disk))
+                        {
+                            return Err(format!(
+                                "refusing to overwrite active boot medium '{}' mounted on /mnt/iso",
+                                cols[0]
+                            ));
+                        }
+                    }
+                }
+
+                let mkfs_ext4 = if std::path::Path::new("/sbin/mkfs.ext4").exists() {
                     "/sbin/mkfs.ext4"
+                } else if std::path::Path::new("/usr/sbin/mkfs.ext4").exists() {
+                    "/usr/sbin/mkfs.ext4"
                 } else {
                     "mkfs.ext4"
                 };
-                let out = std::process::Command::new(mkfs)
-                    .args(["-F", "-q", "-L", "OPENROS-DATA", &disk])
+
+                let dev_name = disk.trim_start_matches("/dev/");
+                let disk_bytes = std::fs::read_to_string(format!("/sys/block/{dev_name}/size"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .saturating_mul(512);
+                let has_boot_src = std::path::Path::new("/mnt/iso/boot/vmlinuz").exists()
+                    && std::path::Path::new("/mnt/iso/boot/initramfs.cpio.xz").exists()
+                    && std::path::Path::new("/mnt/iso/boot/system.sqfs").exists();
+                let has_sfdisk = std::path::Path::new("/sbin/sfdisk").exists();
+                let has_mkfs_vfat = std::path::Path::new("/sbin/mkfs.vfat").exists();
+
+                let use_full_bootable =
+                    has_boot_src && has_sfdisk && has_mkfs_vfat && disk_bytes >= 180 * 1024 * 1024;
+
+                let data_dev = if use_full_bootable {
+                    let (p1, p2) = if disk.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                        (format!("{disk}p1"), format!("{disk}p2"))
+                    } else {
+                        (format!("{disk}1"), format!("{disk}2"))
+                    };
+                    // Best-effort unmount any existing mounts on target disk/partitions
+                    for d in [&disk, &p1, &p2] {
+                        let _ = std::process::Command::new("umount").arg(d).status();
+                    }
+
+                    // 1. Partition MBR: p1 = 128 MiB FAT32 bootable ESP (offset 2048 for GRUB gap), p2 = rest ext4
+                    let mut child = std::process::Command::new("/sbin/sfdisk")
+                        .args(["--wipe", "always", "--force", &disk])
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .map_err(|e| format!("failed to run sfdisk: {e}"))?;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        let script =
+                            "label: dos\nstart=2048, size=262144, type=c, bootable\ntype=83\n";
+                        let _ = stdin.write_all(script.as_bytes());
+                    }
+                    let sf_out = child
+                        .wait_with_output()
+                        .map_err(|e| format!("sfdisk wait failed: {e}"))?;
+                    if !sf_out.status.success() {
+                        return Err(format!(
+                            "sfdisk failed on {disk}: {}",
+                            String::from_utf8_lossy(&sf_out.stderr).trim()
+                        ));
+                    }
+                    let _ = std::process::Command::new("blockdev")
+                        .args(["--rereadpt", &disk])
+                        .status();
+                    for _ in 0..30 {
+                        if std::path::Path::new(&p1).exists() && std::path::Path::new(&p2).exists()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    if !std::path::Path::new(&p1).exists() || !std::path::Path::new(&p2).exists() {
+                        return Err(format!(
+                            "partitions {p1}/{p2} did not appear after partitioning {disk}"
+                        ));
+                    }
+
+                    // 2. Format p1 (FAT32 boot + UEFI ESP) and copy kernel, initramfs, system.sqfs, GRUB
+                    let vf_out = std::process::Command::new("/sbin/mkfs.vfat")
+                        .args(["-F", "32", "-n", "OPENROSBOOT", &p1])
+                        .output()
+                        .map_err(|e| format!("mkfs.vfat failed: {e}"))?;
+                    if !vf_out.status.success() {
+                        return Err(format!(
+                            "mkfs.vfat failed on {p1}: {}",
+                            String::from_utf8_lossy(&vf_out.stderr).trim()
+                        ));
+                    }
+                    let _ = std::fs::create_dir_all("/mnt/install-boot");
+                    let mnt1 = std::process::Command::new("mount")
+                        .args(["-t", "vfat", &p1, "/mnt/install-boot"])
+                        .output()
+                        .map_err(|e| format!("mount {p1} failed: {e}"))?;
+                    if !mnt1.status.success() {
+                        return Err(format!(
+                            "mount {p1} failed: {}",
+                            String::from_utf8_lossy(&mnt1.stderr).trim()
+                        ));
+                    }
+                    let copy_res = (|| -> Result<(), String> {
+                        std::fs::create_dir_all("/mnt/install-boot/boot/grub")
+                            .map_err(|e| format!("mkdir boot/grub failed: {e}"))?;
+                        std::fs::create_dir_all("/mnt/install-boot/EFI/BOOT")
+                            .map_err(|e| format!("mkdir EFI/BOOT failed: {e}"))?;
+                        for f in ["vmlinuz", "initramfs.cpio.xz", "system.sqfs"] {
+                            std::fs::copy(
+                                format!("/mnt/iso/boot/{f}"),
+                                format!("/mnt/install-boot/boot/{f}"),
+                            )
+                            .map_err(|e| format!("copy {f} failed: {e}"))?;
+                        }
+                        if std::path::Path::new("/usr/lib/openros-boot/grub.cfg").exists() {
+                            std::fs::copy(
+                                "/usr/lib/openros-boot/grub.cfg",
+                                "/mnt/install-boot/boot/grub/grub.cfg",
+                            )
+                            .map_err(|e| format!("copy grub.cfg failed: {e}"))?;
+                        }
+                        if std::path::Path::new("/usr/lib/openros-boot/BOOTX64.EFI").exists() {
+                            std::fs::copy(
+                                "/usr/lib/openros-boot/BOOTX64.EFI",
+                                "/mnt/install-boot/EFI/BOOT/BOOTX64.EFI",
+                            )
+                            .map_err(|e| format!("copy BOOTX64.EFI failed: {e}"))?;
+                        }
+                        Ok(())
+                    })();
+                    let _ = std::process::Command::new("sync").status();
+                    let _ = std::process::Command::new("umount")
+                        .arg("/mnt/install-boot")
+                        .status();
+                    copy_res?;
+
+                    // 3. Install BIOS GRUB (boot.img[0..440] into MBR + core.img into post-MBR gap sector 1)
+                    if let (Ok(boot_img), Ok(core_img)) = (
+                        std::fs::read("/usr/lib/openros-boot/boot.img"),
+                        std::fs::read("/usr/lib/openros-boot/core.img"),
+                    ) && boot_img.len() >= 440
+                    {
+                        use std::io::{Seek, SeekFrom, Write};
+                        let mut f = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&disk)
+                            .map_err(|e| format!("open {disk} for GRUB MBR failed: {e}"))?;
+                        f.seek(SeekFrom::Start(0))
+                            .map_err(|e| format!("seek MBR failed: {e}"))?;
+                        f.write_all(&boot_img[..440])
+                            .map_err(|e| format!("write GRUB boot.img failed: {e}"))?;
+                        f.seek(SeekFrom::Start(512))
+                            .map_err(|e| format!("seek sector 1 failed: {e}"))?;
+                        f.write_all(&core_img)
+                            .map_err(|e| format!("write GRUB core.img failed: {e}"))?;
+                        f.sync_all()
+                            .map_err(|e| format!("sync GRUB MBR failed: {e}"))?;
+                    }
+                    p2
+                } else {
+                    disk.clone()
+                };
+
+                // 4. Format persistent data volume (OPENROS-DATA ext4) and copy live config + files
+                let out = std::process::Command::new(mkfs_ext4)
+                    .args(["-F", "-q", "-L", "OPENROS-DATA", &data_dev])
                     .output()
-                    .map_err(|e| format!("failed to run {mkfs}: {e}"))?;
+                    .map_err(|e| format!("failed to run {mkfs_ext4}: {e}"))?;
                 if !out.status.success() {
                     return Err(format!(
-                        "mkfs.ext4 failed on {disk}: {}",
+                        "mkfs.ext4 failed on {data_dev}: {}",
                         String::from_utf8_lossy(&out.stderr).trim()
                     ));
                 }
                 let _ = std::fs::create_dir_all("/mnt/persist");
                 let mnt = std::process::Command::new("mount")
-                    .args(["-t", "ext4", &disk, "/mnt/persist"])
+                    .args(["-t", "ext4", &data_dev, "/mnt/persist"])
                     .output()
                     .map_err(|e| format!("mount failed: {e}"))?;
                 if !mnt.status.success() {
                     return Err(format!(
-                        "mount {disk} failed: {}",
+                        "mount {data_dev} failed: {}",
                         String::from_utf8_lossy(&mnt.stderr).trim()
                     ));
                 }
                 let _ = std::fs::create_dir_all("/mnt/persist/etc/openros");
                 let _ = std::fs::create_dir_all("/mnt/persist/files");
                 let _ = std::fs::write("/mnt/persist/.openros-data", "OPENROS-DATA\n");
-                // Persist current live config directly onto the newly formatted disk
                 let snap = self.backend.snapshot();
                 let store = openros_store::ConfigStore::new(
                     std::path::PathBuf::from("/mnt/persist/etc/openros/config.json"),
                 );
                 store.save(&snap)?;
-                // Also copy any existing files in /rw/files
                 if let Ok(rd) = std::fs::read_dir(&self.files_dir) {
                     for ent in rd.flatten() {
                         if ent.path().is_file() {
@@ -3926,9 +4204,15 @@ impl<B: SystemBackend> Engine<B> {
                 let _ = std::process::Command::new("umount")
                     .arg("/mnt/persist")
                     .status();
-                Ok(CommandOutput::message(format!(
-                    "Installed OPENROS-DATA persistent ext4 volume on {disk} and saved current configuration.\nReboot to mount {disk} automatically on /rw.\n"
-                )))
+                if use_full_bootable {
+                    Ok(CommandOutput::message(format!(
+                        "Installed bootable OpenROS-Rust (BIOS + UEFI) onto {disk} and saved current config to {data_dev} (OPENROS-DATA).\nYou can now eject the ISO and run '/system reboot' to boot directly from {disk}.\n"
+                    )))
+                } else {
+                    Ok(CommandOutput::message(format!(
+                        "Installed OPENROS-DATA persistent ext4 volume on {data_dev} and saved current configuration.\nReboot to mount {data_dev} automatically on /rw.\n"
+                    )))
+                }
             }
             ("interface/pppoe-client", "add") => {
                 let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
@@ -4731,6 +5015,48 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ipv6/dhcp-client" => &["interface", "pool-name", "pool-prefix-length", "request"],
         _ => &[],
     }
+}
+
+fn format_disk_size(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn trigger_linux_power(reboot: bool) {
+    std::thread::spawn(move || {
+        // Brief pause so CLI / SSH / WinBox / REST reply flushes to the user first
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _ = std::process::Command::new("sync").status();
+        let _ = std::process::Command::new("mount")
+            .args(["-o", "remount,ro", "/rw"])
+            .status();
+        let _ = std::process::Command::new("sync").status();
+
+        // PID 1 in OpenROS-Rust is a minimal /sbin/init shell script, not BusyBox init,
+        // so we MUST pass `-f` to call the Linux reboot(2) syscall directly.
+        let primary = if reboot { "/bin/reboot" } else { "/bin/poweroff" };
+        let fallback = if reboot { "reboot" } else { "poweroff" };
+        let ok = std::process::Command::new(primary)
+            .arg("-f")
+            .status()
+            .or_else(|_| std::process::Command::new(fallback).arg("-f").status())
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = std::fs::write("/proc/sysrq-trigger", if reboot { "b\n" } else { "o\n" });
+        }
+    });
 }
 
 fn read_mndp_neighbors() -> Vec<BTreeMap<String, String>> {

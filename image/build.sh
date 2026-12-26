@@ -89,11 +89,11 @@ chmod +x "$INITRD_DIR/init"
 (cd "$INITRD_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz -9 --check=crc32 > "$OUT/initramfs.cpio.xz")
 
 log "Building minimal musl SquashFS rootfs..."
-mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tmp,root}
+mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tmp,root,mnt/iso}
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
-for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt; do
+for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk; do
     ln -sf busybox "$ROOTFS_DIR/bin/$cmd"
 done
 
@@ -225,8 +225,33 @@ EOF
     fi
 fi
 if [ -x /usr/sbin/mkfs.ext4 ]; then
-    log "Bundling mkfs.ext4 for persistent /system/install disk setup..."
+    log "Bundling mkfs.ext4, mkfs.vfat, sfdisk & GRUB boot assets for self-booting /system/install..."
     bundle_bin_with_libs /usr/sbin/mkfs.ext4 "$ROOTFS_DIR/sbin/mkfs.ext4"
+    [ -f /etc/mke2fs.conf ] && cp -L /etc/mke2fs.conf "$ROOTFS_DIR/etc/mke2fs.conf"
+fi
+if [ -x /sbin/mkfs.vfat ]; then
+    bundle_bin_with_libs /sbin/mkfs.vfat "$ROOTFS_DIR/sbin/mkfs.vfat"
+elif [ -x /usr/sbin/mkfs.vfat ]; then
+    bundle_bin_with_libs /usr/sbin/mkfs.vfat "$ROOTFS_DIR/sbin/mkfs.vfat"
+fi
+if [ -x /sbin/sfdisk ]; then
+    bundle_bin_with_libs /sbin/sfdisk "$ROOTFS_DIR/sbin/sfdisk"
+elif [ -x /usr/sbin/sfdisk ]; then
+    bundle_bin_with_libs /usr/sbin/sfdisk "$ROOTFS_DIR/sbin/sfdisk"
+fi
+mkdir -p "$ROOTFS_DIR/usr/lib/openros-boot"
+cp "$HERE/grub.cfg" "$ROOTFS_DIR/usr/lib/openros-boot/grub.cfg"
+if [ -f /usr/lib/grub/i386-pc/boot.img ] && command -v grub-mkimage >/dev/null 2>&1; then
+    cp /usr/lib/grub/i386-pc/boot.img "$ROOTFS_DIR/usr/lib/openros-boot/boot.img"
+    grub-mkimage -O i386-pc -p "(hd0,msdos1)/boot/grub" \
+        -o "$ROOTFS_DIR/usr/lib/openros-boot/core.img" \
+        biosdisk part_msdos fat ext2 normal linux configfile search search_fs_file search_label
+fi
+if command -v grub-mkstandalone >/dev/null 2>&1; then
+    grub-mkstandalone -O x86_64-efi \
+        --locales="" --themes="" --fonts="" \
+        -o "$ROOTFS_DIR/usr/lib/openros-boot/BOOTX64.EFI" \
+        "boot/grub/grub.cfg=$HERE/grub.cfg"
 fi
 if [ -x /usr/sbin/bridge ]; then
     log "Bundling iproute2 bridge utility for VLAN filtering, FDB & MDB..."

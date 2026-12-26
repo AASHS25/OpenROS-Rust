@@ -23,10 +23,10 @@ if [ -n "$DEBUG_SHELL" ]; then
     exec /bin/sh
 fi
 
-# Locate boot medium containing system.sqfs (retry briefly for slow CD/USB probes)
+# Locate boot medium containing system.sqfs (retry briefly for slow CD/USB/disk probes)
 FOUND_ISO=0
 for attempt in 1 2 3 4 5; do
-    for dev in /dev/sr0 /dev/cdrom /dev/vda /dev/sda /dev/vdb /dev/sdb; do
+    for dev in /dev/sr0 /dev/cdrom /dev/vda1 /dev/sda1 /dev/nvme0n1p1 /dev/vdb1 /dev/sdb1 /dev/vda /dev/sda /dev/vdb /dev/sdb; do
         [ -b "$dev" ] || continue
         if mount -o ro "$dev" /mnt/iso 2>/dev/null; then
             if [ -f "/mnt/iso/boot/$ROOTFILE" ]; then
@@ -50,7 +50,7 @@ mount -t overlay overlay -o lowerdir=/mnt/ro,upperdir=/mnt/overlay/upper,workdir
 # Discover optional persistent ext4 volume initialized by OpenROS (/system install)
 mkdir -p /mnt/newroot/rw
 DATA_DEV=""
-for dev in /dev/vda /dev/vda1 /dev/sda /dev/sda1 /dev/vdb /dev/vdb1 /dev/sdb /dev/sdb1 /dev/nvme0n1 /dev/nvme0n1p1; do
+for dev in /dev/vda2 /dev/sda2 /dev/nvme0n1p2 /dev/vdb2 /dev/sdb2 /dev/vda1 /dev/sda1 /dev/nvme0n1p1 /dev/vda /dev/sda /dev/vdb /dev/sdb /dev/nvme0n1; do
     [ -b "$dev" ] || continue
     if mount -t ext4 -o noatime "$dev" /mnt/newroot/rw 2>/dev/null; then
         if [ -f /mnt/newroot/rw/.openros-data ] || [ -f /mnt/newroot/rw/etc/openros/config.json ]; then
@@ -68,10 +68,11 @@ else
     mkdir -p /mnt/newroot/rw/etc/openros /mnt/newroot/rw/files
 fi
 
-mkdir -p /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev /mnt/newroot/run
+mkdir -p /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev /mnt/newroot/run /mnt/newroot/mnt/iso
 mount --move /proc /mnt/newroot/proc
 mount --move /sys /mnt/newroot/sys
 mount --move /dev /mnt/newroot/dev
 mount --move /run /mnt/newroot/run
+mount --move /mnt/iso /mnt/newroot/mnt/iso
 
 exec switch_root /mnt/newroot /sbin/init

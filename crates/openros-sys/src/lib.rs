@@ -206,6 +206,249 @@ pub fn expand_vlan_ids(raw: &str) -> Vec<u16> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockDiskInfo {
+    pub slot: String,
+    pub device: String,
+    pub interface: String,
+    pub model: String,
+    pub serial: String,
+    pub size_bytes: u64,
+    pub fs: String,
+    pub label: String,
+    pub uuid: String,
+    pub mount_point: String,
+    pub free_bytes: Option<u64>,
+    pub use_pct: Option<u32>,
+    pub read_ops: u64,
+    pub read_bytes: u64,
+    pub write_ops: u64,
+    pub write_bytes: u64,
+    pub is_cdrom: bool,
+}
+
+fn parse_blkid_map() -> BTreeMap<String, (String, String, String)> {
+    let mut map = BTreeMap::new();
+    let blkid_bin = if std::path::Path::new("/bin/blkid").exists() {
+        "/bin/blkid"
+    } else if std::path::Path::new("/sbin/blkid").exists() {
+        "/sbin/blkid"
+    } else {
+        "blkid"
+    };
+    let Ok(out) = std::process::Command::new(blkid_bin).output() else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((dev, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut fs = String::new();
+        let mut label = String::new();
+        let mut uuid = String::new();
+        for tok in rest.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("TYPE=") {
+                fs = v.trim_matches('"').to_string();
+            } else if let Some(v) = tok.strip_prefix("LABEL=") {
+                label = v.trim_matches('"').to_string();
+            } else if let Some(v) = tok.strip_prefix("UUID=") {
+                uuid = v.trim_matches('"').to_string();
+            }
+        }
+        map.insert(dev.trim().to_string(), (fs, label, uuid));
+    }
+    map
+}
+
+pub fn df_kib(path: &str) -> Option<(u64, u64, u32)> {
+    let df_bin = if std::path::Path::new("/bin/df").exists() {
+        "/bin/df"
+    } else {
+        "df"
+    };
+    let out = std::process::Command::new(df_bin)
+        .args(["-k", path])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().skip(1).last()?;
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 5 {
+        return None;
+    }
+    let total_kib = cols[1].parse::<u64>().ok()?;
+    let avail_kib = cols[3].parse::<u64>().ok()?;
+    let pct = cols[4].trim_end_matches('%').parse::<u32>().unwrap_or(0);
+    Some((total_kib, avail_kib, pct))
+}
+
+/// Discover attached storage block devices from Linux `/sys/block`, `/proc/mounts`, and `blkid`.
+pub fn discover_block_disks() -> Vec<BlockDiskInfo> {
+    let mut disks = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/block") else {
+        return disks;
+    };
+    let blkid = parse_blkid_map();
+    let mut mounts: Vec<(String, String)> = Vec::new();
+    if let Ok(m) = std::fs::read_to_string("/proc/mounts") {
+        for line in m.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 2 && cols[0].starts_with("/dev/") {
+                mounts.push((cols[0].to_string(), cols[1].to_string()));
+            }
+        }
+    }
+
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| {
+            !n.starts_with("loop")
+                && !n.starts_with("ram")
+                && !n.starts_with("zram")
+                && !n.starts_with("dm-")
+                && !n.starts_with("nbd")
+        })
+        .collect();
+    names.sort();
+
+    for name in names {
+        let sys_dir = format!("/sys/block/{name}");
+        let sectors = std::fs::read_to_string(format!("{sys_dir}/size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let size_bytes = sectors.saturating_mul(512);
+        if size_bytes == 0 {
+            continue;
+        }
+        let dev_path = format!("/dev/{name}");
+        let is_cdrom = name.starts_with("sr");
+        let interface = if name.starts_with("vd") {
+            "virtio".to_string()
+        } else if name.starts_with("nvme") {
+            "nvme".to_string()
+        } else if is_cdrom {
+            "cdrom".to_string()
+        } else if name.starts_with("mmcblk") {
+            "mmc".to_string()
+        } else if name.starts_with("hd") {
+            "ide".to_string()
+        } else {
+            let dev_link = std::fs::canonicalize(format!("{sys_dir}/device"))
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if dev_link.contains("usb") {
+                "usb".to_string()
+            } else if dev_link.contains("virtio") {
+                "virtio-scsi".to_string()
+            } else if dev_link.contains("ata") {
+                "sata".to_string()
+            } else {
+                "scsi".to_string()
+            }
+        };
+
+        let model = std::fs::read_to_string(format!("{sys_dir}/device/model"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| match interface.as_str() {
+                "virtio" => "VirtIO Block Disk".into(),
+                "nvme" => "NVMe Disk".into(),
+                "cdrom" => "Optical Drive".into(),
+                _ => "Block Disk".into(),
+            });
+        let serial = std::fs::read_to_string(format!("{sys_dir}/device/serial"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+
+        // Check whole-disk and partition mount points & blkid metadata
+        let mut mount_point = String::new();
+        let mut fs = String::new();
+        let mut label = String::new();
+        let mut uuid = String::new();
+
+        let candidates = [
+            dev_path.clone(),
+            format!("{dev_path}2"),
+            format!("{dev_path}p2"),
+            format!("{dev_path}1"),
+            format!("{dev_path}p1"),
+        ];
+        for cand in &candidates {
+            if mount_point.is_empty()
+                && let Some((_, mp)) = mounts.iter().find(|(d, _)| d == cand)
+            {
+                mount_point = mp.clone();
+            }
+            if fs.is_empty()
+                && let Some((f, l, u)) = blkid.get(cand)
+            {
+                fs = f.clone();
+                label = l.clone();
+                uuid = u.clone();
+            }
+        }
+
+        let (free_bytes, use_pct) = if !mount_point.is_empty() {
+            if let Some((_, avail_kib, pct)) = df_kib(&mount_point) {
+                (Some(avail_kib.saturating_mul(1024)), Some(pct))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let mut read_ops = 0u64;
+        let mut read_bytes = 0u64;
+        let mut write_ops = 0u64;
+        let mut write_bytes = 0u64;
+        if let Ok(stat) = std::fs::read_to_string(format!("{sys_dir}/stat")) {
+            let cols: Vec<u64> = stat
+                .split_whitespace()
+                .filter_map(|t| t.parse::<u64>().ok())
+                .collect();
+            if cols.len() >= 7 {
+                read_ops = cols[0];
+                read_bytes = cols[2].saturating_mul(512);
+                write_ops = cols[4];
+                write_bytes = cols[6].saturating_mul(512);
+            }
+        }
+
+        disks.push(BlockDiskInfo {
+            slot: name,
+            device: dev_path,
+            interface,
+            model,
+            serial,
+            size_bytes,
+            fs,
+            label,
+            uuid,
+            mount_point,
+            free_bytes,
+            use_pct,
+            read_ops,
+            read_bytes,
+            write_ops,
+            write_bytes,
+            is_cdrom,
+        });
+    }
+    disks
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VlanRecord {
     pub id: String,
     pub name: String,

@@ -497,6 +497,10 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         if to == [13, 1] {
             cmds.push((3, true)); // Change Password
         }
+        if to == [24] {
+            cmds.push((5, true)); // System Reboot
+            cmds.push((6, true)); // System Shutdown
+        }
     }
     let entries: Vec<M2Message> = cmds
         .into_iter()
@@ -721,6 +725,23 @@ fn dispatch_message<B: SystemBackend>(
             rep.add_string(0x03, "OpenROS-Rust ISO (up to date)");
             vec![rep]
         }
+        // System Reboot ([24] cmd=5) & Shutdown ([24] cmd=6)
+        ([24], 5) => {
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            match guard.execute("/system reboot", &session.username) {
+                Ok(_) => vec![base_reply(msg)],
+                Err(e) => vec![error_reply(msg, ERR_FAILED, &e)],
+            }
+        }
+        ([24], 6) => {
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            match guard.execute("/system shutdown", &session.username) {
+                Ok(_) => vec![base_reply(msg)],
+                Err(e) => vec![error_reply(msg, ERR_FAILED, &e)],
+            }
+        }
+        // Disks ([79, 1])
+        ([79, 1], _) => vec![windows::handle_disks(session, msg, cmd, engine)],
         // DNS Settings ([14, 2] RouterOS 7, [14, 1] legacy) & Static ([14, 3])
         ([14, 1] | [14, 2], _) => vec![windows::handle_dns_settings(session, msg, cmd, engine)],
         ([14, 3], _) => vec![windows::handle_dns_static(session, msg, cmd, engine)],
@@ -1429,9 +1450,11 @@ fn handle_resources<B: SystemBackend>(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let total_disk: u64 = 128 * 1024 * 1024;
-    let free_disk: u64 = 96 * 1024 * 1024;
-    let used_disk: u64 = total_disk - free_disk;
+    let (total_disk, free_disk) = openros_sys::df_kib("/rw")
+        .filter(|(t, _, _)| *t > 0)
+        .map(|(t, a, _)| (t.saturating_mul(1024), a.saturating_mul(1024)))
+        .unwrap_or((128 * 1024 * 1024, 96 * 1024 * 1024));
+    let used_disk: u64 = total_disk.saturating_sub(free_disk);
 
     let mut rep = base_reply(msg);
     rep.add_u32(0x01, res.uptime_secs.min(u32::MAX as u64) as u32);
@@ -3871,5 +3894,23 @@ mod tests {
         assert_eq!(rep[0].get_u32_array(0x01), Some(&[10, 10, 20, 20][..]));
         // ether1 has pvid=10 so it must appear in current-untagged (0x06)
         assert_eq!(rep[0].get_u32_array(0x06), Some(&[1][..]));
+
+        // 6. System Reboot [24] cmd=5, Shutdown [24] cmd=6, Disks [79, 1] STD_LIST
+        for cmd_id in [5u32, 6] {
+            let mut pwr = M2Message::new();
+            pwr.add_u32_array(SYS_TO, vec![24]);
+            pwr.add_u32(SYS_CMD, cmd_id);
+            let rep = dispatch_message(&mut session, &pwr, &engine);
+            assert!(
+                rep[0].get_u32(SYS_ERRNO).is_none(),
+                "power cmd {cmd_id} must succeed: {:?}",
+                rep[0].get_text(SYS_ERRSTR)
+            );
+        }
+        let mut d_req = M2Message::new();
+        d_req.add_u32_array(SYS_TO, vec![79, 1]);
+        d_req.add_u32(SYS_CMD, STD_LIST);
+        let d_rep = dispatch_message(&mut session, &d_req, &engine);
+        assert!(d_rep[0].get_u32(SYS_ERRNO).is_none());
     }
 }

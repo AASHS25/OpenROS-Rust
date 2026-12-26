@@ -2475,6 +2475,109 @@ pub(crate) fn handle_ntp_servers<B: SystemBackend>(
 
 // ---- System Resources Sub-Windows: Hardware ([6, 2]), CPU ([24, 2] LIST), IRQ ([20, 57]), RPS ([20, 58]) ----
 
+pub(crate) fn handle_disks<B: SystemBackend>(
+    _session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let is_mock = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        g.backend().backend_name() == "mock"
+    };
+    let encode_disk = |idx: usize, d: &openros_sys::BlockDiskInfo| -> M2Message {
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, (idx + 1) as u32);
+        o.add_u32(0x19, u32::MAX); // Parent ID = none
+        o.add_string(0x16, &d.slot);
+        o.add_string(0x18, &d.slot);
+        o.add_u32(0x1D, 6); // hardware disk
+        o.add_string(
+            0x65,
+            if !d.mount_point.is_empty() {
+                "mounted"
+            } else {
+                "ready"
+            },
+        );
+        o.add_string(0x02, &d.model);
+        if !d.serial.is_empty() {
+            o.add_string(0x08, &d.serial);
+        }
+        o.add_string(0x14, &d.interface);
+        if !d.label.is_empty() {
+            o.add_string(0x01, &d.label);
+        }
+        if !d.uuid.is_empty() {
+            o.add_string(0x09, &d.uuid);
+        }
+        let fs_code: u32 = match d.fs.to_ascii_lowercase().as_str() {
+            "vfat" | "fat32" | "fat" => 0,
+            "ext4" | "ext3" | "ext2" => 1,
+            "btrfs" => 2,
+            "tmpfs" => 6,
+            "exfat" => 7,
+            "ntfs" => 8,
+            "squashfs" => 11,
+            "iso9660" | "iso" => 12,
+            "xfs" => 15,
+            _ => u32::MAX,
+        };
+        o.add_u32(0x03, fs_code);
+        o.add_u64(0x1A, d.size_bytes);
+        if let Some(free) = d.free_bytes {
+            o.add_u64(0x05, free);
+        }
+        if let Some(pct) = d.use_pct {
+            o.add_u32(0x06, pct);
+        }
+        if !d.mount_point.is_empty() {
+            o.add_string(0x98, &d.mount_point);
+        }
+        o.add_u64(0x03E8, d.read_ops);
+        o.add_u64(0x03EA, d.read_bytes);
+        o.add_u64(0x03E9, d.write_ops);
+        o.add_u64(0x03EB, d.write_bytes);
+        o
+    };
+
+    match cmd {
+        STD_LIST => {
+            let disks = if is_mock {
+                Vec::new()
+            } else {
+                openros_sys::discover_block_disks()
+            };
+            let objs: Vec<M2Message> = disks
+                .iter()
+                .enumerate()
+                .map(|(i, d)| encode_disk(i, d))
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_GET => {
+            let Some(id) = msg.get_u32(STD_ID) else {
+                return base_reply(msg);
+            };
+            let disks = if is_mock {
+                Vec::new()
+            } else {
+                openros_sys::discover_block_disks()
+            };
+            let Some(d) = disks.get(id.saturating_sub(1) as usize) else {
+                return error_reply(msg, ERR_NO_ITEM, "Disk not found");
+            };
+            let mut rep = base_reply(msg);
+            for (k, v) in encode_disk(id.saturating_sub(1) as usize, d).fields {
+                rep.fields.push((k, v));
+            }
+            rep
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => base_reply(msg),
+    }
+}
+
 pub(crate) fn handle_resources_hardware(msg: &M2Message) -> M2Message {
     let mut objs = Vec::new();
     let mut next_id = 1u32;
