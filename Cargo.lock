@@ -529,6 +529,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "openros-ebpf"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "openros-engine"
 version = "0.1.0"
 dependencies = [
@@ -594,6 +601,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "openros-qos"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "openros-routing"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "openros-store"
 version = "0.1.0"
 dependencies = [
@@ -613,6 +634,16 @@ dependencies = [
  "rtnetlink",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "openros-vpn"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "num-bigint",
+ "serde",
+ "sha2",
 ]
 
 [[package]]

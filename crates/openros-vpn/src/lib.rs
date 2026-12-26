@@ -1,0 +1,399 @@
+//! VPN & Tunnel management for OpenROS-Rust:
+//! - **WireGuard**: Curve25519 keypair generation, peer management, and disjoint `allowed-address` validation
+//! - **IPsec (`strongSwan`/`swanctl`)**: Strong-crypto validation (rejecting MD5/SHA-1/DES/weak DH) & `swanctl.conf` renderer
+//! - **Tunnels**: PPPoE, L2TP, OpenVPN, GRE, IPIP, and VXLAN typed configs & validators
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use num_bigint::BigUint;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+// ---- WireGuard Curve25519 X25519 keygen (pure safe Rust) ----
+
+const P_HEX: &str = "7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFED";
+
+fn x25519_scalar_base_mult(priv_key: &[u8; 32]) -> [u8; 32] {
+    let mut k = *priv_key;
+    // RFC 7748 clamping
+    k[0] &= 248;
+    k[31] &= 127;
+    k[31] |= 64;
+
+    let p = BigUint::parse_bytes(P_HEX.as_bytes(), 16).unwrap();
+    let a24 = BigUint::from(121_665u32);
+    let x_1 = BigUint::from(9u32);
+    let mut x_2 = BigUint::from(1u32);
+    let mut z_2 = BigUint::from(0u32);
+    let mut x_3 = x_1.clone();
+    let mut z_3 = BigUint::from(1u32);
+    let mut swap = false;
+
+    for t in (0..255).rev() {
+        let k_t = ((k[t / 8] >> (t % 8)) & 1) == 1;
+        if swap ^ k_t {
+            std::mem::swap(&mut x_2, &mut x_3);
+            std::mem::swap(&mut z_2, &mut z_3);
+        }
+        swap = k_t;
+
+        let a = (&x_2 + &z_2) % &p;
+        let aa = (&a * &a) % &p;
+        let b = (&x_2 + &p - &z_2) % &p;
+        let bb = (&b * &b) % &p;
+        let e = (&aa + &p - &bb) % &p;
+        let c = (&x_3 + &z_3) % &p;
+        let d = (&x_3 + &p - &z_3) % &p;
+        let da = (&d * &a) % &p;
+        let cb = (&c * &b) % &p;
+
+        let da_plus_cb = (&da + &cb) % &p;
+        x_3 = (&da_plus_cb * &da_plus_cb) % &p;
+        let da_minus_cb = (&da + &p - &cb) % &p;
+        z_3 = (&x_1 * ((&da_minus_cb * &da_minus_cb) % &p)) % &p;
+        x_2 = (&aa * &bb) % &p;
+        z_2 = (&e * ((&aa + (&a24 * &e) % &p) % &p)) % &p;
+    }
+
+    if swap {
+        std::mem::swap(&mut x_2, &mut x_3);
+        std::mem::swap(&mut z_2, &mut z_3);
+    }
+
+    let z2_inv = z_2.modpow(&(&p - BigUint::from(2u32)), &p);
+    let u = (&x_2 * &z2_inv) % &p;
+    let raw = u.to_bytes_le();
+    let mut out = [0u8; 32];
+    let take = raw.len().min(32);
+    out[..take].copy_from_slice(&raw[..take]);
+    out
+}
+
+/// Generate a WireGuard `(private_key_b64, public_key_b64)` pair.
+pub fn generate_wireguard_keypair(seed_label: &str) -> (String, String) {
+    let mut h = Sha256::new();
+    h.update(seed_label.as_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.update(nanos.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    let mut priv_bytes: [u8; 32] = h.finalize().into();
+    priv_bytes[0] &= 248;
+    priv_bytes[31] &= 127;
+    priv_bytes[31] |= 64;
+
+    let pub_bytes = x25519_scalar_base_mult(&priv_bytes);
+    (
+        base64::engine::general_purpose::STANDARD.encode(priv_bytes),
+        base64::engine::general_purpose::STANDARD.encode(pub_bytes),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGuardInterface {
+    pub name: String,
+    pub listen_port: u16,
+    pub private_key: String,
+    pub public_key: String,
+    pub mtu: u16,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGuardPeer {
+    pub interface: String,
+    pub public_key: String,
+    pub allowed_addresses: Vec<String>,
+    #[serde(default)]
+    pub endpoint_address: String,
+    #[serde(default)]
+    pub endpoint_port: u16,
+    #[serde(default)]
+    pub persistent_keepalive: u16,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+fn parse_ipv4_cidr_range(cidr: &str) -> Result<(u32, u32), String> {
+    let (ip_s, pfx_s) = cidr
+        .split_once('/')
+        .ok_or_else(|| format!("expected CIDR '{cidr}'"))?;
+    let ip = Ipv4Addr::from_str(ip_s).map_err(|_| format!("invalid IPv4 '{ip_s}'"))?;
+    let pfx: u32 = pfx_s
+        .parse()
+        .map_err(|_| format!("invalid prefix '{pfx_s}'"))?;
+    if pfx > 32 {
+        return Err(format!("prefix out of range '{cidr}'"));
+    }
+    let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx) };
+    let start = u32::from(ip) & mask;
+    let end = start | !mask;
+    Ok((start, end))
+}
+
+/// Validate that all enabled peers on the same WireGuard interface have disjoint `allowed-address` ranges.
+pub fn validate_wireguard_peers(peers: &[WireGuardPeer]) -> Result<(), String> {
+    let mut per_iface: std::collections::BTreeMap<&str, Vec<(u32, u32, &str)>> =
+        std::collections::BTreeMap::new();
+    for peer in peers.iter().filter(|p| !p.disabled) {
+        let key_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&peer.public_key)
+            .map_err(|_| format!("invalid base64 WireGuard public-key '{}'", peer.public_key))?;
+        if key_bytes.len() != 32 {
+            return Err("WireGuard public-key must decode to 32 bytes".into());
+        }
+        let ranges = per_iface.entry(&peer.interface).or_default();
+        for cidr in &peer.allowed_addresses {
+            let (s, e) = parse_ipv4_cidr_range(cidr)?;
+            for &(os, oe, other_cidr) in ranges.iter() {
+                if s <= oe && os <= e {
+                    return Err(format!(
+                        "overlapping WireGuard allowed-address '{cidr}' and '{other_cidr}' on '{}'",
+                        peer.interface
+                    ));
+                }
+            }
+            ranges.push((s, e, cidr.as_str()));
+        }
+    }
+    Ok(())
+}
+
+// ---- IPsec (strongSwan / swanctl.conf) ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsecPeer {
+    pub name: String,
+    pub remote_address: String,
+    pub local_address: String,
+    pub ike_proposal: String,
+    pub esp_proposal: String,
+    pub psk: String,
+    pub local_ts: String,
+    pub remote_ts: String,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+const WEAK_ALGOS: &[&str] = &[
+    "md5", "sha1", "des", "3des", "modp768", "modp1024", "modp1536",
+];
+
+/// Validate IPsec peer proposals (refusing weak algorithms like MD5, SHA-1, DES, DH < 2048).
+pub fn validate_ipsec_peer(peer: &IpsecPeer) -> Result<(), String> {
+    IpAddr::from_str(&peer.remote_address)
+        .map_err(|_| format!("invalid IPsec remote-address '{}'", peer.remote_address))?;
+    for prop in [&peer.ike_proposal, &peer.esp_proposal] {
+        let lower = prop.to_ascii_lowercase();
+        for weak in WEAK_ALGOS {
+            if lower.split(['-', ',']).any(|tok| tok == *weak) {
+                return Err(format!(
+                    "refused weak IPsec algorithm '{weak}' in proposal '{prop}'"
+                ));
+            }
+        }
+    }
+    if peer.psk.len() < 12 {
+        return Err("IPsec pre-shared key must be at least 12 characters".into());
+    }
+    Ok(())
+}
+
+/// Render a `swanctl.conf` file for strongSwan from validated IPsec peers.
+pub fn render_swanctl_config(peers: &[IpsecPeer]) -> Result<String, String> {
+    let mut out = String::from("# Generated by OpenROS-Rust\nconnections {\n");
+    for p in peers.iter().filter(|p| !p.disabled) {
+        validate_ipsec_peer(p)?;
+        out.push_str(&format!("  {} {{\n", p.name));
+        out.push_str("    version = 2\n");
+        if !p.local_address.is_empty() {
+            out.push_str(&format!("    local_addrs = {}\n", p.local_address));
+        }
+        out.push_str(&format!("    remote_addrs = {}\n", p.remote_address));
+        out.push_str(&format!("    proposals = {}\n", p.ike_proposal));
+        out.push_str("    local { auth = psk }\n");
+        out.push_str("    remote { auth = psk }\n");
+        out.push_str("    children {\n");
+        out.push_str(&format!("      {} {{\n", p.name));
+        out.push_str(&format!("        local_ts = {}\n", p.local_ts));
+        out.push_str(&format!("        remote_ts = {}\n", p.remote_ts));
+        out.push_str(&format!("        esp_proposals = {}\n", p.esp_proposal));
+        out.push_str("        start_action = start\n");
+        out.push_str("      }\n    }\n  }\n");
+    }
+    out.push_str("}\nsecrets {\n");
+    for p in peers.iter().filter(|p| !p.disabled) {
+        out.push_str(&format!("  ike-{} {{\n", p.name));
+        out.push_str(&format!("    id = {}\n", p.remote_address));
+        out.push_str(&format!(
+            "    secret = \"{}\"\n",
+            p.psk.replace('"', "\\\"")
+        ));
+        out.push_str("  }\n");
+    }
+    out.push_str("}\n");
+    Ok(out)
+}
+
+// ---- Tunnels (PPPoE, L2TP, OpenVPN, GRE, IPIP, VXLAN) ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TunnelSpec {
+    Gre {
+        name: String,
+        local: String,
+        remote: String,
+    },
+    Ipip {
+        name: String,
+        local: String,
+        remote: String,
+    },
+    Vxlan {
+        name: String,
+        vni: u32,
+        port: u16,
+        local: String,
+    },
+    PppoeClient {
+        name: String,
+        interface: String,
+        user: String,
+    },
+    L2tpClient {
+        name: String,
+        connect_to: String,
+        use_ipsec: bool,
+    },
+    OpenVpnClient {
+        name: String,
+        connect_to: String,
+        port: u16,
+        verify_cert: bool,
+    },
+}
+
+impl TunnelSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            TunnelSpec::Vxlan { vni, port, .. } => {
+                if *vni == 0 || *vni > 16_777_215 {
+                    return Err(format!("VXLAN VNI {vni} out of range (1..=16777215)"));
+                }
+                if *port == 0 {
+                    return Err("VXLAN UDP port must be non-zero".into());
+                }
+                Ok(())
+            }
+            TunnelSpec::Gre { remote, .. } | TunnelSpec::Ipip { remote, .. } => {
+                IpAddr::from_str(remote)
+                    .map(|_| ())
+                    .map_err(|_| format!("invalid tunnel remote '{remote}'"))
+            }
+            TunnelSpec::PppoeClient {
+                interface, user, ..
+            } => {
+                if interface.is_empty() || user.is_empty() {
+                    return Err("PPPoE client requires interface and user".into());
+                }
+                Ok(())
+            }
+            TunnelSpec::L2tpClient { connect_to, .. }
+            | TunnelSpec::OpenVpnClient { connect_to, .. } => {
+                if connect_to.is_empty() {
+                    return Err("VPN client requires connect-to address".into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wireguard_keygen_and_disjoint_peer_validation() {
+        let (priv1, pub1) = generate_wireguard_keypair("wg0-peer1");
+        let (_, pub2) = generate_wireguard_keypair("wg0-peer2");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&priv1)
+                .unwrap()
+                .len(),
+            32
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&pub1)
+                .unwrap()
+                .len(),
+            32
+        );
+
+        let peers_ok = vec![
+            WireGuardPeer {
+                interface: "wg0".into(),
+                public_key: pub1.clone(),
+                allowed_addresses: vec!["10.60.0.2/32".into()],
+                endpoint_address: "198.51.100.2".into(),
+                endpoint_port: 51820,
+                persistent_keepalive: 25,
+                disabled: false,
+            },
+            WireGuardPeer {
+                interface: "wg0".into(),
+                public_key: pub2.clone(),
+                allowed_addresses: vec!["10.60.0.3/32".into()],
+                endpoint_address: String::new(),
+                endpoint_port: 0,
+                persistent_keepalive: 0,
+                disabled: false,
+            },
+        ];
+        assert!(validate_wireguard_peers(&peers_ok).is_ok());
+
+        // Overlapping /24 and /32 on same interface must be rejected
+        let mut peers_bad = peers_ok;
+        peers_bad[1].allowed_addresses = vec!["10.60.0.0/24".into()];
+        assert!(validate_wireguard_peers(&peers_bad).is_err());
+    }
+
+    #[test]
+    fn ipsec_swanctl_rejects_weak_crypto_and_renders_strong_config() {
+        let weak = IpsecPeer {
+            name: "legacy".into(),
+            remote_address: "203.0.113.10".into(),
+            local_address: "198.51.100.1".into(),
+            ike_proposal: "aes128-sha1-modp1024".into(),
+            esp_proposal: "aes256gcm16-modp2048".into(),
+            psk: "very-strong-secret-key".into(),
+            local_ts: "192.168.88.0/24".into(),
+            remote_ts: "192.168.99.0/24".into(),
+            disabled: false,
+        };
+        assert!(render_swanctl_config(&[weak]).is_err());
+
+        let strong = IpsecPeer {
+            name: "branch1".into(),
+            remote_address: "203.0.113.10".into(),
+            local_address: "198.51.100.1".into(),
+            ike_proposal: "aes256gcm16-prfsha384-ecp384".into(),
+            esp_proposal: "aes256gcm16-ecp384".into(),
+            psk: "very-strong-secret-key".into(),
+            local_ts: "192.168.88.0/24".into(),
+            remote_ts: "192.168.99.0/24".into(),
+            disabled: false,
+        };
+        let conf = render_swanctl_config(&[strong]).unwrap();
+        assert!(conf.contains("branch1 {"));
+        assert!(conf.contains("esp_proposals = aes256gcm16-ecp384"));
+    }
+}
