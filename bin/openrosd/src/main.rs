@@ -1,18 +1,18 @@
-//! Single multi-call binary for OpenROS-Rust (`cli`, `exec`, `rosapi`, `nft`, `version`).
+//! Single multi-call binary for OpenROS-Rust (`serve`, `cli`, `exec`, `rosapi`, `rest`, `winbox`, `nft`, `version`).
+
+mod daemon;
 
 use std::env;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+use openros_cli::CliSession;
 use openros_engine::Engine;
 use openros_store::ConfigStore;
-use openros_sys::{MockBackend, SystemBackend};
+use openros_sys::SystemBackend;
 
-fn make_engine(
-    config_path: Option<String>,
-    force_mock: bool,
-) -> Result<Engine<Box<dyn SystemBackend>>, String> {
-    let backend: Box<dyn SystemBackend> = select_backend(force_mock)?;
+fn make_engine(config_path: Option<String>) -> Result<Engine<Box<dyn SystemBackend>>, String> {
+    let backend: Box<dyn SystemBackend> = select_backend()?;
     if let Some(path) = config_path {
         Engine::with_store(backend, ConfigStore::new(path))
     } else if let Ok(env_path) = env::var("OPENROS_CONFIG")
@@ -25,22 +25,14 @@ fn make_engine(
 }
 
 #[cfg(target_os = "linux")]
-fn select_backend(force_mock: bool) -> Result<Box<dyn SystemBackend>, String> {
-    if force_mock {
-        return Ok(Box::new(MockBackend::new()));
-    }
-    match openros_sys::linux::native::LinuxBackend::new() {
-        Ok(linux) => Ok(Box::new(linux)),
-        Err(e) => {
-            eprintln!("warning: LinuxBackend unavailable ({e}); falling back to MockBackend");
-            Ok(Box::new(MockBackend::new()))
-        }
-    }
+fn select_backend() -> Result<Box<dyn SystemBackend>, String> {
+    openros_sys::linux::native::LinuxBackend::new()
+        .map(|linux| Box::new(linux) as Box<dyn SystemBackend>)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn select_backend(_force_mock: bool) -> Result<Box<dyn SystemBackend>, String> {
-    Ok(Box::new(MockBackend::new()))
+fn select_backend() -> Result<Box<dyn SystemBackend>, String> {
+    Err("openrosd requires Linux (rtnetlink) backend".into())
 }
 
 /// Secure-by-default perimeter guard: refuse non-loopback plaintext management listeners
@@ -60,9 +52,8 @@ fn check_management_perimeter(listen: &str, has_tls: bool) -> Result<(), String>
     Ok(())
 }
 
-fn parse_global_flags(args: &[String]) -> (Option<String>, bool, Vec<String>) {
+fn parse_global_flags(args: &[String]) -> (Option<String>, Vec<String>) {
     let mut config_path = None;
-    let mut force_mock = false;
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -71,27 +62,84 @@ fn parse_global_flags(args: &[String]) -> (Option<String>, bool, Vec<String>) {
                 config_path = Some(args[i + 1].clone());
                 i += 2;
             }
-            "--mock" => {
-                force_mock = true;
-                i += 1;
-            }
             other => {
                 rest.push(other.to_string());
                 i += 1;
             }
         }
     }
-    (config_path, force_mock, rest)
+    (config_path, rest)
 }
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
-    let (config_path, force_mock, args) = parse_global_flags(&raw_args);
+    let (config_path, args) = parse_global_flags(&raw_args);
     let sub = args.first().map(String::as_str).unwrap_or("cli");
 
     match sub {
+        "serve" => {
+            let mut socket_path = daemon::ipc_socket_path();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--socket" && i + 1 < args.len() {
+                    socket_path = std::path::PathBuf::from(&args[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            let engine = match make_engine(config_path) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = daemon::run_unified_daemon(engine, &socket_path) {
+                eprintln!("daemon error: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        "boot-init" => {
+            #[cfg(target_os = "linux")]
+            {
+                match openros_sys::linux::native::boot_init() {
+                    Ok(renamed) => {
+                        for (old, new) in renamed {
+                            eprintln!("openros: renamed port {old} -> {new}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("warning: boot-init port naming failed: {e}");
+                    }
+                }
+            }
+            // Replay saved configuration (hostname, bridges, VLANs, IPs, routes, firewall)
+            if let Err(err) = make_engine(config_path).and_then(|e| {
+                let _ = openros_firewall::apply_nftables(&e.backend().snapshot());
+                Ok(())
+            }) {
+                eprintln!("warning: boot config replay skipped ({err})");
+            }
+            ExitCode::SUCCESS
+        }
         "cli" => {
-            let mut engine = match make_engine(config_path, force_mock) {
+            #[cfg(unix)]
+            {
+                let sock = daemon::ipc_socket_path();
+                if config_path.is_none()
+                    && sock.exists()
+                    && let Ok(mut ipc_session) = daemon::IpcCliSession::connect(&sock, "admin")
+                {
+                    if let Err(e) = openros_cli::run_interactive_session(&mut ipc_session) {
+                        eprintln!("cli error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    return ExitCode::SUCCESS;
+                }
+            }
+            let mut engine = match make_engine(config_path) {
                 Ok(e) => e,
                 Err(err) => {
                     eprintln!("startup error: {err}");
@@ -110,14 +158,37 @@ fn main() -> ExitCode {
                 eprintln!("usage: openrosd [--config <path>] exec <command>");
                 return ExitCode::FAILURE;
             }
-            let mut engine = match make_engine(config_path, force_mock) {
+            #[cfg(unix)]
+            {
+                let sock = daemon::ipc_socket_path();
+                if config_path.is_none()
+                    && sock.exists()
+                    && let Ok(mut ipc_session) = daemon::IpcCliSession::connect(&sock, "admin")
+                {
+                    return match ipc_session.execute_line(&cmd) {
+                        Ok(text) => {
+                            if !text.is_empty() {
+                                print!("{text}");
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            ExitCode::FAILURE
+                        }
+                    };
+                }
+            }
+            let mut engine = match make_engine(config_path) {
                 Ok(e) => e,
                 Err(err) => {
                     eprintln!("startup error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            match engine.execute(&cmd, "admin") {
+            let mut vm = openros_script::ScriptVm::new();
+            let mut ctx = Vec::new();
+            match openros_script::execute_cli_line(&mut vm, &mut engine, &mut ctx, &cmd, "admin") {
                 Ok(out) => {
                     if !out.text.is_empty() {
                         print!("{}", out.text);
@@ -131,7 +202,7 @@ fn main() -> ExitCode {
             }
         }
         "nft" => {
-            let engine = match make_engine(config_path, force_mock) {
+            let engine = match make_engine(config_path) {
                 Ok(e) => e,
                 Err(err) => {
                     eprintln!("startup error: {err}");
@@ -176,7 +247,7 @@ fn main() -> ExitCode {
                     _ => i += 1,
                 }
             }
-            let engine = match make_engine(config_path, force_mock) {
+            let engine = match make_engine(config_path) {
                 Ok(e) => Arc::new(Mutex::new(e)),
                 Err(err) => {
                     eprintln!("startup error: {err}");
@@ -213,7 +284,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "rest" => {
-            let mut listen = "127.0.0.1:8080".to_string();
+            let mut listen: Option<String> = None;
             let mut password = String::new();
             let mut tls_cert: Option<String> = None;
             let mut tls_key: Option<String> = None;
@@ -221,7 +292,7 @@ fn main() -> ExitCode {
             while i < args.len() {
                 match args[i].as_str() {
                     "--listen" if i + 1 < args.len() => {
-                        listen = args[i + 1].clone();
+                        listen = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "--password" if i + 1 < args.len() => {
@@ -239,13 +310,26 @@ fn main() -> ExitCode {
                     _ => i += 1,
                 }
             }
-            let engine = match make_engine(config_path, force_mock) {
+            let engine = match make_engine(config_path) {
                 Ok(e) => Arc::new(Mutex::new(e)),
                 Err(err) => {
                     eprintln!("startup error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
+            let listen_addr = listen.unwrap_or_else(|| {
+                let port = {
+                    let guard = engine.lock().expect("engine mutex poisoned");
+                    guard
+                        .backend()
+                        .list_generic("ip/service")
+                        .into_iter()
+                        .find(|r| r.get("name").map(String::as_str) == Some("www"))
+                        .and_then(|r| r.get("port").cloned())
+                        .unwrap_or_else(|| "80".to_string())
+                };
+                format!("0.0.0.0:{port}")
+            });
             let auth = Arc::new(Mutex::new(openros_auth::AuthStore::with_admin_password(
                 &password,
             )));
@@ -262,12 +346,13 @@ fn main() -> ExitCode {
                 },
                 _ => None,
             };
-            if let Err(e) = check_management_perimeter(&listen, tls.is_some()) {
+            if let Err(e) = check_management_perimeter(&listen_addr, tls.is_some()) {
                 eprintln!("security error: {e}");
                 return ExitCode::FAILURE;
             }
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            if let Err(e) = rt.block_on(openros_proto_rest::serve_async(&listen, engine, auth, tls))
+            if let Err(e) =
+                rt.block_on(openros_proto_rest::serve_async(&listen_addr, engine, auth, tls))
             {
                 eprintln!("rest error: {e}");
                 return ExitCode::FAILURE;
@@ -275,13 +360,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "winbox" => {
-            let mut listen = "127.0.0.1:8291".to_string();
+            let mut listen: Option<String> = None;
             let mut password = String::new();
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--listen" if i + 1 < args.len() => {
-                        listen = args[i + 1].clone();
+                        listen = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "--password" if i + 1 < args.len() => {
@@ -291,18 +376,36 @@ fn main() -> ExitCode {
                     _ => i += 1,
                 }
             }
-            let engine = match make_engine(config_path, force_mock) {
+            let engine = match make_engine(config_path) {
                 Ok(e) => Arc::new(Mutex::new(e)),
                 Err(err) => {
                     eprintln!("startup error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
+            let listen_addr = listen.unwrap_or_else(|| {
+                let port = {
+                    let guard = engine.lock().expect("engine mutex poisoned");
+                    guard
+                        .backend()
+                        .list_generic("ip/service")
+                        .into_iter()
+                        .find(|r| r.get("name").map(String::as_str) == Some("winbox"))
+                        .and_then(|r| r.get("port").cloned())
+                        .unwrap_or_else(|| "8291".to_string())
+                };
+                format!("0.0.0.0:{port}")
+            });
             let auth = Arc::new(Mutex::new(openros_auth::AuthStore::with_admin_password(
                 &password,
             )));
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            if let Err(e) = rt.block_on(openros_proto_winbox::serve_async(&listen, engine, auth)) {
+            if let Err(e) = rt.block_on(openros_proto_winbox::serve_async_with_password(
+                &listen_addr,
+                engine,
+                auth,
+                &password,
+            )) {
                 eprintln!("winbox error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -319,7 +422,7 @@ fn main() -> ExitCode {
                     i += 1;
                 }
             }
-            let engine = match make_engine(config_path, force_mock) {
+            let engine = match make_engine(config_path) {
                 Ok(e) => e,
                 Err(err) => {
                     eprintln!("startup error: {err}");
@@ -376,7 +479,7 @@ fn main() -> ExitCode {
                     _ => i += 1,
                 }
             }
-            let engine = match make_engine(config_path, force_mock) {
+            let engine = match make_engine(config_path) {
                 Ok(e) => e,
                 Err(err) => {
                     eprintln!("startup error: {err}");
@@ -423,7 +526,7 @@ fn main() -> ExitCode {
                 eprintln!("usage: openrosd script <routeros-script-source>");
                 return ExitCode::FAILURE;
             }
-            let mut engine = match make_engine(config_path, force_mock) {
+            let mut engine = match make_engine(config_path) {
                 Ok(e) => e,
                 Err(err) => {
                     eprintln!("startup error: {err}");
@@ -465,7 +568,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let mut engine = match make_engine(config_path, force_mock) {
+            let mut engine = match make_engine(config_path) {
                 Ok(e) => e,
                 Err(err) => {
                     eprintln!("startup error: {err}");
@@ -510,7 +613,7 @@ fn main() -> ExitCode {
             let path = std::path::Path::new(file);
             match action {
                 "save" => {
-                    let engine = match make_engine(config_path, force_mock) {
+                    let engine = match make_engine(config_path) {
                         Ok(e) => e,
                         Err(err) => {
                             eprintln!("startup error: {err}");
@@ -574,26 +677,28 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("OpenROS-Rust multi-call daemon");
             eprintln!("Usage:");
-            eprintln!("  openrosd [--config <path>] [--mock] cli");
-            eprintln!("  openrosd [--config <path>] [--mock] exec <routeros-command>");
-            eprintln!("  openrosd [--config <path>] [--mock] nft");
+            eprintln!("  openrosd [--config <path>] serve [--socket /run/openrosd.sock]");
+            eprintln!("  openrosd [--config <path>] boot-init");
+            eprintln!("  openrosd [--config <path>] cli");
+            eprintln!("  openrosd [--config <path>] exec <routeros-command>");
+            eprintln!("  openrosd [--config <path>] nft");
             eprintln!(
-                "  openrosd [--config <path>] [--mock] rosapi [--listen 127.0.0.1:8728] [--password <pw>] [--tls-cert <c> --tls-key <k>]"
+                "  openrosd [--config <path>] rosapi [--listen 127.0.0.1:8728] [--password <pw>] [--tls-cert <c> --tls-key <k>]"
             );
             eprintln!(
-                "  openrosd [--config <path>] [--mock] rest [--listen 127.0.0.1:8080] [--password <pw>] [--tls-cert <c> --tls-key <k>]"
+                "  openrosd [--config <path>] rest [--listen 127.0.0.1:8080] [--password <pw>] [--tls-cert <c> --tls-key <k>]"
             );
             eprintln!(
-                "  openrosd [--config <path>] [--mock] winbox [--listen 127.0.0.1:8291] [--password <pw>]"
+                "  openrosd [--config <path>] winbox [--listen 127.0.0.1:8291] [--password <pw>]"
             );
-            eprintln!("  openrosd [--config <path>] [--mock] dns-proxy [--listen 127.0.0.1:5353]");
+            eprintln!("  openrosd [--config <path>] dns-proxy [--listen 127.0.0.1:5353]");
             eprintln!(
-                "  openrosd [--config <path>] [--mock] mndp [--listen 127.0.0.1:5678] [--interface ether1]"
+                "  openrosd [--config <path>] mndp [--listen 127.0.0.1:5678] [--interface ether1]"
             );
-            eprintln!("  openrosd [--config <path>] [--mock] script <routeros-script>");
-            eprintln!("  openrosd [--config <path>] [--mock] import <file.rsc> [--dry-run]");
+            eprintln!("  openrosd [--config <path>] script <routeros-script>");
+            eprintln!("  openrosd [--config <path>] import <file.rsc> [--dry-run]");
             eprintln!(
-                "  openrosd [--config <path>] [--mock] backup <save|verify|load> <file> --passphrase <pw>"
+                "  openrosd [--config <path>] backup <save|verify|load> <file> --passphrase <pw>"
             );
             eprintln!("  openrosd version");
             ExitCode::FAILURE

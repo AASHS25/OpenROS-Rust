@@ -1,0 +1,906 @@
+//! Unified OpenROS-Rust runtime daemon (`openrosd serve`) and Unix-socket CLI IPC client.
+//!
+//! Runs a single shared `Engine`, `AuthStore`, `WinboxCredentials`, `DnsResolver`, and
+//! `DhcpServerState` across:
+//! - Local CLI sessions via Unix socket IPC (`/run/openrosd.sock`)
+//! - WinBox 3/4 (TCP 8291)
+//! - WebFig & REST API (TCP 80)
+//! - RouterOS Binary API (TCP 8728)
+//! - MNDP neighbor discovery (UDP 5678)
+//! - DNS caching forwarder (UDP 53)
+//! - Native DHCPv4 server (UDP 67)
+
+use std::collections::BTreeMap;
+use std::env;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use openros_auth::AuthStore;
+use openros_cli::CliSession;
+use openros_daemons::dhcp_server::{
+    DhcpServerConfig, DhcpServerState, parse_lease_time_secs, parse_mac, prefix_to_mask,
+};
+use openros_daemons::dns_proxy::DnsResolver;
+use openros_daemons::mndp::MndpAnnouncement;
+use openros_engine::Engine;
+use openros_proto_winbox::WinboxCredentials;
+use openros_script::{ScriptVm, execute_cli_line};
+use openros_sys::SystemBackend;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::net::TcpListener;
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as StdUnixStream;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+
+pub const DEFAULT_IPC_SOCKET: &str = "/run/openrosd.sock";
+
+pub fn ipc_socket_path() -> PathBuf {
+    env::var("OPENROS_IPC_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_IPC_SOCKET))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct IpcRequest {
+    op: String,
+    actor: String,
+    #[serde(default)]
+    line: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct IpcResponse {
+    ok: bool,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    backend: String,
+    #[serde(default)]
+    safe_mode: bool,
+    #[serde(default)]
+    context: Vec<String>,
+    #[serde(default)]
+    interfaces: Vec<String>,
+}
+
+struct SharedRuntime {
+    engine: Arc<Mutex<Engine<Box<dyn SystemBackend>>>>,
+    auth: Arc<Mutex<AuthStore>>,
+    winbox_creds: Arc<Mutex<WinboxCredentials>>,
+    dns_resolver: Arc<Mutex<DnsResolver>>,
+    dhcp_state: Arc<Mutex<DhcpServerState>>,
+}
+
+fn build_dhcp_configs(snap: &openros_sys::StateSnapshot) -> Vec<DhcpServerConfig> {
+    let pools: BTreeMap<&str, &str> = snap
+        .pools
+        .iter()
+        .map(|p| (p.name.as_str(), p.ranges.as_str()))
+        .collect();
+
+    let mut out = Vec::new();
+    for srv in &snap.dhcp_servers {
+        if srv.disabled {
+            continue;
+        }
+        let mut ranges = Vec::new();
+        if let Some(raw_ranges) = pools.get(srv.address_pool.as_str()) {
+            for part in raw_ranges
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok((s, e)) = openros_sys::linux::parse_pool_range(part) {
+                    ranges.push((s, e));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            continue;
+        }
+
+        // Determine interface IPv4 address & subnet mask
+        let mut server_id: Option<Ipv4Addr> = None;
+        let mut subnet_mask = Ipv4Addr::new(255, 255, 255, 0);
+        for a in &snap.addresses {
+            if !a.disabled
+                && a.interface == srv.interface
+                && let Some((IpAddr::V4(ip), pfx)) = openros_model::Value::parse_cidr(&a.address)
+            {
+                server_id = Some(ip);
+                subnet_mask = prefix_to_mask(pfx);
+                break;
+            }
+        }
+
+        // Match DHCP network entry covering the pool's start IP
+        let sample_ip = ranges[0].0;
+        let mut router = server_id;
+        let mut dns_servers: Vec<Ipv4Addr> = Vec::new();
+        let mut domain = None;
+        for net in &snap.dhcp_networks {
+            if let Some((IpAddr::V4(net_ip), pfx)) = openros_model::Value::parse_cidr(&net.address)
+            {
+                let mask_u32 = u32::from(prefix_to_mask(pfx));
+                if (u32::from(sample_ip) & mask_u32) == (u32::from(net_ip) & mask_u32) {
+                    subnet_mask = prefix_to_mask(pfx);
+                    if let Ok(gw) = net.gateway.parse::<Ipv4Addr>() {
+                        router = Some(gw);
+                        if server_id.is_none() {
+                            server_id = Some(gw);
+                        }
+                    }
+                    for d in net
+                        .dns_server
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Ok(ip) = d.parse::<Ipv4Addr>() {
+                            dns_servers.push(ip);
+                        }
+                    }
+                    if !net.domain.is_empty() {
+                        domain = Some(net.domain.clone());
+                    }
+                    break;
+                }
+            }
+        }
+
+        let sid = server_id.or(router).unwrap_or(ranges[0].0);
+        if dns_servers.is_empty() {
+            if snap.dns.allow_remote_requests {
+                dns_servers.push(sid);
+            } else {
+                for s in &snap.dns.servers {
+                    if let Ok(ip) = s.parse::<Ipv4Addr>() {
+                        dns_servers.push(ip);
+                    }
+                }
+            }
+        }
+
+        let mut static_leases = BTreeMap::new();
+        for l in &snap.dhcp_leases {
+            if !l.disabled
+                && (l.server.is_empty() || l.server == srv.name)
+                && let (Some(mac), Ok(ip)) = (parse_mac(&l.mac_address), l.address.parse())
+            {
+                static_leases.insert(mac, ip);
+            }
+        }
+
+        out.push(DhcpServerConfig {
+            name: srv.name.clone(),
+            interface: srv.interface.clone(),
+            server_id: sid,
+            subnet_mask,
+            router,
+            dns_servers,
+            domain,
+            lease_secs: parse_lease_time_secs(&srv.lease_time),
+            ranges,
+            static_leases,
+        });
+    }
+    out
+}
+
+fn sync_runtime_services(rt: &SharedRuntime) {
+    let (snap, users, groups) = {
+        let eng = rt.engine.lock().expect("engine mutex poisoned");
+        (
+            eng.backend().snapshot(),
+            eng.backend().list_generic("user"),
+            eng.backend().list_generic("user/group"),
+        )
+    };
+
+    // 1. Sync RBAC AuthStore (REST, ROSAPI, CLI)
+    {
+        let mut auth = rt.auth.lock().expect("auth mutex poisoned");
+        auth.sync_from_tables(&groups, &users);
+    }
+
+    // 2. Sync WinBox EC-SRP5 credentials
+    {
+        let mut creds = rt.winbox_creds.lock().expect("creds mutex poisoned");
+        creds.sync_from_users(&users);
+    }
+
+    // 2b. Sync SSH (/etc/passwd) credentials for Dropbear on minimal OpenROS rootfs
+    sync_ssh_passwd(&users);
+
+    // 3. Sync live DNS caching proxy
+    {
+        let upstreams: Vec<SocketAddr> = snap
+            .dns
+            .servers
+            .iter()
+            .filter_map(|s| s.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 53)))
+            .collect();
+        let static_records: Vec<(String, IpAddr)> = snap
+            .dns_static
+            .iter()
+            .filter(|r| !r.disabled)
+            .filter_map(|r| r.address.parse::<IpAddr>().ok().map(|ip| (r.name.clone(), ip)))
+            .collect();
+        let mut dns = rt.dns_resolver.lock().expect("dns mutex poisoned");
+        dns.reconfigure(snap.dns.allow_remote_requests, upstreams, static_records);
+    }
+
+    // 4. Sync live native DHCPv4 server
+    {
+        let configs = build_dhcp_configs(&snap);
+        let mut dhcp = rt.dhcp_state.lock().expect("dhcp mutex poisoned");
+        dhcp.reconfigure(configs);
+    }
+}
+
+fn sync_ssh_passwd(user_rows: &[BTreeMap<String, String>]) {
+    // Only rewrite /etc/passwd inside the OpenROS appliance rootfs (marker /bin/openrosd-ssh-shell)
+    if !Path::new("/bin/openrosd-ssh-shell").exists() {
+        return;
+    }
+    let hash_for = |pw: &str| -> String {
+        if pw.is_empty() {
+            return String::new();
+        }
+        let mut child = match std::process::Command::new("mkpasswd")
+            .args(["-m", "sha512"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return "*".to_string(),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(pw.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+        child
+            .wait_with_output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "*".to_string())
+    };
+
+    let admin_pw = user_rows
+        .iter()
+        .find(|u| u.get("name").map(String::as_str) == Some("admin"))
+        .and_then(|u| u.get("password"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let root_hash = hash_for(admin_pw);
+    let mut lines = vec![format!("root:{root_hash}:0:0:root:/root:/bin/sh")];
+
+    for u in user_rows {
+        if u.get("disabled").map(String::as_str) == Some("yes") {
+            continue;
+        }
+        let Some(name) = u.get("name") else {
+            continue;
+        };
+        if name == "root" {
+            continue;
+        }
+        let pw = u.get("password").map(String::as_str).unwrap_or("");
+        let h = hash_for(pw);
+        lines.push(format!(
+            "{name}:{h}:0:0:OpenROS User:/root:/bin/openrosd-ssh-shell"
+        ));
+    }
+    lines.push(String::new());
+    let _ = std::fs::write("/etc/passwd", lines.join("\n"));
+}
+
+fn load_webfig_tls() -> Option<Arc<openros_proto_rosapi::ServerConfig>> {
+    for (cert, key) in [
+        ("/rw/etc/openros/webfig.crt", "/rw/etc/openros/webfig.key"),
+        ("/etc/openros/webfig.crt", "/etc/openros/webfig.key"),
+    ] {
+        let cp = Path::new(cert);
+        let kp = Path::new(key);
+        if cp.exists() && kp.exists() {
+            match openros_proto_rosapi::load_tls_config(cp, kp) {
+                Ok(cfg) => return Some(cfg),
+                Err(e) => eprintln!("warning: failed loading WebFig TLS {cert}: {e}"),
+            }
+        }
+    }
+    None
+}
+
+fn service_port(engine: &Arc<Mutex<Engine<Box<dyn SystemBackend>>>>, name: &str, default: u16) -> u16 {
+    let guard = engine.lock().expect("engine mutex poisoned");
+    guard
+        .backend()
+        .list_generic("ip/service")
+        .into_iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(name))
+        .and_then(|r| r.get("port").and_then(|p| p.parse::<u16>().ok()))
+        .unwrap_or(default)
+}
+
+/// Run the unified OpenROS-Rust daemon hosting IPC, WinBox, WebFig/REST, ROSAPI, MNDP, DNS, DHCP.
+pub fn run_unified_daemon(
+    engine: Engine<Box<dyn SystemBackend>>,
+    socket_path: &Path,
+) -> Result<(), String> {
+    // Apply firewall rules on daemon startup
+    let _ = openros_firewall::apply_nftables(&engine.backend().snapshot());
+
+    let shared = Arc::new(SharedRuntime {
+        engine: Arc::new(Mutex::new(engine)),
+        auth: Arc::new(Mutex::new(AuthStore::with_admin_password(""))),
+        winbox_creds: Arc::new(Mutex::new(WinboxCredentials::with_admin_password(""))),
+        dns_resolver: Arc::new(Mutex::new(DnsResolver::default())),
+        dhcp_state: Arc::new(Mutex::new(DhcpServerState::default())),
+    });
+
+    sync_runtime_services(&shared);
+
+    let winbox_port = service_port(&shared.engine, "winbox", 8291);
+    let www_port = service_port(&shared.engine, "www", 80);
+    let www_ssl_port = service_port(&shared.engine, "www-ssl", 443);
+    let api_port = service_port(&shared.engine, "api", 8728);
+    let webfig_tls = load_webfig_tls();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+
+    rt.block_on(async move {
+        // 1. Background state reconciler (catches mutations from WinBox, REST, ROSAPI)
+        {
+            let shared_rec = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let mut last_rev = {
+                    let g = shared_rec.engine.lock().expect("engine mutex poisoned");
+                    g.revision()
+                };
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let cur_rev = {
+                        let g = shared_rec.engine.lock().expect("engine mutex poisoned");
+                        g.revision()
+                    };
+                    if cur_rev != last_rev {
+                        sync_runtime_services(&shared_rec);
+                        last_rev = cur_rev;
+                    }
+                }
+            });
+        }
+
+        // 2. WinBox (TCP 8291)
+        {
+            let eng = Arc::clone(&shared.engine);
+            let auth = Arc::clone(&shared.auth);
+            let creds = Arc::clone(&shared.winbox_creds);
+            let addr = format!("0.0.0.0:{winbox_port}");
+            tokio::spawn(async move {
+                match TcpListener::bind(&addr).await {
+                    Ok(listener) => {
+                        if let Err(e) =
+                            openros_proto_winbox::serve_listener(listener, eng, auth, creds).await
+                        {
+                            eprintln!("openros-winbox stopped: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("warning: failed to bind winbox on {addr}: {e}"),
+                }
+            });
+        }
+
+        // 3. WebFig + REST API (TCP 80)
+        {
+            let eng = Arc::clone(&shared.engine);
+            let auth = Arc::clone(&shared.auth);
+            let addr = format!("0.0.0.0:{www_port}");
+            tokio::spawn(async move {
+                if let Err(e) = openros_proto_rest::serve_async(&addr, eng, auth, None).await {
+                    eprintln!("warning: failed to bind rest/webfig on {addr}: {e}");
+                }
+            });
+        }
+
+        // 3b. WebFig + REST API over HTTPS (TCP 443)
+        if let Some(tls_cfg) = webfig_tls {
+            let eng = Arc::clone(&shared.engine);
+            let auth = Arc::clone(&shared.auth);
+            let addr = format!("0.0.0.0:{www_ssl_port}");
+            tokio::spawn(async move {
+                if let Err(e) =
+                    openros_proto_rest::serve_async(&addr, eng, auth, Some(tls_cfg)).await
+                {
+                    eprintln!("warning: failed to bind https/webfig on {addr}: {e}");
+                }
+            });
+        }
+
+        // 4. RouterOS Binary API (TCP 8728)
+        {
+            let eng = Arc::clone(&shared.engine);
+            let auth = Arc::clone(&shared.auth);
+            let addr = format!("0.0.0.0:{api_port}");
+            tokio::spawn(async move {
+                if let Err(e) = openros_proto_rosapi::serve_async(&addr, eng, auth, None).await {
+                    eprintln!("warning: failed to bind rosapi on {addr}: {e}");
+                }
+            });
+        }
+
+        // 5. MNDP Neighbor Discovery (UDP 5678)
+        {
+            let (identity, uptime_secs) = {
+                let g = shared.engine.lock().expect("engine mutex poisoned");
+                (g.identity(), g.backend().resources().uptime_secs as u32)
+            };
+            let msg = MndpAnnouncement {
+                seq: 0,
+                mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+                identity,
+                version: env!("CARGO_PKG_VERSION").into(),
+                platform: "OpenROS-Rust".into(),
+                uptime_secs,
+                software_id: "OROS-RUST".into(),
+                board: env::consts::ARCH.into(),
+                interface_name: "ether1".into(),
+                ipv4: None,
+            };
+            tokio::spawn(async move {
+                let bind: SocketAddr = "0.0.0.0:5678".parse().unwrap();
+                let target: SocketAddr = "255.255.255.255:5678".parse().unwrap();
+                let _ = openros_daemons::mndp::run_advertiser(
+                    bind,
+                    target,
+                    msg,
+                    Duration::from_secs(30),
+                    None,
+                )
+                .await;
+            });
+        }
+
+        // 6. Live DNS Caching Forwarder (UDP 53)
+        {
+            let dns = Arc::clone(&shared.dns_resolver);
+            tokio::spawn(async move {
+                let bind: SocketAddr = "0.0.0.0:53".parse().unwrap();
+                if let Err(e) = openros_daemons::dns_proxy::serve_udp(bind, dns, None).await {
+                    eprintln!("warning: dns-proxy on {bind} unavailable: {e}");
+                }
+            });
+        }
+
+        // 7. Live Native DHCPv4 Server (UDP 67)
+        {
+            let dhcp = Arc::clone(&shared.dhcp_state);
+            tokio::spawn(async move {
+                let bind: SocketAddr = "0.0.0.0:67".parse().unwrap();
+                if let Err(e) = openros_daemons::dhcp_server::serve_udp(bind, dhcp, None).await {
+                    eprintln!("warning: dhcp-server on {bind} unavailable: {e}");
+                }
+            });
+        }
+
+        // 7b. Live `/system/scheduler` interval runner
+        {
+            let eng = Arc::clone(&shared.engine);
+            tokio::spawn(async move {
+                let mut last_run: BTreeMap<String, std::time::Instant> = BTreeMap::new();
+                let mut vm = openros_script::ScriptVm::new();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let jobs = {
+                        let g = eng.lock().expect("engine mutex poisoned");
+                        g.backend().list_generic("system/scheduler")
+                    };
+                    let now = std::time::Instant::now();
+                    for job in jobs {
+                        if job.get("disabled").map(String::as_str) == Some("yes") {
+                            continue;
+                        }
+                        let Some(name) = job.get("name").cloned() else {
+                            continue;
+                        };
+                        let Some(on_event) = job.get("on-event").cloned() else {
+                            continue;
+                        };
+                        let interval_str = job.get("interval").map(String::as_str).unwrap_or("0s");
+                        let Ok(secs) = openros_daemons::scheduler::parse_interval_secs(interval_str)
+                        else {
+                            continue;
+                        };
+                        if secs == 0 {
+                            continue;
+                        }
+                        let due = match last_run.get(&name) {
+                            None => {
+                                last_run.insert(name.clone(), now);
+                                false
+                            }
+                            Some(prev) => now.duration_since(*prev) >= Duration::from_secs(secs),
+                        };
+                        if due {
+                            last_run.insert(name.clone(), now);
+                            let mut g = eng.lock().expect("engine mutex poisoned");
+                            let mut ctx = Vec::new();
+                            let _ = openros_script::execute_cli_line(
+                                &mut vm,
+                                &mut g,
+                                &mut ctx,
+                                &on_event,
+                                "scheduler",
+                            );
+                            let new_count = job
+                                .get("run-count")
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0)
+                                + 1;
+                            if let Some(id) = job.get(".id") {
+                                let mut upd = BTreeMap::new();
+                                upd.insert("run-count".into(), new_count.to_string());
+                                let _ = g.backend_mut().set_generic("system/scheduler", id, upd);
+                            }
+                            g.record_log(
+                                "script,info",
+                                format!("scheduler '{name}' executed (run #{new_count})"),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+
+        // 7c. Live `/system/ntp/client` SNTPv4 synchronization loop
+        {
+            let eng = Arc::clone(&shared.engine);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let cfg = {
+                        let g = eng.lock().expect("engine mutex poisoned");
+                        g.backend()
+                            .list_generic("system/ntp/client")
+                            .into_iter()
+                            .next()
+                    };
+                    let Some(row) = cfg else { continue };
+                    if row.get("enabled").map(String::as_str) != Some("yes") {
+                        continue;
+                    }
+                    let servers: Vec<String> = row
+                        .get("servers")
+                        .map(|s| {
+                            s.split([',', ' '])
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if servers.is_empty() {
+                        continue;
+                    }
+                    let sync_res = tokio::task::spawn_blocking(move || {
+                        for srv in servers {
+                            if let Ok(rep) =
+                                openros_daemons::sntp::query_sntp(&srv, Duration::from_secs(3))
+                            {
+                                if rep.offset_ms.abs() > 500 {
+                                    let _ = openros_daemons::sntp::apply_system_time(rep.unix_secs);
+                                }
+                                return Ok(rep);
+                            }
+                        }
+                        Err("unreachable".to_string())
+                    })
+                    .await
+                    .ok();
+
+                    if let Some(Ok(rep)) = sync_res {
+                        let mut g = eng.lock().expect("engine mutex poisoned");
+                        if let Some(id) = row.get(".id") {
+                            let mut upd = BTreeMap::new();
+                            upd.insert("status".into(), "synchronized".into());
+                            upd.insert("synced-server".into(), rep.server.clone());
+                            upd.insert("system-offset".into(), format!("{}ms", rep.offset_ms));
+                            let _ = g.backend_mut().set_generic("system/ntp/client", id, upd);
+                        }
+                        g.record_log(
+                            "ntp,info",
+                            format!(
+                                "NTP synchronized with {} (stratum {}, offset {}ms)",
+                                rep.server, rep.stratum, rep.offset_ms
+                            ),
+                        );
+                    }
+                }
+            });
+        }
+
+        // 8. Local Unix-domain IPC server for CLI sessions (`openrosd cli`, `openrosd exec`)
+        #[cfg(unix)]
+        {
+            if let Some(parent) = socket_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::remove_file(socket_path);
+            let listener = UnixListener::bind(socket_path)
+                .map_err(|e| format!("failed to bind IPC socket '{}': {e}", socket_path.display()))?;
+            eprintln!("openrosd unified daemon listening on {}", socket_path.display());
+
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let shared_cli = Arc::clone(&shared);
+                        tokio::spawn(async move {
+                            handle_ipc_client(stream, shared_cli).await;
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("ipc accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = socket_path;
+            Err("unified IPC daemon requires Unix domain sockets".to_string())
+        }
+    })
+}
+
+#[cfg(unix)]
+async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRuntime>) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = TokioBufReader::new(read_half);
+    let mut line_buf = String::new();
+    let mut session_ctx: Vec<String> = Vec::new();
+    let mut vm = ScriptVm::new();
+
+    loop {
+        line_buf.clear();
+        let Ok(n) = reader.read_line(&mut line_buf).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let Ok(req) = serde_json::from_str::<IpcRequest>(line_buf.trim()) else {
+            let resp = IpcResponse {
+                ok: false,
+                text: String::new(),
+                error: "malformed IPC request".into(),
+                prompt: String::new(),
+                backend: String::new(),
+                safe_mode: false,
+                context: Vec::new(),
+                interfaces: Vec::new(),
+            };
+            if let Ok(encoded) = serde_json::to_string(&resp) {
+                let _ = write_half.write_all(encoded.as_bytes()).await;
+                let _ = write_half.write_all(b"\n").await;
+            }
+            continue;
+        };
+
+        let mut should_sync = false;
+        let resp = match req.op.as_str() {
+            "info" => {
+                let eng = shared.engine.lock().expect("engine mutex poisoned");
+                let ifaces = eng
+                    .backend()
+                    .list_interfaces()
+                    .into_iter()
+                    .map(|i| i.name)
+                    .collect();
+                IpcResponse {
+                    ok: true,
+                    text: String::new(),
+                    error: String::new(),
+                    prompt: eng.prompt_for_context(&req.actor, &session_ctx),
+                    backend: format!("{} (unified daemon)", eng.backend().backend_name()),
+                    safe_mode: eng.safe_mode_active(),
+                    context: session_ctx.clone(),
+                    interfaces: ifaces,
+                }
+            }
+            "exec" => {
+                let mut eng = shared.engine.lock().expect("engine mutex poisoned");
+                let prev_rev = eng.revision();
+                let res =
+                    execute_cli_line(&mut vm, &mut eng, &mut session_ctx, &req.line, &req.actor);
+                if eng.revision() != prev_rev {
+                    should_sync = true;
+                }
+                let prompt = eng.prompt_for_context(&req.actor, &session_ctx);
+                let safe_mode = eng.safe_mode_active();
+                let backend = format!("{} (unified daemon)", eng.backend().backend_name());
+                let ifaces = eng
+                    .backend()
+                    .list_interfaces()
+                    .into_iter()
+                    .map(|i| i.name)
+                    .collect();
+                match res {
+                    Ok(out) => IpcResponse {
+                        ok: true,
+                        text: out.text,
+                        error: String::new(),
+                        prompt,
+                        backend,
+                        safe_mode,
+                        context: session_ctx.clone(),
+                        interfaces: ifaces,
+                    },
+                    Err(err) => IpcResponse {
+                        ok: false,
+                        text: String::new(),
+                        error: err,
+                        prompt,
+                        backend,
+                        safe_mode,
+                        context: session_ctx.clone(),
+                        interfaces: ifaces,
+                    },
+                }
+            }
+            _ => IpcResponse {
+                ok: false,
+                text: String::new(),
+                error: format!("unknown IPC op '{}'", req.op),
+                prompt: String::new(),
+                backend: String::new(),
+                safe_mode: false,
+                context: Vec::new(),
+                interfaces: Vec::new(),
+            },
+        };
+
+        if should_sync {
+            sync_runtime_services(&shared);
+        }
+
+        if let Ok(encoded) = serde_json::to_string(&resp) {
+            if write_half.write_all(encoded.as_bytes()).await.is_err()
+                || write_half.write_all(b"\n").await.is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
+/// Synchronous CLI session connected to the unified `openrosd serve` daemon via Unix socket.
+#[cfg(unix)]
+pub struct IpcCliSession {
+    reader: BufReader<StdUnixStream>,
+    writer: StdUnixStream,
+    actor: String,
+    prompt: String,
+    backend: String,
+    safe_mode: bool,
+    context: Vec<String>,
+    interfaces: Vec<String>,
+}
+
+#[cfg(unix)]
+impl IpcCliSession {
+    pub fn connect(socket_path: &Path, actor: &str) -> Result<Self, String> {
+        let stream = StdUnixStream::connect(socket_path)
+            .map_err(|e| format!("cannot connect to '{}': {e}", socket_path.display()))?;
+        let writer = stream
+            .try_clone()
+            .map_err(|e| format!("failed to clone IPC stream: {e}"))?;
+        let mut sess = Self {
+            reader: BufReader::new(stream),
+            writer,
+            actor: actor.to_string(),
+            prompt: format!("[{actor}@OpenROS] > "),
+            backend: "linux-netlink (unified daemon)".into(),
+            safe_mode: false,
+            context: Vec::new(),
+            interfaces: Vec::new(),
+        };
+        let resp = sess.roundtrip(&IpcRequest {
+            op: "info".into(),
+            actor: actor.to_string(),
+            line: String::new(),
+        })?;
+        sess.prompt = resp.prompt;
+        if !resp.backend.is_empty() {
+            sess.backend = resp.backend;
+        }
+        sess.safe_mode = resp.safe_mode;
+        sess.context = resp.context;
+        sess.interfaces = resp.interfaces;
+        Ok(sess)
+    }
+
+    fn roundtrip(&mut self, req: &IpcRequest) -> Result<IpcResponse, String> {
+        let encoded =
+            serde_json::to_string(req).map_err(|e| format!("IPC encode error: {e}"))?;
+        self.writer
+            .write_all(encoded.as_bytes())
+            .and_then(|_| self.writer.write_all(b"\n"))
+            .and_then(|_| self.writer.flush())
+            .map_err(|e| format!("IPC write error: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .reader
+            .read_line(&mut line)
+            .map_err(|e| format!("IPC read error: {e}"))?;
+        if n == 0 {
+            return Err("connection to openrosd daemon closed".into());
+        }
+        serde_json::from_str(line.trim()).map_err(|e| format!("IPC decode error: {e}"))
+    }
+}
+
+#[cfg(unix)]
+impl CliSession for IpcCliSession {
+    fn backend_label(&self) -> String {
+        self.backend.clone()
+    }
+
+    fn prompt(&self) -> String {
+        self.prompt.clone()
+    }
+
+    fn safe_mode_active(&self) -> bool {
+        self.safe_mode
+    }
+
+    fn current_context(&self) -> Vec<String> {
+        self.context.clone()
+    }
+
+    fn interface_names(&self) -> Vec<String> {
+        self.interfaces.clone()
+    }
+
+    fn execute_line(&mut self, line: &str) -> Result<String, String> {
+        let resp = self.roundtrip(&IpcRequest {
+            op: "exec".into(),
+            actor: self.actor.clone(),
+            line: line.to_string(),
+        })?;
+        if !resp.prompt.is_empty() {
+            self.prompt = resp.prompt;
+        }
+        self.safe_mode = resp.safe_mode;
+        self.context = resp.context;
+        if !resp.interfaces.is_empty() {
+            self.interfaces = resp.interfaces;
+        }
+        if resp.ok {
+            Ok(resp.text)
+        } else {
+            Err(resp.error)
+        }
+    }
+}

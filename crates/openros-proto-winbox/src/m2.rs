@@ -9,14 +9,62 @@ pub const T_STRING: u32 = 0x2000_0000;
 pub const T_MESSAGE: u32 = 0x2800_0000;
 pub const T_RAW: u32 = 0x3000_0000;
 
+pub const T_BOOL_ARRAY: u32 = 0x8000_0000;
+pub const T_DWORD_ARRAY: u32 = 0x8800_0000;
+pub const T_QWORD_ARRAY: u32 = 0x9000_0000;
+pub const T_IP6_ARRAY: u32 = 0x9800_0000;
+pub const T_STRING_ARRAY: u32 = 0xA000_0000;
+pub const T_MESSAGE_ARRAY: u32 = 0xA800_0000;
+pub const T_RAW_ARRAY: u32 = 0xB000_0000;
+
+// System namespace (0xFF)
 pub const SYS_TO: u32 = 0x00FF_0001;
 pub const SYS_FROM: u32 = 0x00FF_0002;
+pub const SYS_TYPE: u32 = 0x00FF_0003;
+pub const SYS_STATUS: u32 = 0x00FF_0004;
+pub const SYS_REPLYEXP: u32 = 0x00FF_0005;
 pub const SYS_REQID: u32 = 0x00FF_0006;
 pub const SYS_CMD: u32 = 0x00FF_0007;
 pub const SYS_ERRNO: u32 = 0x00FF_0008;
 pub const SYS_ERRSTR: u32 = 0x00FF_0009;
 pub const SYS_USER: u32 = 0x00FF_000A;
-pub const MEPTY_DATA: u32 = 0x000A_0001;
+pub const SYS_POLICY: u32 = 0x00FF_000B;
+pub const SYS_BANNER: u32 = 0x00FF_001C;
+
+// Standard object namespace (0xFE)
+pub const STD_ID: u32 = 0x00FE_0001;
+pub const STD_CAPABILITIES: u32 = 0x00FE_0001;
+pub const STD_GET: u32 = 0x00FE_0002;
+pub const STD_OBJECTS: u32 = 0x00FE_0002;
+pub const STD_SET: u32 = 0x00FE_0003;
+pub const STD_LIST: u32 = 0x00FE_0004;
+pub const STD_ADD: u32 = 0x00FE_0005;
+pub const STD_REMOVE: u32 = 0x00FE_0006;
+pub const STD_DYNAMIC: u32 = 0x00FE_0007;
+pub const STD_INVALID: u32 = 0x00FE_0008;
+pub const STD_COMMENT: u32 = 0x00FE_0009;
+pub const STD_DISABLED: u32 = 0x00FE_000A;
+pub const STD_FINISHED: u32 = 0x00FE_000B;
+pub const STD_FLAGS: u32 = 0x00FE_000C;
+pub const STD_ITEM_GET: u32 = 0x00FE_000D;
+pub const STD_ITEM_SET: u32 = 0x00FE_000E;
+pub const STD_NAME: u32 = 0x00FE_0010;
+pub const STD_SUBSCRIBE: u32 = 0x00FE_0012;
+pub const STD_UNSUBSCRIBE: u32 = 0x00FE_0013;
+pub const STD_COUNT: u32 = 0x00FE_0019;
+pub const STD_FRESH: u32 = 0x00FE_001D;
+
+// Standard error codes
+pub const ERR_UNSUPPORTED: u32 = 0x00FE_0003;
+pub const ERR_NO_ITEM: u32 = 0x00FE_0004;
+pub const ERR_FAILED: u32 = 0x00FE_0006;
+pub const ERR_DENIED: u32 = 0x00FE_0009;
+
+// Terminal (MEPTY) namespace (0x0A)
+pub const MEPTY_LOGIN: u32 = 0x000A_0065;
+pub const MEPTY_LOGOUT: u32 = 0x000A_0066;
+pub const MEPTY_DATA: u32 = 0x000A_0067;
+pub const MEPTY_RESIZE: u32 = 0x000A_0068;
 
 const MAX_FIELDS: usize = 4096;
 const MAX_DEPTH: usize = 12;
@@ -31,6 +79,13 @@ pub enum M2Value {
     Str(String),
     Raw(Vec<u8>),
     Msg(M2Message),
+    BoolArray(Vec<bool>),
+    U32Array(Vec<u32>),
+    U64Array(Vec<u64>),
+    Ip6Array(Vec<[u8; 16]>),
+    StrArray(Vec<String>),
+    RawArray(Vec<Vec<u8>>),
+    MsgArray(Vec<M2Message>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,8 +113,9 @@ impl M2Message {
         self
     }
 
-    pub fn add_string(&mut self, name: u32, v: String) -> &mut Self {
-        self.fields.push((name & 0x00FF_FFFF, M2Value::Str(v)));
+    pub fn add_string(&mut self, name: u32, v: impl Into<String>) -> &mut Self {
+        self.fields
+            .push((name & 0x00FF_FFFF, M2Value::Str(v.into())));
         self
     }
 
@@ -73,10 +129,41 @@ impl M2Message {
         self
     }
 
+    pub fn add_u32_array(&mut self, name: u32, v: Vec<u32>) -> &mut Self {
+        self.fields.push((name & 0x00FF_FFFF, M2Value::U32Array(v)));
+        self
+    }
+
+    pub fn add_string_array(&mut self, name: u32, v: Vec<String>) -> &mut Self {
+        self.fields.push((name & 0x00FF_FFFF, M2Value::StrArray(v)));
+        self
+    }
+
+    pub fn add_msg_array(&mut self, name: u32, v: Vec<M2Message>) -> &mut Self {
+        self.fields.push((name & 0x00FF_FFFF, M2Value::MsgArray(v)));
+        self
+    }
+
+    pub fn get_bool(&self, name: u32) -> Option<bool> {
+        let target = name & 0x00FF_FFFF;
+        self.fields.iter().find_map(|(n, v)| match v {
+            M2Value::Bool(val) if *n == target => Some(*val),
+            _ => None,
+        })
+    }
+
     pub fn get_u32(&self, name: u32) -> Option<u32> {
         let target = name & 0x00FF_FFFF;
         self.fields.iter().find_map(|(n, v)| match v {
             M2Value::U32(val) if *n == target => Some(*val),
+            _ => None,
+        })
+    }
+
+    pub fn get_u32_array(&self, name: u32) -> Option<&[u32]> {
+        let target = name & 0x00FF_FFFF;
+        self.fields.iter().find_map(|(n, v)| match v {
+            M2Value::U32Array(arr) if *n == target => Some(arr.as_slice()),
             _ => None,
         })
     }
@@ -94,6 +181,20 @@ impl M2Message {
         self.fields.iter().find_map(|(n, v)| match v {
             M2Value::Raw(b) if *n == target => Some(b.as_slice()),
             _ => None,
+        })
+    }
+
+    pub fn get_text(&self, name: u32) -> Option<String> {
+        let target = name & 0x00FF_FFFF;
+        self.fields.iter().find_map(|(n, v)| {
+            if *n != target {
+                return None;
+            }
+            match v {
+                M2Value::Str(s) => Some(s.clone()),
+                M2Value::Raw(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                _ => None,
+            }
         })
     }
 
@@ -134,6 +235,60 @@ impl M2Message {
                 M2Value::Msg(m) => {
                     let nested = m.encode();
                     encode_len_prefixed(&mut out, T_MESSAGE, nm, &nested);
+                }
+                M2Value::BoolArray(arr) => {
+                    out.extend_from_slice(&(T_BOOL_ARRAY | nm).to_le_bytes());
+                    out.extend_from_slice(&(arr.len() as u16).to_le_bytes());
+                    for &b in arr {
+                        out.push(u8::from(b));
+                    }
+                }
+                M2Value::U32Array(arr) => {
+                    out.extend_from_slice(&(T_DWORD_ARRAY | nm).to_le_bytes());
+                    out.extend_from_slice(&(arr.len() as u16).to_le_bytes());
+                    for &v in arr {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                M2Value::U64Array(arr) => {
+                    out.extend_from_slice(&(T_QWORD_ARRAY | nm).to_le_bytes());
+                    out.extend_from_slice(&(arr.len() as u16).to_le_bytes());
+                    for &v in arr {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                M2Value::Ip6Array(arr) => {
+                    out.extend_from_slice(&(T_IP6_ARRAY | nm).to_le_bytes());
+                    out.extend_from_slice(&(arr.len() as u16).to_le_bytes());
+                    for ip in arr {
+                        out.extend_from_slice(ip);
+                    }
+                }
+                M2Value::StrArray(arr) => {
+                    out.extend_from_slice(&(T_STRING_ARRAY | nm).to_le_bytes());
+                    out.extend_from_slice(&(arr.len() as u16).to_le_bytes());
+                    for s in arr {
+                        let b = s.as_bytes();
+                        out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+                        out.extend_from_slice(b);
+                    }
+                }
+                M2Value::RawArray(arr) => {
+                    out.extend_from_slice(&(T_RAW_ARRAY | nm).to_le_bytes());
+                    out.extend_from_slice(&(arr.len() as u16).to_le_bytes());
+                    for b in arr {
+                        out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+                        out.extend_from_slice(b);
+                    }
+                }
+                M2Value::MsgArray(arr) => {
+                    out.extend_from_slice(&(T_MESSAGE_ARRAY | nm).to_le_bytes());
+                    out.extend_from_slice(&(arr.len() as u16).to_le_bytes());
+                    for m in arr {
+                        let b = m.encode();
+                        out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+                        out.extend_from_slice(&b);
+                    }
                 }
             }
         }
@@ -236,11 +391,94 @@ impl M2Message {
                     };
                     msg.fields.push((name, val));
                 }
+                T_BOOL_ARRAY => {
+                    let cnt = read_u16(data, &mut i)?;
+                    if i + cnt > data.len() {
+                        return Err("truncated M2 bool array".into());
+                    }
+                    let arr = data[i..i + cnt].iter().map(|&b| b == 1).collect();
+                    i += cnt;
+                    msg.fields.push((name, M2Value::BoolArray(arr)));
+                }
+                T_DWORD_ARRAY => {
+                    let cnt = read_u16(data, &mut i)?;
+                    if i + cnt * 4 > data.len() {
+                        return Err("truncated M2 dword array".into());
+                    }
+                    let mut arr = Vec::with_capacity(cnt);
+                    for _ in 0..cnt {
+                        arr.push(u32::from_le_bytes(data[i..i + 4].try_into().unwrap()));
+                        i += 4;
+                    }
+                    msg.fields.push((name, M2Value::U32Array(arr)));
+                }
+                T_QWORD_ARRAY => {
+                    let cnt = read_u16(data, &mut i)?;
+                    if i + cnt * 8 > data.len() {
+                        return Err("truncated M2 qword array".into());
+                    }
+                    let mut arr = Vec::with_capacity(cnt);
+                    for _ in 0..cnt {
+                        arr.push(u64::from_le_bytes(data[i..i + 8].try_into().unwrap()));
+                        i += 8;
+                    }
+                    msg.fields.push((name, M2Value::U64Array(arr)));
+                }
+                T_IP6_ARRAY => {
+                    let cnt = read_u16(data, &mut i)?;
+                    if i + cnt * 16 > data.len() {
+                        return Err("truncated M2 ip6 array".into());
+                    }
+                    let mut arr = Vec::with_capacity(cnt);
+                    for _ in 0..cnt {
+                        let mut ip = [0u8; 16];
+                        ip.copy_from_slice(&data[i..i + 16]);
+                        arr.push(ip);
+                        i += 16;
+                    }
+                    msg.fields.push((name, M2Value::Ip6Array(arr)));
+                }
+                T_STRING_ARRAY | T_RAW_ARRAY | T_MESSAGE_ARRAY => {
+                    let cnt = read_u16(data, &mut i)?;
+                    let mut strs = Vec::new();
+                    let mut raws = Vec::new();
+                    let mut msgs = Vec::new();
+                    for _ in 0..cnt {
+                        let len = read_u16(data, &mut i)?;
+                        if i + len > data.len() {
+                            return Err("truncated M2 array item".into());
+                        }
+                        let slice = &data[i..i + len];
+                        i += len;
+                        match typ {
+                            T_STRING_ARRAY => {
+                                strs.push(String::from_utf8_lossy(slice).into_owned());
+                            }
+                            T_RAW_ARRAY => raws.push(slice.to_vec()),
+                            _ => msgs.push(Self::parse_depth(slice, depth + 1)?),
+                        }
+                    }
+                    let val = match typ {
+                        T_STRING_ARRAY => M2Value::StrArray(strs),
+                        T_RAW_ARRAY => M2Value::RawArray(raws),
+                        _ => M2Value::MsgArray(msgs),
+                    };
+                    msg.fields.push((name, val));
+                }
                 _ => return Err(format!("unsupported M2 type 0x{typ:08x}")),
             }
         }
         Ok(msg)
     }
+}
+
+fn read_u16(data: &[u8], i: &mut usize) -> Result<usize, String> {
+    if *i + 2 > data.len() {
+        return Err("truncated M2 array count".into());
+    }
+    let val = u16::from_le_bytes([data[*i], data[*i + 1]]) as usize;
+    *i += 2;
+    Ok(val)
 }
 
 fn encode_len_prefixed(out: &mut Vec<u8>, typ: u32, name: u32, bytes: &[u8]) {
@@ -261,22 +499,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn m2_codec_roundtrips_nested_messages_and_primitives() {
+    fn m2_codec_roundtrips_nested_messages_arrays_and_primitives() {
         let mut inner = M2Message::new();
-        inner.add_string(SYS_USER, "admin".into());
+        inner.add_string(SYS_USER, "admin");
 
         let mut msg = M2Message::new();
         msg.add_bool(0x0001, true)
             .add_u32(SYS_REQID, 42)
             .add_u32(SYS_CMD, 0x00FE_0001)
+            .add_u32_array(SYS_TO, vec![13, 4])
+            .add_string_array(SYS_BANNER, vec!["msg-proxy-7.24.8".into()])
             .add_u64(0x0002, 0x1122_3344_5566_7788)
             .add_raw(MEPTY_DATA, b"/system identity print\n".to_vec())
-            .add_msg(0x0003, inner);
+            .add_msg(0x0003, inner.clone())
+            .add_msg_array(STD_OBJECTS, vec![inner]);
 
         let encoded = msg.encode();
         assert_eq!(&encoded[0..2], b"M2");
         let decoded = M2Message::parse(&encoded).unwrap();
         assert_eq!(decoded, msg);
+        assert_eq!(decoded.get_u32_array(SYS_TO), Some(&[13u32, 4u32][..]));
     }
 
     #[test]

@@ -5,11 +5,19 @@
 //! - Bounded 100-entry `undo`/`redo` history & atomic persistence via `openros-store`
 //! - RouterOS-style table rendering and `/export` generation
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 
 use openros_model::{MENUS, MenuSpec, Value, resolve_prefix};
 use openros_store::{ChangeHistory, ConfigStore};
 use openros_sys::{DnsSettings, StateSnapshot, SystemBackend};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub time: String,
+    pub topics: String,
+    pub message: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
@@ -45,35 +53,143 @@ pub struct Engine<B: SystemBackend> {
     safe_mode: Option<SafeModeState>,
     store: Option<ConfigStore>,
     history: ChangeHistory,
+    logs: VecDeque<LogEntry>,
+    files_dir: PathBuf,
+    revision: u64,
+}
+
+fn default_files_dir() -> PathBuf {
+    if std::path::Path::new("/rw").is_dir() {
+        PathBuf::from("/rw/files")
+    } else {
+        std::env::temp_dir().join("openros-files")
+    }
+}
+
+fn utc_hms() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let secs_day = now % 86400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs_day / 3600,
+        (secs_day % 3600) / 60,
+        secs_day % 60
+    )
 }
 
 impl<B: SystemBackend> Engine<B> {
     pub fn new(backend: B) -> Self {
-        Self {
+        let mut e = Self {
             backend,
             context: Vec::new(),
             safe_mode: None,
             store: None,
             history: ChangeHistory::default(),
-        }
+            logs: VecDeque::with_capacity(512),
+            files_dir: default_files_dir(),
+            revision: 1,
+        };
+        e.record_log("system,info", "OpenROS-Rust engine initialized");
+        e
     }
 
     /// Create an engine backed by a persistent [`ConfigStore`], restoring saved state if present.
     pub fn with_store(mut backend: B, store: ConfigStore) -> Result<Self, String> {
-        if let Some(saved) = store.load()? {
+        let restored = if let Some(saved) = store.load()? {
             backend.restore(saved)?;
-        }
-        Ok(Self {
+            true
+        } else {
+            false
+        };
+        let mut e = Self {
             backend,
             context: Vec::new(),
             safe_mode: None,
             store: Some(store),
             history: ChangeHistory::default(),
-        })
+            logs: VecDeque::with_capacity(512),
+            files_dir: default_files_dir(),
+            revision: 1,
+        };
+        if restored {
+            e.record_log("system,info", "Configuration restored from persistent store");
+        } else {
+            e.record_log("system,info", "OpenROS-Rust engine initialized (default config)");
+        }
+        Ok(e)
+    }
+
+    pub fn set_files_dir(&mut self, dir: PathBuf) {
+        self.files_dir = dir;
+    }
+
+    pub fn files_dir(&self) -> &std::path::Path {
+        &self.files_dir
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn record_log(&mut self, topics: &str, message: impl Into<String>) {
+        if self.logs.len() >= 500 {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(LogEntry {
+            time: utc_hms(),
+            topics: topics.to_string(),
+            message: message.into(),
+        });
+    }
+
+    pub fn context(&self) -> &[String] {
+        &self.context
+    }
+
+    pub fn set_context(&mut self, ctx: Vec<String>) {
+        self.context = ctx;
+    }
+
+    /// Execute a command using an isolated per-session navigation context.
+    pub fn execute_in_context(
+        &mut self,
+        session_ctx: &mut Vec<String>,
+        line: &str,
+        actor: &str,
+    ) -> Result<CommandOutput, String> {
+        std::mem::swap(&mut self.context, session_ctx);
+        let res = self.execute(line, actor);
+        std::mem::swap(&mut self.context, session_ctx);
+        res
+    }
+
+    pub fn prompt_for_context(&self, user: &str, session_ctx: &[String]) -> String {
+        let safe_suffix = if self.safe_mode.is_some() {
+            "<SAFE>"
+        } else {
+            ""
+        };
+        let ctx = if session_ctx.is_empty() {
+            String::new()
+        } else {
+            format!(" /{}", session_ctx.join("/"))
+        };
+        format!("[{user}@{}]{ctx}{safe_suffix} > ", self.backend.identity())
     }
 
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
     pub fn identity(&self) -> String {
@@ -117,6 +233,28 @@ impl<B: SystemBackend> Engine<B> {
 
     /// Execute a single RouterOS command line.
     pub fn execute(&mut self, line: &str, actor: &str) -> Result<CommandOutput, String> {
+        let trimmed_raw = line.trim();
+        // Raw Linux shell escape (`! <cmd>` or `sh <cmd>`) matching OpenROS console
+        if let Some(sh_cmd) = trimmed_raw
+            .strip_prefix('!')
+            .or_else(|| trimmed_raw.strip_prefix("sh "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.backend.backend_name() == "mock" {
+                return Err("shell escape is disabled in mock backend".into());
+            }
+            let out = std::process::Command::new("sh")
+                .args(["-c", sh_cmd])
+                .output()
+                .map_err(|e| format!("failed to run shell command: {e}"))?;
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            if !out.stderr.is_empty() {
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            return Ok(CommandOutput::message(text));
+        }
+
         let tokens = tokenize(line)?;
         if tokens.is_empty() {
             return Ok(CommandOutput::empty());
@@ -135,12 +273,19 @@ impl<B: SystemBackend> Engine<B> {
             "/export" | "export" if tokens.len() == 1 && self.context.is_empty() => {
                 return Ok(CommandOutput::message(self.export_all()));
             }
+            "/ping" | "ping" | "/tool/ping" | "tool/ping" => {
+                return self.exec_ping(&tokens[1..]);
+            }
+            "/traceroute" | "traceroute" | "/tool/traceroute" | "tool/traceroute" => {
+                return self.exec_traceroute(&tokens[1..]);
+            }
             "/undo" | "undo" if tokens.len() == 1 => {
                 let Some((desc, prev)) = self.history.undo(self.backend.snapshot()) else {
                     return Err("nothing to undo".into());
                 };
                 self.backend.restore(prev)?;
                 openros_firewall::apply_nftables(&self.backend.snapshot())?;
+                self.bump_revision();
                 self.persist_if_enabled()?;
                 return Ok(CommandOutput::message(format!("Undone: {desc}\n")));
             }
@@ -150,6 +295,7 @@ impl<B: SystemBackend> Engine<B> {
                 };
                 self.backend.restore(next)?;
                 openros_firewall::apply_nftables(&self.backend.snapshot())?;
+                self.bump_revision();
                 self.persist_if_enabled()?;
                 return Ok(CommandOutput::message(format!("Redone: {desc}\n")));
             }
@@ -159,15 +305,38 @@ impl<B: SystemBackend> Engine<B> {
             _ => {}
         }
 
+        if tokens.len() >= 2 && matches!(tokens[0].as_str(), "/tool" | "tool") {
+            if tokens[1] == "ping" {
+                return self.exec_ping(&tokens[2..]);
+            }
+            if tokens[1] == "traceroute" {
+                return self.exec_traceroute(&tokens[2..]);
+            }
+        }
+
         let (menu, verb, args) = self.resolve_command(&tokens)?;
         match verb {
             None => {
+                if menu.path == "system/reboot"
+                    || menu.path == "system/shutdown"
+                    || menu.path == "system/reset-configuration"
+                {
+                    return self.dispatch(menu, "run", &[], actor);
+                }
+                if menu.path == "tool/ping" {
+                    return self.exec_ping(&args);
+                }
+                if menu.path == "tool/traceroute" {
+                    return self.exec_traceroute(&args);
+                }
                 self.context = menu.path.split('/').map(String::from).collect();
                 Ok(CommandOutput::empty())
             }
             Some(v) => {
-                let is_mutation = matches!(v, "add" | "remove" | "set" | "enable" | "disable")
-                    && menu.path != "safe-mode";
+                let is_mutation = matches!(
+                    v,
+                    "add" | "remove" | "set" | "enable" | "disable" | "comment" | "move"
+                ) && menu.path != "safe-mode";
                 let is_firewall_related = menu.path.starts_with("ip/firewall/")
                     || menu.path.starts_with("interface/list");
 
@@ -177,7 +346,8 @@ impl<B: SystemBackend> Engine<B> {
                     None
                 };
 
-                let out = self.dispatch(menu, v, &args, actor)?;
+                let expanded_args = self.expand_find_expressions(menu, &args, actor)?;
+                let out = self.dispatch(menu, v, &expanded_args, actor)?;
 
                 if is_mutation {
                     if is_firewall_related
@@ -192,6 +362,11 @@ impl<B: SystemBackend> Engine<B> {
                     if let Some(snap) = before {
                         self.history.record_before(line.trim(), snap);
                     }
+                    self.record_log(
+                        "system,info,account",
+                        format!("{actor} executed: {}", line.trim()),
+                    );
+                    self.bump_revision();
                     self.persist_if_enabled()?;
                 }
                 Ok(out)
@@ -284,6 +459,250 @@ impl<B: SystemBackend> Engine<B> {
         Ok((menu, Some(verb), args))
     }
 
+    fn exec_ping(&self, args: &[String]) -> Result<CommandOutput, String> {
+        let (pos, kv) = parse_args(args);
+        let host = kv
+            .get("address")
+            .or_else(|| pos.first())
+            .ok_or("usage: /ping <address> [count=4] [size=56] [interface=ether1]")?;
+        let count = kv
+            .get("count")
+            .and_then(|c| c.parse::<u32>().ok())
+            .unwrap_or(4)
+            .clamp(1, 20);
+        if self.backend.backend_name() == "mock" {
+            return Ok(CommandOutput::message(format!(
+                "  SEQ HOST                                     SIZE TTL TIME       STATUS\n    0 {host:<40}   56  64 0ms\n    sent={count} received={count} packet-loss=0%\n"
+            )));
+        }
+        let deadline = (count * 2 + 2).min(30);
+        let mut cmd = std::process::Command::new("ping");
+        cmd.args([
+            "-c",
+            &count.to_string(),
+            "-W",
+            "2",
+            "-w",
+            &deadline.to_string(),
+        ]);
+        if let Some(size) = kv.get("size").and_then(|s| s.parse::<u32>().ok()) {
+            cmd.args(["-s", &size.clamp(16, 1472).to_string()]);
+        }
+        if let Some(iface) = kv.get("interface").or_else(|| kv.get("src-address")) {
+            cmd.args(["-I", iface]);
+        }
+        cmd.arg(host);
+        let output = cmd
+            .output()
+            .map_err(|e| format!("failed to run ping: {e}"))?;
+        let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+        if !output.stderr.is_empty() {
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+        }
+        if text.is_empty() {
+            text = format!("ping {host}: no response\n");
+        }
+        Ok(CommandOutput::message(text))
+    }
+
+    fn exec_traceroute(&self, args: &[String]) -> Result<CommandOutput, String> {
+        let (pos, kv) = parse_args(args);
+        let host = kv
+            .get("address")
+            .or_else(|| pos.first())
+            .ok_or("usage: /tool traceroute <address> [max-hops=15]")?;
+        let max_hops = kv
+            .get("max-hops")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(15)
+            .clamp(1, 30);
+        if self.backend.backend_name() == "mock" {
+            return Ok(CommandOutput::message(format!(
+                " # ADDRESS                          LOSS SENT    LAST     AVG\n 1 {host:<32}   0%    1   0.5ms   0.5ms\n"
+            )));
+        }
+        let mut cmd = std::process::Command::new("traceroute");
+        cmd.args(["-n", "-w", "2", "-q", "1", "-m", &max_hops.to_string()]);
+        if let Some(iface) = kv.get("interface") {
+            cmd.args(["-i", iface]);
+        }
+        cmd.arg(host);
+        let output = cmd
+            .output()
+            .map_err(|e| format!("failed to run traceroute: {e}"))?;
+        let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+        if !output.stderr.is_empty() {
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
+        }
+        if text.is_empty() {
+            text = format!("traceroute {host}: no output\n");
+        }
+        Ok(CommandOutput::message(text))
+    }
+
+    /// Expand RouterOS `[find ...]` inline sub-expressions inside command arguments.
+    fn expand_find_expressions(
+        &mut self,
+        menu: &'static MenuSpec,
+        args: &[String],
+        actor: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut out = Vec::with_capacity(args.len());
+        for arg in args {
+            let trimmed = arg.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let inner = trimmed[1..trimmed.len() - 1].trim();
+                let inner_toks = tokenize(inner)?;
+                if inner_toks.first().map(String::as_str) == Some("find") {
+                    let find_out = self.eval_find(menu, &inner_toks[1..], actor)?;
+                    if find_out.is_empty() {
+                        out.push("__EMPTY_FIND__".to_string());
+                    } else {
+                        out.push(find_out.join(","));
+                    }
+                    continue;
+                }
+            }
+            if let Some((k, v)) = arg.split_once('=')
+                && v.starts_with('[')
+                && v.ends_with(']')
+            {
+                let inner = v[1..v.len() - 1].trim();
+                let inner_toks = tokenize(inner)?;
+                if inner_toks.first().map(String::as_str) == Some("find") {
+                    let find_out = self.eval_find(menu, &inner_toks[1..], actor)?;
+                    if find_out.is_empty() {
+                        out.push(format!("{k}=__EMPTY_FIND__"));
+                    } else {
+                        out.push(format!("{k}={}", find_out.join(",")));
+                    }
+                    continue;
+                }
+            }
+            out.push(arg.clone());
+        }
+        Ok(out)
+    }
+
+    fn eval_find(
+        &mut self,
+        menu: &'static MenuSpec,
+        args: &[String],
+        actor: &str,
+    ) -> Result<Vec<String>, String> {
+        let printed = self.dispatch(menu, "print", &[], actor)?;
+        let filtered_args: Vec<String> = args
+            .iter()
+            .filter(|a| a.as_str() != "where")
+            .cloned()
+            .collect();
+        let (_pos, kv) = parse_args(&filtered_args);
+        let mut ids = Vec::new();
+        for (idx, row) in printed.rows.iter().enumerate() {
+            let matched = kv.iter().all(|(k, v)| {
+                if let Some(neg_k) = k.strip_prefix('!') {
+                    row.get(neg_k).map(String::as_str).unwrap_or("") != v
+                } else {
+                    row.get(k).map(String::as_str).unwrap_or("") == v
+                }
+            });
+            if matched {
+                let id = row
+                    .get(".id")
+                    .or_else(|| row.get("name"))
+                    .cloned()
+                    .unwrap_or_else(|| idx.to_string());
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Resolve single/multiple selectors (`0`, `0,1`, `0-2`, `*1`, `numbers=0,1`, or key=value match)
+    /// against `rows` into stable item identifiers (`.id` or `name` or reverse-sorted indices).
+    fn resolve_targets(
+        &self,
+        positional: &[String],
+        kv: &BTreeMap<String, String>,
+        rows: &[BTreeMap<String, String>],
+        allow_kv_match: bool,
+    ) -> Result<Vec<String>, String> {
+        let mut raw_tokens: Vec<String> = Vec::new();
+        if let Some(nums) = kv.get("numbers") {
+            raw_tokens.push(nums.clone());
+        }
+        for p in positional {
+            raw_tokens.push(p.clone());
+        }
+
+        if raw_tokens.iter().any(|t| t == "__EMPTY_FIND__") {
+            return Ok(Vec::new());
+        }
+
+        if raw_tokens.is_empty() && allow_kv_match && !kv.is_empty() {
+            let mut matched = Vec::new();
+            for (idx, row) in rows.iter().enumerate() {
+                let ok = kv.iter().all(|(k, v)| {
+                    row.get(k).map(String::as_str).unwrap_or("") == v
+                });
+                if ok {
+                    matched.push(
+                        row.get(".id")
+                            .or_else(|| row.get("name"))
+                            .cloned()
+                            .unwrap_or_else(|| idx.to_string()),
+                    );
+                }
+            }
+            if matched.is_empty() {
+                return Err("no matching item found".into());
+            }
+            return Ok(matched);
+        }
+
+        if raw_tokens.is_empty() {
+            return Err("missing item index or id".into());
+        }
+
+        let mut resolved = Vec::new();
+        for tok in raw_tokens {
+            for part in tok.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((a, b)) = part.split_once('-')
+                    && let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
+                {
+                    if start > end || end >= rows.len() {
+                        return Err(format!("item range '{part}' out of range"));
+                    }
+                    for i in start..=end {
+                        let id = rows[i]
+                            .get(".id")
+                            .or_else(|| rows[i].get("name"))
+                            .cloned()
+                            .unwrap_or_else(|| i.to_string());
+                        if !resolved.contains(&id) {
+                            resolved.push(id);
+                        }
+                    }
+                } else if let Ok(i) = part.parse::<usize>() {
+                    if i >= rows.len() {
+                        return Err(format!("item index {i} out of range"));
+                    }
+                    let id = rows[i]
+                        .get(".id")
+                        .or_else(|| rows[i].get("name"))
+                        .cloned()
+                        .unwrap_or_else(|| i.to_string());
+                    if !resolved.contains(&id) {
+                        resolved.push(id);
+                    }
+                } else if !resolved.contains(&part.to_string()) {
+                    resolved.push(part.to_string());
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
     fn dispatch(
         &mut self,
         menu: &'static MenuSpec,
@@ -292,6 +711,15 @@ impl<B: SystemBackend> Engine<B> {
         actor: &str,
     ) -> Result<CommandOutput, String> {
         let (positional, kv) = parse_args(args);
+        if verb == "find" {
+            let ids = self.eval_find(menu, args, actor)?;
+            let text = if ids.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", ids.join(";"))
+            };
+            return Ok(CommandOutput::message(text));
+        }
         let sel_arg = || {
             positional
                 .first()
@@ -347,10 +775,236 @@ impl<B: SystemBackend> Engine<B> {
                     rows: vec![row],
                 })
             }
+            ("system/clock", "print") => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let secs_day = now % 86400;
+                let hh = secs_day / 3600;
+                let mm = (secs_day % 3600) / 60;
+                let ss = secs_day % 60;
+                let time_str = format!("{hh:02}:{mm:02}:{ss:02} UTC");
+                let mut row = BTreeMap::new();
+                row.insert("time".into(), time_str.clone());
+                Ok(CommandOutput {
+                    text: format!("  time: {time_str}\n"),
+                    rows: vec![row],
+                })
+            }
+            ("system/reboot", "run") => {
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message("Rebooting (mock)...\n"));
+                }
+                let _ = std::process::Command::new("reboot").status();
+                Ok(CommandOutput::message("System is rebooting...\n"))
+            }
+            ("system/shutdown", "run") => {
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message("Shutting down (mock)...\n"));
+                }
+                let _ = std::process::Command::new("poweroff").status();
+                Ok(CommandOutput::message("System is shutting down...\n"))
+            }
+            ("system/reset-configuration", "run") => {
+                let mut fresh = openros_sys::MockBackend::new().snapshot();
+                fresh.identity = "OpenROS".into();
+                fresh.interfaces = self.backend.list_interfaces();
+                self.backend.restore(fresh)?;
+                let _ = openros_firewall::apply_nftables(&self.backend.snapshot());
+                self.bump_revision();
+                self.persist_if_enabled()?;
+                self.record_log("system,warning", format!("configuration reset by {actor}"));
+                Ok(CommandOutput::message("Configuration reset to factory defaults.\n"))
+            }
+            ("system/backup", "save") => {
+                let raw_name = kv
+                    .get("name")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}.backup", self.backend.identity()));
+                let file_name = if raw_name.ends_with(".backup") {
+                    raw_name
+                } else {
+                    format!("{raw_name}.backup")
+                };
+                let (secret, mode) = match kv.get("password").filter(|p| !p.is_empty()) {
+                    Some(pw) => (
+                        pw.as_bytes().to_vec(),
+                        openros_backup::BackupMode::PortablePassphrase,
+                    ),
+                    None => (
+                        b"openros-device-key".to_vec(),
+                        openros_backup::BackupMode::DeviceKey,
+                    ),
+                };
+                let _ = std::fs::create_dir_all(&self.files_dir);
+                let path = self.files_dir.join(&file_name);
+                openros_backup::save_backup(&path, &self.backend.snapshot(), &secret, mode)?;
+                self.record_log("system,info", format!("saved backup '{file_name}'"));
+                Ok(CommandOutput::message(format!(
+                    "Saved backup to {file_name}\n"
+                )))
+            }
+            ("system/backup", "verify") => {
+                let raw_name = kv
+                    .get("name")
+                    .or_else(|| positional.first())
+                    .ok_or("missing parameter 'name'")?;
+                let path = self.resolve_file_path(raw_name);
+                let secret = kv
+                    .get("password")
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.as_bytes().to_vec())
+                    .unwrap_or_else(|| b"openros-device-key".to_vec());
+                let meta = openros_backup::verify_backup(&path, &secret)?;
+                Ok(CommandOutput::message(format!(
+                    "Backup OK: identity={}, mode={:?}, bytes={}\n",
+                    meta.identity, meta.mode, meta.payload_bytes
+                )))
+            }
+            ("system/backup", "load") => {
+                let raw_name = kv
+                    .get("name")
+                    .or_else(|| positional.first())
+                    .ok_or("missing parameter 'name'")?;
+                let path = self.resolve_file_path(raw_name);
+                let secret = kv
+                    .get("password")
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.as_bytes().to_vec())
+                    .unwrap_or_else(|| b"openros-device-key".to_vec());
+                let snap = openros_backup::load_backup(&path, &secret)?;
+                self.backend.restore(snap)?;
+                let _ = openros_firewall::apply_nftables(&self.backend.snapshot());
+                self.bump_revision();
+                self.persist_if_enabled()?;
+                self.record_log("system,info", format!("loaded backup '{raw_name}'"));
+                Ok(CommandOutput::message(format!(
+                    "Backup '{raw_name}' restored.\n"
+                )))
+            }
+            ("log", "print") => {
+                let mut rows = Vec::new();
+                let mut lines = Vec::new();
+                for entry in &self.logs {
+                    lines.push(format!(
+                        " {} {:<20} {}",
+                        entry.time, entry.topics, entry.message
+                    ));
+                    let mut row = BTreeMap::new();
+                    row.insert("time".into(), entry.time.clone());
+                    row.insert("topics".into(), entry.topics.clone());
+                    row.insert("message".into(), entry.message.clone());
+                    rows.push(row);
+                }
+                if self.backend.backend_name() != "mock" {
+                    if let Ok(raw) = std::fs::read_to_string("/run/openrosd.log") {
+                        let tail: Vec<&str> = raw.lines().rev().take(40).collect();
+                        for line in tail.into_iter().rev() {
+                            let msg = line.trim();
+                            if !msg.is_empty() {
+                                let topic = if msg.contains("winbox") {
+                                    "winbox,info"
+                                } else {
+                                    "system,daemon"
+                                };
+                                lines.push(format!(" daemon   {:<20} {}", topic, msg));
+                                let mut row = BTreeMap::new();
+                                row.insert("time".into(), "daemon".into());
+                                row.insert("topics".into(), topic.into());
+                                row.insert("message".into(), msg.to_string());
+                                rows.push(row);
+                            }
+                        }
+                    }
+                    if let Ok(out) = std::process::Command::new("dmesg").output() {
+                        let raw = String::from_utf8_lossy(&out.stdout);
+                        let tail: Vec<&str> = raw.lines().rev().take(15).collect();
+                        for line in tail.into_iter().rev() {
+                            let msg = line.trim();
+                            if !msg.is_empty() {
+                                lines.push(format!(" kernel   {:<20} {}", "system,kernel", msg));
+                                let mut row = BTreeMap::new();
+                                row.insert("time".into(), "kernel".into());
+                                row.insert("topics".into(), "system,kernel".into());
+                                row.insert("message".into(), msg.to_string());
+                                rows.push(row);
+                            }
+                        }
+                    }
+                }
+                Ok(CommandOutput {
+                    text: if lines.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n", lines.join("\n"))
+                    },
+                    rows,
+                })
+            }
+            ("file", "print") => {
+                let _ = std::fs::create_dir_all(&self.files_dir);
+                let mut entries: Vec<(String, String, u64)> = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(&self.files_dir) {
+                    for ent in rd.flatten() {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        if let Ok(meta) = ent.metadata() {
+                            let ftype = if meta.is_dir() {
+                                "directory"
+                            } else if name.ends_with(".backup") {
+                                "backup"
+                            } else if name.ends_with(".rsc") {
+                                "script"
+                            } else {
+                                "file"
+                            };
+                            entries.push((name, ftype.into(), meta.len()));
+                        }
+                    }
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut rows = Vec::new();
+                let mut lines = vec![" #  NAME                       TYPE       SIZE".to_string()];
+                for (i, (name, ftype, size)) in entries.iter().enumerate() {
+                    lines.push(format!(" {:<2} {:<26} {:<10} {}", i, name, ftype, size));
+                    let mut row = BTreeMap::new();
+                    row.insert(".id".into(), name.clone());
+                    row.insert("name".into(), name.clone());
+                    row.insert("type".into(), ftype.clone());
+                    row.insert("size".into(), size.to_string());
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("file", "remove") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    let safe_name = std::path::Path::new(&t)
+                        .file_name()
+                        .ok_or_else(|| format!("invalid file name '{t}'"))?;
+                    let path = self.files_dir.join(safe_name);
+                    std::fs::remove_file(&path)
+                        .map_err(|e| format!("failed to remove '{}': {e}", t))?;
+                }
+                Ok(CommandOutput::empty())
+            }
 
-            // ---- interface & interface lists ----
-            ("interface", "print") => {
-                let ifaces = self.backend.list_interfaces();
+            // ---- interface, ethernet, bridge, vlan & interface lists ----
+            ("interface" | "interface/ethernet", "print") => {
+                let all_ifaces = self.backend.list_interfaces();
+                let ifaces: Vec<_> = if menu.path == "interface/ethernet" {
+                    all_ifaces
+                        .into_iter()
+                        .filter(|i| i.kind == "ether")
+                        .collect()
+                } else {
+                    all_ifaces
+                };
                 let mut rows = Vec::new();
                 let mut lines = vec![
                     "Flags: R - RUNNING; X - DISABLED".to_string(),
@@ -384,32 +1038,251 @@ impl<B: SystemBackend> Engine<B> {
                     rows,
                 })
             }
-            ("interface", "enable") => {
-                let name = positional
-                    .first()
-                    .or_else(|| kv.get("numbers"))
-                    .ok_or("missing interface name")?;
-                self.backend.set_interface_disabled(name, false)?;
+            ("interface" | "interface/ethernet", "enable") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_interface_disabled(&t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
-            ("interface", "disable") => {
-                let name = positional
-                    .first()
-                    .or_else(|| kv.get("numbers"))
-                    .ok_or("missing interface name")?;
-                self.backend.set_interface_disabled(name, true)?;
+            ("interface" | "interface/ethernet", "disable") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_interface_disabled(&t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
-            ("interface", "set") => {
-                let name = positional
-                    .first()
-                    .or_else(|| kv.get("numbers"))
-                    .ok_or("missing interface name")?;
-                if let Some(mtu_s) = kv.get("mtu") {
-                    let mtu: u32 = mtu_s
-                        .parse()
-                        .map_err(|_| format!("invalid mtu '{mtu_s}'"))?;
-                    self.backend.set_interface_mtu(name, mtu)?;
+            ("interface" | "interface/ethernet", "set") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, false)?;
+                for mut name in targets {
+                    if let Some(new_name) = kv.get("name")
+                        && new_name != &name
+                    {
+                        self.backend.rename_interface(&name, new_name)?;
+                        name = new_name.clone();
+                    }
+                    if let Some(mtu_s) = kv.get("mtu") {
+                        let mtu: u32 = mtu_s
+                            .parse()
+                            .map_err(|_| format!("invalid mtu '{mtu_s}'"))?;
+                        self.backend.set_interface_mtu(&name, mtu)?;
+                    }
+                    if let Some(dis_s) = kv.get("disabled") {
+                        let dis = Value::parse_bool(dis_s)
+                            .ok_or_else(|| format!("invalid boolean '{dis_s}'"))?;
+                        self.backend.set_interface_disabled(&name, dis)?;
+                    }
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/bridge", "print") => {
+                let bridges = self.backend.list_bridges();
+                let mut rows = Vec::new();
+                let mut lines = vec![
+                    "Flags: X - DISABLED".to_string(),
+                    " #   NAME          MTU   VLAN-FILTERING  COMMENT".to_string(),
+                ];
+                for (i, b) in bridges.iter().enumerate() {
+                    let flag = if b.disabled { "X" } else { " " };
+                    let vf = if b.vlan_filtering { "yes" } else { "no" };
+                    lines.push(format!(
+                        " {:<2} {} {:<13} {:<5} {:<15} {}",
+                        i, flag, b.name, b.mtu, vf, b.comment
+                    ));
+                    let mut row = BTreeMap::new();
+                    row.insert(".id".into(), b.id.clone());
+                    row.insert("name".into(), b.name.clone());
+                    row.insert("mtu".into(), b.mtu.to_string());
+                    row.insert("vlan-filtering".into(), vf.into());
+                    row.insert(
+                        "disabled".into(),
+                        if b.disabled { "yes" } else { "no" }.into(),
+                    );
+                    row.insert("comment".into(), b.comment.clone());
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("interface/bridge", "add") => {
+                let name = kv
+                    .get("name")
+                    .or_else(|| positional.first())
+                    .ok_or("missing parameter 'name'")?
+                    .clone();
+                let mtu: u32 = kv
+                    .get("mtu")
+                    .map(|m| m.parse().map_err(|_| format!("invalid mtu '{m}'")))
+                    .transpose()?
+                    .unwrap_or(1500);
+                let vlan_filtering = kv
+                    .get("vlan-filtering")
+                    .and_then(|v| Value::parse_bool(v))
+                    .unwrap_or(false);
+                let disabled = kv
+                    .get("disabled")
+                    .and_then(|v| Value::parse_bool(v))
+                    .unwrap_or(false);
+                let comment = kv.get("comment").cloned().unwrap_or_default();
+                let id = self
+                    .backend
+                    .add_bridge(name, mtu, vlan_filtering, disabled, comment)?;
+                Ok(ret_output(id))
+            }
+            ("interface/bridge", "remove") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.remove_bridge(&t)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/bridge", "enable") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_bridge_disabled(&t, false)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/bridge", "disable") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_bridge_disabled(&t, true)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/bridge/port", "print") => {
+                let ports = self.backend.list_bridge_ports();
+                let mut rows = Vec::new();
+                let mut lines = vec![" #  INTERFACE     BRIDGE        PVID  COMMENT".to_string()];
+                for (i, p) in ports.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<13} {:<13} {:<5} {}",
+                        i, p.interface, p.bridge, p.pvid, p.comment
+                    ));
+                    let mut row = BTreeMap::new();
+                    row.insert(".id".into(), p.id.clone());
+                    row.insert("interface".into(), p.interface.clone());
+                    row.insert("bridge".into(), p.bridge.clone());
+                    row.insert("pvid".into(), p.pvid.to_string());
+                    row.insert("comment".into(), p.comment.clone());
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("interface/bridge/port", "add") => {
+                let bridge = kv.get("bridge").ok_or("missing parameter 'bridge'")?.clone();
+                let interface = kv
+                    .get("interface")
+                    .ok_or("missing parameter 'interface'")?
+                    .clone();
+                let pvid: u16 = kv
+                    .get("pvid")
+                    .map(|p| p.parse().map_err(|_| format!("invalid pvid '{p}'")))
+                    .transpose()?
+                    .unwrap_or(1);
+                let comment = kv.get("comment").cloned().unwrap_or_default();
+                let id = self
+                    .backend
+                    .add_bridge_port(bridge, interface, pvid, comment)?;
+                Ok(ret_output(id))
+            }
+            ("interface/bridge/port", "remove") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.remove_bridge_port(&t)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/vlan", "print") => {
+                let vlans = self.backend.list_vlans();
+                let mut rows = Vec::new();
+                let mut lines = vec![
+                    "Flags: X - DISABLED".to_string(),
+                    " #   NAME          MTU   VLAN-ID  INTERFACE     COMMENT".to_string(),
+                ];
+                for (i, v) in vlans.iter().enumerate() {
+                    let flag = if v.disabled { "X" } else { " " };
+                    lines.push(format!(
+                        " {:<2} {} {:<13} {:<5} {:<8} {:<13} {}",
+                        i, flag, v.name, v.mtu, v.vlan_id, v.interface, v.comment
+                    ));
+                    let mut row = BTreeMap::new();
+                    row.insert(".id".into(), v.id.clone());
+                    row.insert("name".into(), v.name.clone());
+                    row.insert("interface".into(), v.interface.clone());
+                    row.insert("vlan-id".into(), v.vlan_id.to_string());
+                    row.insert("mtu".into(), v.mtu.to_string());
+                    row.insert(
+                        "disabled".into(),
+                        if v.disabled { "yes" } else { "no" }.into(),
+                    );
+                    row.insert("comment".into(), v.comment.clone());
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("interface/vlan", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let interface = kv
+                    .get("interface")
+                    .ok_or("missing parameter 'interface'")?
+                    .clone();
+                let vlan_id: u16 = kv
+                    .get("vlan-id")
+                    .ok_or("missing parameter 'vlan-id'")?
+                    .parse()
+                    .map_err(|_| "invalid 'vlan-id'".to_string())?;
+                let mtu: u32 = kv
+                    .get("mtu")
+                    .map(|m| m.parse().map_err(|_| format!("invalid mtu '{m}'")))
+                    .transpose()?
+                    .unwrap_or(1500);
+                let disabled = kv
+                    .get("disabled")
+                    .and_then(|v| Value::parse_bool(v))
+                    .unwrap_or(false);
+                let comment = kv.get("comment").cloned().unwrap_or_default();
+                let id = self
+                    .backend
+                    .add_vlan(name, interface, vlan_id, mtu, disabled, comment)?;
+                Ok(ret_output(id))
+            }
+            ("interface/vlan", "remove") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.remove_vlan(&t)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/vlan", "enable") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_vlan_disabled(&t, false)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/vlan", "disable") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_vlan_disabled(&t, true)?;
                 }
                 Ok(CommandOutput::empty())
             }
@@ -491,19 +1364,35 @@ impl<B: SystemBackend> Engine<B> {
                 let addrs = self.backend.list_addresses();
                 let mut rows = Vec::new();
                 let mut lines = vec![
-                    "Flags: X - DISABLED".to_string(),
-                    " #   ADDRESS            INTERFACE  COMMENT".to_string(),
+                    "Flags: X - DISABLED, D - DYNAMIC".to_string(),
+                    " #    ADDRESS            NETWORK          INTERFACE  COMMENT".to_string(),
                 ];
                 for (i, a) in addrs.iter().enumerate() {
-                    let flag = if a.disabled { "X" } else { " " };
+                    let mut flags = String::new();
+                    if a.disabled {
+                        flags.push('X');
+                    }
+                    if a.dynamic {
+                        flags.push('D');
+                    }
+                    let net = if a.network.is_empty() {
+                        openros_sys::compute_ipv4_network(&a.address)
+                    } else {
+                        a.network.clone()
+                    };
                     lines.push(format!(
-                        " {:<2} {} {:<18} {:<10} {}",
-                        i, flag, a.address, a.interface, a.comment
+                        " {:<2} {:<2} {:<18} {:<16} {:<10} {}",
+                        i, flags, a.address, net, a.interface, a.comment
                     ));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), a.id.clone());
                     row.insert("address".into(), a.address.clone());
+                    row.insert("network".into(), net);
                     row.insert("interface".into(), a.interface.clone());
+                    row.insert(
+                        "dynamic".into(),
+                        if a.dynamic { "yes" } else { "no" }.into(),
+                    );
                     row.insert(
                         "disabled".into(),
                         if a.disabled { "yes" } else { "no" }.into(),
@@ -519,46 +1408,127 @@ impl<B: SystemBackend> Engine<B> {
             ("ip/address", "add") => {
                 let address = kv
                     .get("address")
+                    .or_else(|| positional.first())
                     .ok_or("missing parameter 'address'")?
                     .clone();
                 let interface = kv
                     .get("interface")
+                    .or_else(|| positional.get(1))
                     .ok_or("missing parameter 'interface'")?
                     .clone();
+                let network = kv.get("network").cloned();
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v)
+                            .ok_or_else(|| format!("invalid boolean for disabled '{v}'"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
-                let id = self.backend.add_address(address, interface, comment)?;
+                let id = self
+                    .backend
+                    .add_address_opts(address, interface, network, disabled, comment)?;
                 Ok(ret_output(id))
             }
+            ("ip/address", "set") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, false)?;
+                let address = kv.get("address").cloned();
+                let interface = kv.get("interface").cloned();
+                let network = kv.get("network").cloned();
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v)
+                            .ok_or_else(|| format!("invalid boolean for disabled '{v}'"))
+                    })
+                    .transpose()?;
+                let comment = kv.get("comment").cloned();
+                for t in targets {
+                    self.backend.set_address(
+                        &t,
+                        address.clone(),
+                        interface.clone(),
+                        network.clone(),
+                        disabled,
+                        comment.clone(),
+                    )?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("ip/address", "comment") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let comment = kv
+                    .get("comment")
+                    .or_else(|| positional.get(1))
+                    .ok_or("missing parameter 'comment'")?
+                    .clone();
+                let sel_pos = if kv.contains_key("comment") {
+                    positional.clone()
+                } else {
+                    positional.first().cloned().into_iter().collect()
+                };
+                let targets = self.resolve_targets(&sel_pos, &kv, &printed.rows, false)?;
+                for t in targets {
+                    self.backend
+                        .set_address(&t, None, None, None, None, Some(comment.clone()))?;
+                }
+                Ok(CommandOutput::empty())
+            }
             ("ip/address", "remove") => {
-                self.backend.remove_address(sel_arg()?)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.remove_address(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/address", "enable") => {
-                self.backend.set_address_disabled(sel_arg()?, false)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_address_disabled(&t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/address", "disable") => {
-                self.backend.set_address_disabled(sel_arg()?, true)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_address_disabled(&t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/route", "print") => {
                 let routes = self.backend.list_routes();
                 let mut rows = Vec::new();
                 let mut lines = vec![
-                    "Flags: X - DISABLED".to_string(),
-                    " #   DST-ADDRESS        GATEWAY            DIST  COMMENT".to_string(),
+                    "Flags: X - DISABLED, D - DYNAMIC".to_string(),
+                    " #    DST-ADDRESS        GATEWAY            DIST  COMMENT".to_string(),
                 ];
                 for (i, r) in routes.iter().enumerate() {
-                    let flag = if r.disabled { "X" } else { " " };
+                    let mut flags = String::new();
+                    if r.disabled {
+                        flags.push('X');
+                    }
+                    if r.dynamic {
+                        flags.push('D');
+                    }
                     lines.push(format!(
-                        " {:<2} {} {:<18} {:<18} {:<5} {}",
-                        i, flag, r.dst_address, r.gateway, r.distance, r.comment
+                        " {:<2} {:<2} {:<18} {:<18} {:<5} {}",
+                        i, flags, r.dst_address, r.gateway, r.distance, r.comment
                     ));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), r.id.clone());
                     row.insert("dst-address".into(), r.dst_address.clone());
                     row.insert("gateway".into(), r.gateway.clone());
                     row.insert("distance".into(), r.distance.to_string());
+                    row.insert(
+                        "disabled".into(),
+                        if r.disabled { "yes" } else { "no" }.into(),
+                    );
+                    row.insert("comment".into(), r.comment.clone());
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -582,18 +1552,85 @@ impl<B: SystemBackend> Engine<B> {
                     .unwrap_or(1);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self.backend.add_route(dst, gateway, distance, comment)?;
+                if kv
+                    .get("disabled")
+                    .and_then(|v| Value::parse_bool(v))
+                    .unwrap_or(false)
+                {
+                    self.backend.set_route_disabled(&id, true)?;
+                }
                 Ok(ret_output(id))
             }
+            ("ip/route", "set") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, false)?;
+                let dst = kv.get("dst-address").cloned();
+                let gateway = kv.get("gateway").cloned();
+                let distance = kv
+                    .get("distance")
+                    .map(|d| d.parse().map_err(|_| format!("invalid distance '{d}'")))
+                    .transpose()?;
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v)
+                            .ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?;
+                let comment = kv.get("comment").cloned();
+                for t in targets {
+                    self.backend.set_route(
+                        &t,
+                        dst.clone(),
+                        gateway.clone(),
+                        distance,
+                        disabled,
+                        comment.clone(),
+                    )?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("ip/route", "comment") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let comment = kv
+                    .get("comment")
+                    .or_else(|| positional.get(1))
+                    .ok_or("missing parameter 'comment'")?
+                    .clone();
+                let sel_pos = if kv.contains_key("comment") {
+                    positional.clone()
+                } else {
+                    positional.first().cloned().into_iter().collect()
+                };
+                let targets = self.resolve_targets(&sel_pos, &kv, &printed.rows, false)?;
+                for t in targets {
+                    self.backend
+                        .set_route(&t, None, None, None, None, Some(comment.clone()))?;
+                }
+                Ok(CommandOutput::empty())
+            }
             ("ip/route", "remove") => {
-                self.backend.remove_route(sel_arg()?)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.remove_route(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/route", "enable") => {
-                self.backend.set_route_disabled(sel_arg()?, false)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_route_disabled(&t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/route", "disable") => {
-                self.backend.set_route_disabled(sel_arg()?, true)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_route_disabled(&t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/arp", "print") => {
@@ -854,10 +1891,101 @@ impl<B: SystemBackend> Engine<B> {
             }
             (
                 "ip/firewall/filter" | "ip/firewall/nat" | "ip/firewall/mangle" | "ip/firewall/raw",
+                "set",
+            ) => {
+                let table = menu.path.rsplit('/').next().unwrap_or("filter");
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, false)?;
+                let chain = kv.get("chain").cloned();
+                let action = kv.get("action").cloned();
+                let comment = kv.get("comment").cloned();
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?;
+                let mut params = kv.clone();
+                for k in ["numbers", "chain", "action", "comment", "disabled"] {
+                    params.remove(k);
+                }
+                for t in targets {
+                    self.backend.set_firewall_rule(
+                        table,
+                        &t,
+                        chain.clone(),
+                        action.clone(),
+                        params.clone(),
+                        disabled,
+                        comment.clone(),
+                    )?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            (
+                "ip/firewall/filter" | "ip/firewall/nat" | "ip/firewall/mangle" | "ip/firewall/raw",
+                "comment",
+            ) => {
+                let table = menu.path.rsplit('/').next().unwrap_or("filter");
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let comment = kv
+                    .get("comment")
+                    .or_else(|| positional.get(1))
+                    .ok_or("missing parameter 'comment'")?
+                    .clone();
+                let sel_pos = if kv.contains_key("comment") {
+                    positional.clone()
+                } else {
+                    positional.first().cloned().into_iter().collect()
+                };
+                let targets = self.resolve_targets(&sel_pos, &kv, &printed.rows, false)?;
+                for t in targets {
+                    self.backend.set_firewall_rule(
+                        table,
+                        &t,
+                        None,
+                        None,
+                        BTreeMap::new(),
+                        None,
+                        Some(comment.clone()),
+                    )?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            (
+                "ip/firewall/filter" | "ip/firewall/nat" | "ip/firewall/mangle" | "ip/firewall/raw",
+                "move",
+            ) => {
+                let table = menu.path.rsplit('/').next().unwrap_or("filter");
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let dest_str = kv
+                    .get("destination")
+                    .or_else(|| positional.get(1))
+                    .ok_or("usage: move <item> destination=<index>")?;
+                let dest: usize = dest_str
+                    .parse()
+                    .map_err(|_| format!("invalid destination index '{dest_str}'"))?;
+                let sel_pos = if kv.contains_key("destination") {
+                    positional.clone()
+                } else {
+                    positional.first().cloned().into_iter().collect()
+                };
+                let targets = self.resolve_targets(&sel_pos, &kv, &printed.rows, false)?;
+                for t in targets {
+                    self.backend.move_firewall_rule(table, &t, dest)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            (
+                "ip/firewall/filter" | "ip/firewall/nat" | "ip/firewall/mangle" | "ip/firewall/raw",
                 "remove",
             ) => {
                 let table = menu.path.rsplit('/').next().unwrap_or("filter");
-                self.backend.remove_firewall_rule(table, sel_arg()?)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.remove_firewall_rule(table, &t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             (
@@ -865,8 +1993,11 @@ impl<B: SystemBackend> Engine<B> {
                 "enable",
             ) => {
                 let table = menu.path.rsplit('/').next().unwrap_or("filter");
-                self.backend
-                    .set_firewall_rule_disabled(table, sel_arg()?, false)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_firewall_rule_disabled(table, &t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
             (
@@ -874,8 +2005,11 @@ impl<B: SystemBackend> Engine<B> {
                 "disable",
             ) => {
                 let table = menu.path.rsplit('/').next().unwrap_or("filter");
-                self.backend
-                    .set_firewall_rule_disabled(table, sel_arg()?, true)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_firewall_rule_disabled(table, &t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/firewall/address-list", "print") => {
@@ -967,19 +2101,32 @@ impl<B: SystemBackend> Engine<B> {
                 let mut rows = Vec::new();
                 let mut lines = vec![
                     "Flags: X - DISABLED".to_string(),
-                    " #   INTERFACE  STATUS     ADDRESS".to_string(),
+                    " #   INTERFACE  STATUS     ADDRESS             GATEWAY".to_string(),
                 ];
                 for (i, c) in clients.iter().enumerate() {
                     let flag = if c.disabled { "X" } else { " " };
                     lines.push(format!(
-                        " {:<2} {} {:<10} {:<10} {}",
-                        i, flag, c.interface, c.status, c.address
+                        " {:<2} {} {:<10} {:<10} {:<19} {}",
+                        i, flag, c.interface, c.status, c.address, c.gateway
                     ));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), c.id.clone());
                     row.insert("interface".into(), c.interface.clone());
                     row.insert("status".into(), c.status.clone());
                     row.insert("address".into(), c.address.clone());
+                    row.insert("gateway".into(), c.gateway.clone());
+                    row.insert(
+                        "add-default-route".into(),
+                        if c.add_default_route { "yes" } else { "no" }.into(),
+                    );
+                    row.insert(
+                        "use-peer-dns".into(),
+                        if c.use_peer_dns { "yes" } else { "no" }.into(),
+                    );
+                    row.insert(
+                        "disabled".into(),
+                        if c.disabled { "yes" } else { "no" }.into(),
+                    );
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -1007,18 +2154,105 @@ impl<B: SystemBackend> Engine<B> {
                     use_peer_dns,
                     comment,
                 )?;
+                if kv
+                    .get("disabled")
+                    .and_then(|v| Value::parse_bool(v))
+                    .unwrap_or(false)
+                {
+                    self.backend.set_dhcp_client_disabled(&id, true)?;
+                }
                 Ok(ret_output(id))
             }
+            ("ip/dhcp-client", "set") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, false)?;
+                let add_default_route = kv
+                    .get("add-default-route")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?;
+                let use_peer_dns = kv
+                    .get("use-peer-dns")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?;
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?;
+                let comment = kv.get("comment").cloned();
+                for t in targets {
+                    self.backend.set_dhcp_client(
+                        &t,
+                        add_default_route,
+                        use_peer_dns,
+                        disabled,
+                        comment.clone(),
+                    )?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("ip/dhcp-client", "comment") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let comment = kv
+                    .get("comment")
+                    .or_else(|| positional.get(1))
+                    .ok_or("missing parameter 'comment'")?
+                    .clone();
+                let sel_pos = if kv.contains_key("comment") {
+                    positional.clone()
+                } else {
+                    positional.first().cloned().into_iter().collect()
+                };
+                let targets = self.resolve_targets(&sel_pos, &kv, &printed.rows, false)?;
+                for t in targets {
+                    self.backend
+                        .set_dhcp_client(&t, None, None, None, Some(comment.clone()))?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("ip/dhcp-client", "renew") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.renew_dhcp_client(&t)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("ip/dhcp-client", "release") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.release_dhcp_client(&t)?;
+                }
+                Ok(CommandOutput::empty())
+            }
             ("ip/dhcp-client", "remove") => {
-                self.backend.remove_dhcp_client(sel_arg()?)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.remove_dhcp_client(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-client", "enable") => {
-                self.backend.set_dhcp_client_disabled(sel_arg()?, false)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_dhcp_client_disabled(&t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-client", "disable") => {
-                self.backend.set_dhcp_client_disabled(sel_arg()?, true)?;
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                for t in targets {
+                    self.backend.set_dhcp_client_disabled(&t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server", "print") => {
@@ -1268,11 +2502,632 @@ impl<B: SystemBackend> Engine<B> {
                 let state = self.safe_mode.take().ok_or("Safe Mode is not active")?;
                 self.backend.restore(state.snapshot)?;
                 openros_firewall::apply_nftables(&self.backend.snapshot())?;
+                self.bump_revision();
                 self.persist_if_enabled()?;
                 Ok(CommandOutput::message("Safe Mode rolled back.\n"))
             }
 
             (_, "export") => Ok(CommandOutput::message(self.export_all())),
+
+            ("user", "print") => {
+                let raw_rows = self.backend.list_generic("user");
+                let mut rows = Vec::new();
+                let mut lines = vec![
+                    "Flags: X - DISABLED".to_string(),
+                    " #   NAME          GROUP         COMMENT".to_string(),
+                ];
+                for (i, r) in raw_rows.iter().enumerate() {
+                    let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
+                        "X"
+                    } else {
+                        " "
+                    };
+                    let name = r.get("name").map(String::as_str).unwrap_or("");
+                    let group = r.get("group").map(String::as_str).unwrap_or("");
+                    let comment = r.get("comment").map(String::as_str).unwrap_or("");
+                    lines.push(format!(" {:<2} {} {:<13} {:<13} {}", i, flag, name, group, comment));
+                    let mut sanitized = r.clone();
+                    sanitized.remove("password");
+                    rows.push(sanitized);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("user", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                openros_auth::validate_username(&name)?;
+                let group = kv
+                    .get("group")
+                    .cloned()
+                    .unwrap_or_else(|| "read".to_string());
+                let groups = self.backend.list_generic("user/group");
+                if !groups
+                    .iter()
+                    .any(|g| g.get("name").map(String::as_str) == Some(group.as_str()))
+                {
+                    return Err(format!("unknown user group '{group}'"));
+                }
+                if self
+                    .backend
+                    .list_generic("user")
+                    .iter()
+                    .any(|u| u.get("name").map(String::as_str) == Some(name.as_str()))
+                {
+                    return Err(format!("user '{name}' already exists"));
+                }
+                let mut fields = BTreeMap::new();
+                fields.insert("name".into(), name);
+                fields.insert("group".into(), group);
+                fields.insert(
+                    "password".into(),
+                    kv.get("password").cloned().unwrap_or_default(),
+                );
+                fields.insert(
+                    "disabled".into(),
+                    if kv
+                        .get("disabled")
+                        .and_then(|v| Value::parse_bool(v))
+                        .unwrap_or(false)
+                    {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                    .into(),
+                );
+                fields.insert(
+                    "comment".into(),
+                    kv.get("comment").cloned().unwrap_or_default(),
+                );
+                let id = self.backend.add_generic("user", fields)?;
+                Ok(ret_output(id))
+            }
+            ("user", "set") => {
+                let rows = self.backend.list_generic("user");
+                let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                if let Some(group) = updates.get("group") {
+                    let groups = self.backend.list_generic("user/group");
+                    if !groups
+                        .iter()
+                        .any(|g| g.get("name").map(String::as_str) == Some(group.as_str()))
+                    {
+                        return Err(format!("unknown user group '{group}'"));
+                    }
+                }
+                if let Some(dis) = updates.get("disabled").cloned() {
+                    let b = Value::parse_bool(&dis)
+                        .ok_or_else(|| format!("invalid boolean '{dis}'"))?;
+                    updates.insert("disabled".into(), if b { "yes" } else { "no" }.into());
+                }
+                for t in targets {
+                    self.backend.set_generic("user", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("user/group", "print") => {
+                let rows = self.backend.list_generic("user/group");
+                let mut lines = vec![" #  NAME          POLICY".to_string()];
+                for (i, r) in rows.iter().enumerate() {
+                    let name = r.get("name").map(String::as_str).unwrap_or("");
+                    let policy = r.get("policy").map(String::as_str).unwrap_or("");
+                    lines.push(format!(" {:<2} {:<13} {}", i, name, policy));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("user/group", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                openros_auth::validate_username(&name)?;
+                let policy_raw = kv
+                    .get("policy")
+                    .ok_or("missing parameter 'policy'")?
+                    .clone();
+                for tok in policy_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    openros_auth::Policy::parse(tok)?;
+                }
+                let mut fields = BTreeMap::new();
+                fields.insert("name".into(), name);
+                fields.insert("policy".into(), policy_raw);
+                fields.insert(
+                    "comment".into(),
+                    kv.get("comment").cloned().unwrap_or_default(),
+                );
+                let id = self.backend.add_generic("user/group", fields)?;
+                Ok(ret_output(id))
+            }
+
+            ("ip/service", "print") => {
+                let rows = self.backend.list_generic("ip/service");
+                let mut lines = vec![
+                    "Flags: X - DISABLED".to_string(),
+                    " #   NAME      PORT   ADDRESS".to_string(),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
+                        "X"
+                    } else {
+                        " "
+                    };
+                    let name = r.get("name").map(String::as_str).unwrap_or("");
+                    let port = r.get("port").map(String::as_str).unwrap_or("");
+                    let addr = r.get("address").map(String::as_str).unwrap_or("");
+                    lines.push(format!(" {:<2} {} {:<9} {:<6} {}", i, flag, name, port, addr));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("ip/service", "set") => {
+                let rows = self.backend.list_generic("ip/service");
+                let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                if let Some(p_str) = updates.get("port") {
+                    let port: u16 = p_str
+                        .parse()
+                        .map_err(|_| format!("invalid service port '{p_str}'"))?;
+                    if port == 0 {
+                        return Err("service port must be in 1..=65535".into());
+                    }
+                }
+                if let Some(dis) = updates.get("disabled").cloned() {
+                    let b = Value::parse_bool(&dis)
+                        .ok_or_else(|| format!("invalid boolean '{dis}'"))?;
+                    updates.insert("disabled".into(), if b { "yes" } else { "no" }.into());
+                }
+                for t in targets {
+                    self.backend.set_generic("ip/service", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+
+            // ---- Tier 3: WireGuard, Tunnels (VXLAN/Bonding/VRRP/EoIP), QoS, Scheduler, NTP Client ----
+            ("interface/wireguard", "print") => {
+                let raw_rows = self.backend.list_generic("interface/wireguard");
+                let mut rows = Vec::new();
+                let mut lines = vec![
+                    "Flags: X - DISABLED, R - RUNNING".to_string(),
+                    " #   NAME        LISTEN-PORT  MTU   PUBLIC-KEY".to_string(),
+                ];
+                for (i, r) in raw_rows.iter().enumerate() {
+                    let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
+                        "X"
+                    } else {
+                        "R"
+                    };
+                    let name = r.get("name").map(String::as_str).unwrap_or("");
+                    let port = r.get("listen-port").map(String::as_str).unwrap_or("13231");
+                    let mtu = r.get("mtu").map(String::as_str).unwrap_or("1420");
+                    let pubk = r.get("public-key").map(String::as_str).unwrap_or("");
+                    lines.push(format!(" {:<2} {} {:<11} {:<12} {:<5} {}", i, flag, name, port, mtu, pubk));
+                    let mut sanitized = r.clone();
+                    sanitized.remove("private-key");
+                    rows.push(sanitized);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("interface/wireguard", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                if self
+                    .backend
+                    .list_generic("interface/wireguard")
+                    .iter()
+                    .any(|r| r.get("name").map(String::as_str) == Some(name.as_str()))
+                {
+                    return Err(format!("wireguard interface '{name}' already exists"));
+                }
+                let listen_port: u16 = kv
+                    .get("listen-port")
+                    .map(|s| s.parse().map_err(|_| format!("invalid listen-port '{s}'")))
+                    .transpose()?
+                    .unwrap_or(13231);
+                let mtu: u16 = kv
+                    .get("mtu")
+                    .map(|s| s.parse().map_err(|_| format!("invalid mtu '{s}'")))
+                    .transpose()?
+                    .unwrap_or(1420);
+                let (priv_k, pub_k) = if let Some(pk) = kv.get("private-key").filter(|s| !s.is_empty()) {
+                    let derived = openros_vpn::derive_wireguard_public_key(pk)?;
+                    (pk.clone(), derived)
+                } else {
+                    openros_vpn::generate_wireguard_keypair(&name)
+                };
+                let mut fields = BTreeMap::new();
+                fields.insert("name".into(), name);
+                fields.insert("listen-port".into(), listen_port.to_string());
+                fields.insert("mtu".into(), mtu.to_string());
+                fields.insert("private-key".into(), priv_k);
+                fields.insert("public-key".into(), pub_k);
+                fields.insert(
+                    "disabled".into(),
+                    if kv.get("disabled").and_then(|v| Value::parse_bool(v)).unwrap_or(false) {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                    .into(),
+                );
+                if let Some(c) = kv.get("comment") {
+                    fields.insert("comment".into(), c.clone());
+                }
+                let id = self.backend.add_generic("interface/wireguard", fields)?;
+                Ok(ret_output(id))
+            }
+            ("interface/wireguard/peers", "add") => {
+                let interface = kv
+                    .get("interface")
+                    .ok_or("missing parameter 'interface'")?
+                    .clone();
+                let public_key = kv
+                    .get("public-key")
+                    .ok_or("missing parameter 'public-key'")?
+                    .clone();
+                let allowed = kv
+                    .get("allowed-address")
+                    .ok_or("missing parameter 'allowed-address'")?
+                    .clone();
+                for cidr in allowed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if Value::parse_cidr(cidr).is_none() {
+                        return Err(format!("invalid CIDR in allowed-address: '{cidr}'"));
+                    }
+                }
+                let mut fields = kv.clone();
+                fields.insert("interface".into(), interface);
+                fields.insert("public-key".into(), public_key);
+                fields.insert("allowed-address".into(), allowed);
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("interface/wireguard/peers", fields)?;
+                Ok(ret_output(id))
+            }
+            ("interface/vxlan", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let vni: u32 = kv
+                    .get("vni")
+                    .ok_or("missing parameter 'vni'")?
+                    .parse()
+                    .map_err(|_| "invalid vni (expected 1..=16777215)".to_string())?;
+                if vni == 0 || vni > 16_777_215 {
+                    return Err("vni must be in 1..=16777215".into());
+                }
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("vni".into(), vni.to_string());
+                fields.entry("port".into()).or_insert_with(|| "8472".into());
+                fields.entry("mtu".into()).or_insert_with(|| "1450".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("interface/vxlan", fields)?;
+                Ok(ret_output(id))
+            }
+            ("interface/bonding", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let mode = kv
+                    .get("mode")
+                    .cloned()
+                    .unwrap_or_else(|| "802.3ad".to_string());
+                let valid_modes = [
+                    "balance-rr",
+                    "active-backup",
+                    "balance-xor",
+                    "broadcast",
+                    "802.3ad",
+                    "balance-tlb",
+                    "balance-alb",
+                ];
+                if !valid_modes.contains(&mode.as_str()) {
+                    return Err(format!("invalid bonding mode '{mode}'"));
+                }
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("mode".into(), mode);
+                fields.entry("mtu".into()).or_insert_with(|| "1500".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("interface/bonding", fields)?;
+                Ok(ret_output(id))
+            }
+            ("interface/vrrp", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let interface = kv
+                    .get("interface")
+                    .ok_or("missing parameter 'interface'")?
+                    .clone();
+                let vrid: u8 = kv
+                    .get("vrid")
+                    .map(|s| s.parse().map_err(|_| format!("invalid vrid '{s}'")))
+                    .transpose()?
+                    .unwrap_or(1);
+                if vrid == 0 {
+                    return Err("vrid must be in 1..=255".into());
+                }
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("interface".into(), interface);
+                fields.insert("vrid".into(), vrid.to_string());
+                fields.entry("priority".into()).or_insert_with(|| "100".into());
+                fields.entry("interval".into()).or_insert_with(|| "1s".into());
+                fields
+                    .entry("preemption-mode".into())
+                    .or_insert_with(|| "yes".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("interface/vrrp", fields)?;
+                Ok(ret_output(id))
+            }
+            ("interface/eoip", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let _remote = kv
+                    .get("remote-address")
+                    .ok_or("missing parameter 'remote-address'")?;
+                let tid: u16 = kv
+                    .get("tunnel-id")
+                    .map(|s| s.parse().map_err(|_| format!("invalid tunnel-id '{s}'")))
+                    .transpose()?
+                    .unwrap_or(0);
+                if let Some(ka) = kv.get("keepalive") {
+                    openros_daemons::eoip::parse_keepalive(ka)?;
+                }
+                let mtu_in: u16 = kv
+                    .get("mtu")
+                    .map(|s| s.parse().map_err(|_| format!("invalid mtu '{s}'")))
+                    .transpose()?
+                    .unwrap_or(0);
+                let eff_mtu = openros_daemons::eoip::effective_mtu(false, mtu_in)?;
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("tunnel-id".into(), tid.to_string());
+                fields.insert("mtu".into(), eff_mtu.to_string());
+                fields
+                    .entry("keepalive".into())
+                    .or_insert_with(|| "10s,10".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("interface/eoip", fields)?;
+                Ok(ret_output(id))
+            }
+            ("queue/simple", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let target = kv.get("target").ok_or("missing parameter 'target'")?.clone();
+                let max_limit = kv
+                    .get("max-limit")
+                    .cloned()
+                    .unwrap_or_else(|| "0/0".to_string());
+                openros_qos::parse_up_down_bps(&max_limit)?;
+                if let Some(lim) = kv.get("limit-at") {
+                    openros_qos::parse_up_down_bps(lim)?;
+                }
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("target".into(), target);
+                fields.insert("max-limit".into(), max_limit);
+                fields.entry("priority".into()).or_insert_with(|| "8".into());
+                fields
+                    .entry("queue".into())
+                    .or_insert_with(|| "fq-codel".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("queue/simple", fields)?;
+                Ok(ret_output(id))
+            }
+            ("queue/tree", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let parent = kv
+                    .get("parent")
+                    .cloned()
+                    .unwrap_or_else(|| "global".to_string());
+                let max_limit = kv
+                    .get("max-limit")
+                    .cloned()
+                    .unwrap_or_else(|| "0".to_string());
+                openros_qos::parse_rate_bps(&max_limit)?;
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("parent".into(), parent);
+                fields.insert("max-limit".into(), max_limit);
+                fields.entry("priority".into()).or_insert_with(|| "8".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("queue/tree", fields)?;
+                Ok(ret_output(id))
+            }
+            ("queue/type", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let kind = kv.get("kind").ok_or("missing parameter 'kind'")?.clone();
+                if !matches!(
+                    kind.as_str(),
+                    "cake" | "fq-codel" | "sfq" | "pfifo" | "bfifo" | "pcq"
+                ) {
+                    return Err(format!("invalid queue kind '{kind}'"));
+                }
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("kind".into(), kind);
+                let id = self.backend.add_generic("queue/type", fields)?;
+                Ok(ret_output(id))
+            }
+            ("system/scheduler", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let interval = kv
+                    .get("interval")
+                    .cloned()
+                    .unwrap_or_else(|| "0s".to_string());
+                openros_daemons::scheduler::parse_interval_secs(&interval)?;
+                let on_event = kv
+                    .get("on-event")
+                    .ok_or("missing parameter 'on-event'")?
+                    .clone();
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("interval".into(), interval);
+                fields.insert("on-event".into(), on_event);
+                fields
+                    .entry("run-count".into())
+                    .or_insert_with(|| "0".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("system/scheduler", fields)?;
+                Ok(ret_output(id))
+            }
+            ("system/ntp/client", "print") => {
+                let cur = self
+                    .backend
+                    .list_generic("system/ntp/client")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let enabled = cur.get("enabled").map(String::as_str).unwrap_or("no");
+                let mode = cur.get("mode").map(String::as_str).unwrap_or("unicast");
+                let servers = cur.get("servers").map(String::as_str).unwrap_or("");
+                let status = cur.get("status").map(String::as_str).unwrap_or("stopped");
+                let synced = cur.get("synced-server").map(String::as_str).unwrap_or("");
+                let offset = cur.get("system-offset").map(String::as_str).unwrap_or("0ms");
+                let mut row = BTreeMap::new();
+                row.insert("enabled".into(), enabled.into());
+                row.insert("mode".into(), mode.into());
+                row.insert("servers".into(), servers.into());
+                row.insert("status".into(), status.into());
+                row.insert("synced-server".into(), synced.into());
+                row.insert("system-offset".into(), offset.into());
+                Ok(CommandOutput {
+                    text: format!(
+                        "        enabled: {enabled}\n           mode: {mode}\n        servers: {servers}\n         status: {status}\n  synced-server: {synced}\n  system-offset: {offset}\n"
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("system/ntp/client", "set") => {
+                let existing = self.backend.list_generic("system/ntp/client");
+                let mut fields = existing.into_iter().next().unwrap_or_default();
+                if let Some(en) = kv.get("enabled") {
+                    let b = Value::parse_bool(en)
+                        .ok_or_else(|| format!("invalid boolean '{en}'"))?;
+                    fields.insert("enabled".into(), if b { "yes" } else { "no" }.into());
+                    if !b {
+                        fields.insert("status".into(), "stopped".into());
+                    } else if fields.get("status").map(String::as_str).unwrap_or("stopped")
+                        == "stopped"
+                    {
+                        fields.insert("status".into(), "waiting".into());
+                    }
+                }
+                if let Some(mode) = kv.get("mode") {
+                    fields.insert("mode".into(), mode.clone());
+                }
+                if let Some(servers) = kv.get("servers") {
+                    fields.insert("servers".into(), servers.clone());
+                }
+                if let Some(st) = kv.get("status") {
+                    fields.insert("status".into(), st.clone());
+                }
+                if let Some(ss) = kv.get("synced-server") {
+                    fields.insert("synced-server".into(), ss.clone());
+                }
+                if let Some(off) = kv.get("system-offset") {
+                    fields.insert("system-offset".into(), off.clone());
+                }
+                fields.entry("enabled".into()).or_insert_with(|| "no".into());
+                fields
+                    .entry("mode".into())
+                    .or_insert_with(|| "unicast".into());
+                fields
+                    .entry("status".into())
+                    .or_insert_with(|| "stopped".into());
+                if let Some(id) = fields.get(".id").cloned() {
+                    fields.remove(".id");
+                    self.backend.set_generic("system/ntp/client", &id, fields)?;
+                } else {
+                    self.backend.add_generic("system/ntp/client", fields)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+
+            // ---- Generic RouterOS tables for all remaining menus in MENUS ----
+            (path, "print") => {
+                let rows = self.backend.list_generic(path);
+                let mut lines = vec![format!("Flags: X - DISABLED (/{path})")];
+                for (i, r) in rows.iter().enumerate() {
+                    let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
+                        "X"
+                    } else {
+                        " "
+                    };
+                    let fields: Vec<String> = r
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != ".id" && k.as_str() != "disabled")
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    lines.push(format!(" {:<2} {} {}", i, flag, fields.join(" ")));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            (path, "add") => {
+                let id = self.backend.add_generic(path, kv)?;
+                Ok(ret_output(id))
+            }
+            (path, "set") => {
+                let rows = self.backend.list_generic(path);
+                let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                for t in targets {
+                    self.backend.set_generic(path, &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            (path, "remove") => {
+                let rows = self.backend.list_generic(path);
+                let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                for t in targets {
+                    self.backend.remove_generic(path, &t)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            (path, "enable") => {
+                let rows = self.backend.list_generic(path);
+                let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                let mut upd = BTreeMap::new();
+                upd.insert("disabled".into(), "no".into());
+                for t in targets {
+                    self.backend.set_generic(path, &t, upd.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            (path, "disable") => {
+                let rows = self.backend.list_generic(path);
+                let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                let mut upd = BTreeMap::new();
+                upd.insert("disabled".into(), "yes".into());
+                for t in targets {
+                    self.backend.set_generic(path, &t, upd.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            (path, "comment") => {
+                let rows = self.backend.list_generic(path);
+                let comment = kv
+                    .get("comment")
+                    .or_else(|| positional.get(1))
+                    .ok_or("missing parameter 'comment'")?
+                    .clone();
+                let sel_pos = if kv.contains_key("comment") {
+                    positional.clone()
+                } else {
+                    positional.first().cloned().into_iter().collect()
+                };
+                let targets = self.resolve_targets(&sel_pos, &kv, &rows, false)?;
+                let mut upd = BTreeMap::new();
+                upd.insert("comment".into(), comment);
+                for t in targets {
+                    self.backend.set_generic(path, &t, upd.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
             _ => Err(format!(
                 "verb '{verb}' is not implemented on '/{}'",
                 menu.path
@@ -1286,6 +3141,49 @@ impl<B: SystemBackend> Engine<B> {
             "/system identity\nset name={}\n",
             quote_rsc(&self.backend.identity())
         ));
+        let bridges = self.backend.list_bridges();
+        if !bridges.is_empty() {
+            out.push_str("/interface bridge\n");
+            for b in bridges {
+                let mut parts = vec![format!("name={}", quote_rsc(&b.name))];
+                if b.mtu != 1500 {
+                    parts.push(format!("mtu={}", b.mtu));
+                }
+                if b.vlan_filtering {
+                    parts.push("vlan-filtering=yes".into());
+                }
+                if b.disabled {
+                    parts.push("disabled=yes".into());
+                }
+                if !b.comment.is_empty() {
+                    parts.push(format!("comment={}", quote_rsc(&b.comment)));
+                }
+                out.push_str(&format!("add {}\n", parts.join(" ")));
+            }
+        }
+        let bports = self.backend.list_bridge_ports();
+        if !bports.is_empty() {
+            out.push_str("/interface bridge port\n");
+            for p in bports {
+                out.push_str(&format!(
+                    "add bridge={} interface={}\n",
+                    quote_rsc(&p.bridge),
+                    quote_rsc(&p.interface)
+                ));
+            }
+        }
+        let vlans = self.backend.list_vlans();
+        if !vlans.is_empty() {
+            out.push_str("/interface vlan\n");
+            for v in vlans {
+                out.push_str(&format!(
+                    "add name={} interface={} vlan-id={}\n",
+                    quote_rsc(&v.name),
+                    quote_rsc(&v.interface),
+                    v.vlan_id
+                ));
+            }
+        }
         let lists = self.backend.list_interface_lists();
         if !lists.is_empty() {
             out.push_str("/interface list\n");
@@ -1429,15 +3327,79 @@ impl<B: SystemBackend> Engine<B> {
                 }
             }
         }
+        let services = self.backend.list_generic("ip/service");
+        if !services.is_empty() {
+            out.push_str("/ip service\n");
+            for s in services {
+                if let Some(name) = s.get("name") {
+                    let mut parts = vec![format!("set {name}")];
+                    if let Some(port) = s.get("port") {
+                        parts.push(format!("port={port}"));
+                    }
+                    if let Some(addr) = s.get("address")
+                        && !addr.is_empty()
+                    {
+                        parts.push(format!("address={addr}"));
+                    }
+                    if let Some(dis) = s.get("disabled") {
+                        parts.push(format!("disabled={dis}"));
+                    }
+                    out.push_str(&format!("{}\n", parts.join(" ")));
+                }
+            }
+        }
         out
     }
 
-    fn render_help(&self) -> String {
-        let mut out = String::from("Available menus:\n");
-        for m in MENUS {
-            out.push_str(&format!("  /{:<24} {}\n", m.path, m.description));
+    fn resolve_file_path(&self, raw_name: &str) -> PathBuf {
+        let candidate = PathBuf::from(raw_name);
+        if candidate.is_absolute() && candidate.exists() {
+            return candidate;
         }
-        out.push_str("\nGlobal commands: /export, /undo, /redo, /, .., help, quit\n");
+        let in_dir = self.files_dir.join(raw_name);
+        if in_dir.exists() {
+            return in_dir;
+        }
+        let with_ext = self.files_dir.join(format!("{raw_name}.backup"));
+        if with_ext.exists() {
+            return with_ext;
+        }
+        in_dir
+    }
+
+    fn render_help(&self) -> String {
+        let mut out = String::new();
+        if !self.context.is_empty() {
+            let cur = self.context.join("/");
+            out.push_str(&format!("Current menu: /{cur}\n"));
+            if let Some(menu) = openros_model::find_menu(&cur) {
+                out.push_str(&format!("  Description: {}\n", menu.description));
+                out.push_str(&format!("  Commands:    {}\n", menu.verbs.join(", ")));
+                if !menu.columns.is_empty() {
+                    out.push_str(&format!("  Properties:  {}\n", menu.columns.join(", ")));
+                }
+            }
+            let prefix = format!("{cur}/");
+            let mut sub: Vec<&str> = Vec::new();
+            for m in MENUS {
+                if let Some(rest) = m.path.strip_prefix(&prefix) {
+                    let seg = rest.split('/').next().unwrap_or(rest);
+                    if !sub.contains(&seg) {
+                        sub.push(seg);
+                    }
+                }
+            }
+            if !sub.is_empty() {
+                out.push_str(&format!("  Submenus:    {}\n", sub.join(", ")));
+            }
+            out.push_str("  Navigation:  .. (up), / (root), Tab (autocomplete)\n");
+            return out;
+        }
+        out.push_str("Available menus:\n");
+        for m in MENUS {
+            out.push_str(&format!("  /{:<26} {}\n", m.path, m.description));
+        }
+        out.push_str("\nGlobal commands: /export, /import, /undo, /redo, /ping, /traceroute, :put, !<shell>, /, .., help, quit\n");
         out
     }
 }
@@ -1475,12 +3437,13 @@ fn parse_args(args: &[String]) -> (Vec<String>, BTreeMap<String, String>) {
     (pos, kv)
 }
 
-/// Shell-like tokenizer supporting double quotes and comments (`#`).
+/// Shell-like tokenizer supporting double quotes, `[find ...]` bracket expressions, and comments (`#`).
 pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut escape = false;
+    let mut bracket_depth: usize = 0;
 
     for ch in line.chars() {
         if escape {
@@ -1491,14 +3454,32 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
         if in_quotes {
             match ch {
                 '\\' => escape = true,
-                '"' => in_quotes = false,
+                '"' => {
+                    if bracket_depth > 0 {
+                        cur.push(ch);
+                    }
+                    in_quotes = false;
+                }
                 _ => cur.push(ch),
             }
         } else {
             match ch {
-                '#' if cur.is_empty() => break,
-                '"' => in_quotes = true,
-                c if c.is_whitespace() => {
+                '#' if cur.is_empty() && bracket_depth == 0 => break,
+                '"' => {
+                    if bracket_depth > 0 {
+                        cur.push(ch);
+                    }
+                    in_quotes = true;
+                }
+                '[' => {
+                    bracket_depth += 1;
+                    cur.push(ch);
+                }
+                ']' if bracket_depth > 0 => {
+                    bracket_depth -= 1;
+                    cur.push(ch);
+                }
+                c if c.is_whitespace() && bracket_depth == 0 => {
                     if !cur.is_empty() {
                         out.push(std::mem::take(&mut cur));
                     }
@@ -1509,6 +3490,9 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
     }
     if in_quotes {
         return Err("unterminated double quote".into());
+    }
+    if bracket_depth > 0 {
+        return Err("unterminated '[' expression".into());
     }
     if !cur.is_empty() {
         out.push(cur);
@@ -1597,6 +3581,109 @@ mod tests {
         let toks = tokenize("/sys id set name=\"Core \\\"A\\\"\" # trailing comment").unwrap();
         assert_eq!(toks, vec!["/sys", "id", "set", "name=Core \"A\""]);
         assert!(tokenize("/sys id set name=\"unterminated").is_err());
+
+        let find_toks = tokenize("/ip address remove [find interface=ether1]").unwrap();
+        assert_eq!(
+            find_toks,
+            vec!["/ip", "address", "remove", "[find interface=ether1]"]
+        );
+    }
+
+    #[test]
+    fn ip_address_set_comment_find_multi_remove_and_bridge_vlan() {
+        let mut engine = Engine::new(MockBackend::new());
+
+        // Add with disabled, network, comment, and positional syntax
+        engine
+            .execute(
+                "/ip address add address=192.168.88.1/24 interface=ether1 comment=\"LAN\"",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute("/ip address add 10.0.0.1/24 ether2 disabled=yes", "admin")
+            .unwrap();
+        engine
+            .execute(
+                "/ip address add address=172.16.0.1/24 interface=ether1",
+                "admin",
+            )
+            .unwrap();
+
+        let printed = engine.execute("/ip address print", "admin").unwrap();
+        assert!(printed.text.contains("192.168.88.0"));
+        assert_eq!(printed.rows.len(), 3);
+
+        // Set & comment
+        engine
+            .execute(
+                "/ip address set 0 address=192.168.88.254/24 comment=\"LAN-GW\"",
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(
+            engine.backend().list_addresses()[0].address,
+            "192.168.88.254/24"
+        );
+        assert_eq!(engine.backend().list_addresses()[0].comment, "LAN-GW");
+
+        engine
+            .execute("/ip address comment 1 \"Uplink\"", "admin")
+            .unwrap();
+        assert_eq!(engine.backend().list_addresses()[1].comment, "Uplink");
+
+        // Remove via [find ...]
+        engine
+            .execute("/ip address remove [find interface=ether1]", "admin")
+            .unwrap();
+        assert_eq!(engine.backend().list_addresses().len(), 1);
+        assert_eq!(engine.backend().list_addresses()[0].interface, "ether2");
+
+        // Remove by address= key-value (OpenROS CLI style)
+        engine
+            .execute("/ip address remove address=10.0.0.1/24", "admin")
+            .unwrap();
+        assert!(engine.backend().list_addresses().is_empty());
+
+        // Multi-index remove (0,1)
+        engine
+            .execute("/ip address add 10.1.0.1/24 ether1", "admin")
+            .unwrap();
+        engine
+            .execute("/ip address add 10.2.0.1/24 ether1", "admin")
+            .unwrap();
+        engine.execute("/ip address remove 0,1", "admin").unwrap();
+        assert!(engine.backend().list_addresses().is_empty());
+
+        // Bridge, bridge port, VLAN, and generic menus
+        engine
+            .execute(
+                "/interface bridge add name=bridge1 vlan-filtering=yes",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/interface bridge port add bridge=bridge1 interface=ether2",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/interface vlan add name=vlan10 interface=ether1 vlan-id=10",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/interface wireguard add name=wg0 listen-port=51820",
+                "admin",
+            )
+            .unwrap();
+        let wg_out = engine
+            .execute("/interface wireguard print", "admin")
+            .unwrap();
+        assert!(wg_out.text.contains("wg0") && wg_out.text.contains("51820"));
     }
 
     #[test]
@@ -1676,5 +3763,113 @@ mod tests {
         assert_eq!(engine.backend().list_firewall_rules("nat").len(), 0);
         engine.execute("/redo", "admin").unwrap();
         assert_eq!(engine.backend().list_firewall_rules("nat").len(), 1);
+    }
+
+    #[test]
+    fn tier1_firewall_set_move_users_backup_log_file_and_traceroute() {
+        let mut engine = Engine::new(MockBackend::new());
+        let tmp_files = std::env::temp_dir().join(format!(
+            "openros-tier1-files-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_files);
+        engine.set_files_dir(tmp_files.clone());
+
+        // Firewall set, comment, move
+        engine
+            .execute(
+                "/ip firewall filter add chain=input action=drop comment=first",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/ip firewall filter add chain=input action=accept comment=second",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/ip firewall filter set 0 comment=\"updated-first\"",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute("/ip firewall filter move 1 destination=0", "admin")
+            .unwrap();
+        let rules = engine.backend().list_firewall_rules("filter");
+        assert_eq!(rules[0].action, "accept");
+        assert_eq!(rules[1].comment, "updated-first");
+
+        // User add/set hides password from print & syncs to AuthStore
+        engine
+            .execute(
+                "/user add name=noc group=read password=secret-noc comment=\"NOC\"",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute("/user set admin password=admin-pass", "admin")
+            .unwrap();
+        let u_out = engine.execute("/user print", "admin").unwrap();
+        assert!(u_out.text.contains("noc"));
+        assert!(!u_out.text.contains("secret-noc"));
+
+        let mut auth = openros_auth::AuthStore::default();
+        auth.sync_from_tables(
+            &engine.backend().list_generic("user/group"),
+            &engine.backend().list_generic("user"),
+        );
+        assert!(
+            auth.authenticate("admin", "admin-pass", openros_auth::Policy::Winbox)
+                .is_ok()
+        );
+        assert!(
+            auth.authenticate("noc", "secret-noc", openros_auth::Policy::Read)
+                .is_ok()
+        );
+        assert!(
+            auth.authenticate("noc", "secret-noc", openros_auth::Policy::Write)
+                .is_err()
+        );
+
+        // Backup save / verify / file print / load
+        engine
+            .execute("/system identity set name=tier1-gw", "admin")
+            .unwrap();
+        engine
+            .execute(
+                "/system backup save name=snap1 password=bkpass",
+                "admin",
+            )
+            .unwrap();
+        let f_out = engine.execute("/file print", "admin").unwrap();
+        assert!(f_out.text.contains("snap1.backup"));
+        let v_out = engine
+            .execute(
+                "/system backup verify name=snap1.backup password=bkpass",
+                "admin",
+            )
+            .unwrap();
+        assert!(v_out.text.contains("identity=tier1-gw"));
+
+        // Reset + restore from backup
+        engine.execute("/system reset-configuration", "admin").unwrap();
+        assert_eq!(engine.identity(), "OpenROS");
+        engine
+            .execute(
+                "/system backup load name=snap1.backup password=bkpass",
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(engine.identity(), "tier1-gw");
+
+        // Traceroute + Log
+        let tr = engine.execute("/tool traceroute 8.8.8.8", "admin").unwrap();
+        assert!(tr.text.contains("8.8.8.8"));
+        let log_out = engine.execute("/log print", "admin").unwrap();
+        assert!(log_out.text.contains("saved backup 'snap1.backup'"));
+
+        let _ = std::fs::remove_dir_all(&tmp_files);
     }
 }

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use openros_auth::{AuthStore, Policy};
 use openros_engine::Engine;
 use openros_sys::SystemBackend;
-use rustls::ServerConfig;
+pub use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;

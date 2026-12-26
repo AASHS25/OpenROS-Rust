@@ -1,19 +1,25 @@
 //! Interactive RouterOS-style console for OpenROS-Rust.
 //!
 //! Uses `rustyline` on interactive TTYs for:
-//! - **Tab** auto-completion of menus, verbs, and global shortcuts
-//! - **F1** / **`?`** inline help
+//! - Context-aware **Tab** auto-completion (menus, submenus, verbs, `key=` parameters, and values)
+//! - RouterOS-style **ANSI syntax highlighting** (menus cyan, verbs magenta, params green, errors red)
+//! - **F1** / **`?`** context-aware inline help
 //! - **Ctrl+X** Safe Mode toggle (`safe-mode take` / `safe-mode release`)
 //! - Persistent command history & search (`Ctrl+R`)
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::sync::{Arc, Mutex};
 
 use openros_engine::Engine;
-use openros_model::MENUS;
+use openros_model::{MENUS, MenuSpec, resolve_prefix};
+use openros_script::{ScriptVm, execute_cli_line};
 use openros_sys::SystemBackend;
 use rustyline::completion::{Completer, Pair};
+use rustyline::config::{CompletionType, Config, EditMode};
 use rustyline::error::ReadlineError;
-use rustyline::highlight::Highlighter;
+use rustyline::highlight::{CmdKind, Highlighter};
 use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{
@@ -21,57 +27,885 @@ use rustyline::{
     KeyEvent, RepeatCount,
 };
 
-/// Compute RouterOS menu & verb completion candidates for a partial input line.
-pub fn complete_line(line: &str) -> (usize, Vec<String>) {
-    let start = line.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-    let prefix = &line[start..];
+// ANSI colors matching RouterOS 7 / OpenROS console palette
+const RESET: &str = "\x1b[0m";
+const CYAN_BOLD: &str = "\x1b[1;36m";
+const MAGENTA_BOLD: &str = "\x1b[1;35m";
+const YELLOW_BOLD: &str = "\x1b[1;33m";
+const GREEN: &str = "\x1b[32m";
+const BRIGHT_WHITE: &str = "\x1b[97m";
+const RED_BOLD: &str = "\x1b[1;31m";
+const DIM: &str = "\x1b[2m";
 
-    let mut candidates = Vec::new();
-    if start == 0 {
-        // Complete top-level slash menus and global commands
-        let globals = ["/export", "/undo", "/redo", "safe-mode", "help", "quit"];
-        for g in globals {
-            if g.starts_with(prefix) {
-                candidates.push(g.to_string());
-            }
-        }
-        for m in MENUS {
-            let full = format!("/{}", m.path);
-            let spaced = format!("/{}", m.path.replace('/', " "));
-            if full.starts_with(prefix) && !candidates.contains(&full) {
-                candidates.push(full);
-            } else if spaced.starts_with(prefix) && !candidates.contains(&spaced) {
-                candidates.push(spaced);
-            }
-        }
+/// Classic RouterOS-style ASCII MOTD banner with project URL.
+pub fn motd_banner(color: bool) -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    if color {
+        format!(
+            "\n\
+{CYAN_BOLD}   ___                   ____   ___  ____        ____            _{RESET}\n\
+{CYAN_BOLD}  / _ \\ _ __   ___ _ __ |  _ \\ / _ \\/ ___|      |  _ \\ _   _ ___| |_{RESET}\n\
+{CYAN_BOLD} | | | | '_ \\ / _ \\ '_ \\| |_) | | | \\___ \\ _____| |_) | | | / __| __|{RESET}\n\
+{CYAN_BOLD} | |_| | |_) |  __/ | | |  _ <| |_| |___) |_____|  _ <| |_| \\__ \\ |_{RESET}\n\
+{CYAN_BOLD}  \\___/| .__/ \\___|_| |_|_| \\_\\\\___/|____/      |_| \\_\\\\__,_|___/\\__|{RESET}\n\
+{CYAN_BOLD}       |_|{RESET}\n\n\
+  {BRIGHT_WHITE}OpenROS-Rust {ver}{RESET} {DIM}(Linux 7.3 LTS){RESET}\n\
+  {YELLOW_BOLD}https://www.dionipe.id{RESET}\n\n"
+        )
     } else {
-        // Complete verbs or sub-segments matching the prefix
-        let head = line[..start]
-            .trim()
-            .trim_start_matches('/')
-            .replace(' ', "/");
-        if let Some(menu) = openros_model::find_menu(&head) {
-            for verb in menu.verbs {
-                if verb.starts_with(prefix) {
-                    candidates.push((*verb).to_string());
-                }
-            }
+        format!(
+            "\n\
+   ___                   ____   ___  ____        ____            _\n\
+  / _ \\ _ __   ___ _ __ |  _ \\ / _ \\/ ___|      |  _ \\ _   _ ___| |_\n\
+ | | | | '_ \\ / _ \\ '_ \\| |_) | | | \\___ \\ _____| |_) | | | / __| __|\n\
+ | |_| | |_) |  __/ | | |  _ <| |_| |___) |_____|  _ <| |_| \\__ \\ |_\n\
+  \\___/| .__/ \\___|_| |_|_| \\_\\\\___/|____/      |_| \\_\\\\__,_|___/\\__|\n\
+       |_|\n\n\
+  OpenROS-Rust {ver} (Linux 7.3 LTS)\n\
+  https://www.dionipe.id\n\n"
+        )
+    }
+}
+
+/// Format a RouterOS prompt (`[admin@OpenROS] /ip > `) with ANSI colors.
+pub fn format_colored_prompt(prompt: &str) -> String {
+    if let Some((head, tail)) = prompt.split_once("] ") {
+        let colored_tail = if tail.contains("<SAFE>") {
+            tail.replace("<SAFE>", &format!("{RED_BOLD}<SAFE>{RESET}"))
         } else {
-            for m in MENUS {
-                if let Some(rest) = m.path.strip_prefix(&format!("{head}/")) {
-                    let next = rest.split('/').next().unwrap_or(rest);
-                    if next.starts_with(prefix) && !candidates.iter().any(|c| c == next) {
-                        candidates.push(next.to_string());
-                    }
-                }
+            tail.to_string()
+        };
+        format!("{BRIGHT_WHITE}{head}]{RESET} {CYAN_BOLD}{colored_tail}{RESET}")
+    } else {
+        prompt.to_string()
+    }
+}
+
+/// Colorize a single completion candidate (matching RouterOS CLI palette).
+pub fn format_colored_candidate(candidate: &str) -> String {
+    if candidate.ends_with('=') {
+        format!("{GREEN}{candidate}{RESET}")
+    } else if candidate.starts_with(':')
+        || candidate.starts_with("/export")
+        || candidate.starts_with("/import")
+        || candidate.starts_with("/ping")
+        || candidate.starts_with("/traceroute")
+    {
+        format!("{YELLOW_BOLD}{candidate}{RESET}")
+    } else if matches!(
+        candidate,
+        "print"
+            | "add"
+            | "set"
+            | "remove"
+            | "enable"
+            | "disable"
+            | "find"
+            | "export"
+            | "comment"
+            | "move"
+            | "run"
+            | "renew"
+            | "release"
+            | "save"
+            | "load"
+            | "verify"
+    ) {
+        format!("{MAGENTA_BOLD}{candidate}{RESET}")
+    } else {
+        format!("{CYAN_BOLD}{candidate}{RESET}")
+    }
+}
+
+/// Format Tab completion candidates in neat multi-column ANSI rows (for WinBox Terminal).
+pub fn format_completion_columns(candidates: &[String]) -> String {
+    if candidates.is_empty() {
+        return String::new();
+    }
+    let col_width = candidates
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(8)
+        .max(10)
+        + 2;
+    let cols = (78 / col_width).max(1);
+    let mut out = String::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        out.push_str(&format_colored_candidate(cand));
+        if (idx + 1) % cols == 0 || idx + 1 == candidates.len() {
+            out.push_str("\r\n");
+        } else {
+            let pad = col_width.saturating_sub(cand.len());
+            for _ in 0..pad {
+                out.push(' ');
             }
         }
     }
-    candidates.sort();
-    (start, candidates)
+    out
 }
 
-struct RosHelper;
+/// Compute the longest common prefix of a non-empty list of candidate strings.
+pub fn longest_common_prefix(items: &[String]) -> String {
+    let Some(first) = items.first() else {
+        return String::new();
+    };
+    let mut prefix = first.as_str();
+    for item in &items[1..] {
+        let common = prefix
+            .bytes()
+            .zip(item.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        prefix = &prefix[..common];
+        if prefix.is_empty() {
+            break;
+        }
+    }
+    prefix.to_string()
+}
+
+/// Abstract session interface implemented by both local [`Engine`] and unified daemon IPC clients.
+pub trait CliSession {
+    fn backend_label(&self) -> String;
+    fn prompt(&self) -> String;
+    fn safe_mode_active(&self) -> bool;
+    fn current_context(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn interface_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn execute_line(&mut self, line: &str) -> Result<String, String>;
+}
+
+struct LocalSession<'a, B: SystemBackend> {
+    engine: &'a mut Engine<B>,
+    user: String,
+    ctx: Vec<String>,
+    vm: ScriptVm,
+}
+
+impl<B: SystemBackend> CliSession for LocalSession<'_, B> {
+    fn backend_label(&self) -> String {
+        self.engine.backend().backend_name().to_string()
+    }
+
+    fn prompt(&self) -> String {
+        self.engine.prompt_for_context(&self.user, &self.ctx)
+    }
+
+    fn safe_mode_active(&self) -> bool {
+        self.engine.safe_mode_active()
+    }
+
+    fn current_context(&self) -> Vec<String> {
+        self.ctx.clone()
+    }
+
+    fn interface_names(&self) -> Vec<String> {
+        self.engine
+            .backend()
+            .list_interfaces()
+            .into_iter()
+            .map(|i| i.name)
+            .collect()
+    }
+
+    fn execute_line(&mut self, line: &str) -> Result<String, String> {
+        let out = execute_cli_line(&mut self.vm, self.engine, &mut self.ctx, line, &self.user)?;
+        Ok(out.text)
+    }
+}
+
+/// Child menu segment names directly below `path_parts`.
+fn child_segments(path_parts: &[String]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for m in MENUS {
+        let segs: Vec<&str> = m.path.split('/').collect();
+        if segs.len() > path_parts.len()
+            && segs[..path_parts.len()]
+                .iter()
+                .zip(path_parts.iter())
+                .all(|(a, b)| *a == b.as_str())
+        {
+            out.insert(segs[path_parts.len()].to_string());
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Suggest menu- and verb-specific `key=` parameter names.
+fn parameters_for(menu: &MenuSpec, verb: &str) -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = match (menu.path, verb) {
+        ("ip/address", "add" | "set") => {
+            vec!["address", "interface", "network", "disabled", "comment"]
+        }
+        ("ip/route", "add" | "set") => {
+            vec!["dst-address", "gateway", "distance", "disabled", "comment"]
+        }
+        ("ip/arp", "add") => vec!["address", "mac-address", "interface", "comment"],
+        ("ip/vrf", "add") => vec!["name", "interfaces", "table", "comment"],
+        ("ipv6/address", "add") => vec!["address", "interface", "comment"],
+        ("ipv6/route", "add") => vec!["dst-address", "gateway", "distance", "comment"],
+        ("ip/dns", "set") => vec!["servers", "allow-remote-requests"],
+        ("ip/dns/static", "add") => vec!["name", "address", "type", "comment"],
+        ("ip/pool", "add") => vec!["name", "ranges", "next-pool", "comment"],
+        ("ip/dhcp-client", "add" | "set") => vec![
+            "interface",
+            "add-default-route",
+            "use-peer-dns",
+            "disabled",
+            "comment",
+        ],
+        ("ip/dhcp-server", "add") => vec![
+            "name",
+            "interface",
+            "address-pool",
+            "lease-time",
+            "comment",
+        ],
+        ("ip/dhcp-server/network", "add") => {
+            vec!["address", "gateway", "dns-server", "domain", "comment"]
+        }
+        ("ip/dhcp-server/lease", "add") => vec!["address", "mac-address", "server", "comment"],
+        ("ip/firewall/filter" | "ip/firewall/mangle" | "ip/firewall/raw", "add" | "set") => vec![
+            "chain",
+            "action",
+            "protocol",
+            "src-address",
+            "dst-address",
+            "src-port",
+            "dst-port",
+            "in-interface",
+            "out-interface",
+            "in-interface-list",
+            "out-interface-list",
+            "src-address-list",
+            "dst-address-list",
+            "connection-state",
+            "disabled",
+            "comment",
+        ],
+        ("ip/firewall/nat", "add" | "set") => vec![
+            "chain",
+            "action",
+            "protocol",
+            "src-address",
+            "dst-address",
+            "src-port",
+            "dst-port",
+            "in-interface",
+            "out-interface",
+            "in-interface-list",
+            "out-interface-list",
+            "to-addresses",
+            "to-ports",
+            "disabled",
+            "comment",
+        ],
+        (
+            "ip/firewall/filter" | "ip/firewall/nat" | "ip/firewall/mangle" | "ip/firewall/raw",
+            "move",
+        ) => {
+            vec!["destination", "numbers"]
+        }
+        ("ip/firewall/address-list", "add" | "set") => {
+            vec!["list", "address", "disabled", "comment"]
+        }
+        ("ip/service", "set") => vec!["port", "address", "disabled"],
+        ("interface" | "interface/ethernet", "set") => vec!["name", "mtu", "disabled"],
+        ("interface/bridge", "add" | "set") => vec![
+            "name",
+            "mtu",
+            "protocol-mode",
+            "vlan-filtering",
+            "disabled",
+            "comment",
+        ],
+        ("interface/bridge/port", "add") => vec!["bridge", "interface", "pvid", "comment"],
+        ("interface/vlan", "add" | "set") => {
+            vec!["name", "interface", "vlan-id", "mtu", "disabled", "comment"]
+        }
+        ("interface/vxlan", "add" | "set") => vec![
+            "name",
+            "vni",
+            "port",
+            "local-address",
+            "remote-address",
+            "interface",
+            "mtu",
+            "disabled",
+            "comment",
+        ],
+        ("interface/bonding", "add" | "set") => vec![
+            "name",
+            "slaves",
+            "mode",
+            "mtu",
+            "disabled",
+            "comment",
+        ],
+        ("interface/vrrp", "add" | "set") => vec![
+            "name",
+            "interface",
+            "vrid",
+            "priority",
+            "interval",
+            "preemption-mode",
+            "disabled",
+            "comment",
+        ],
+        ("interface/macvlan", "add" | "set") => {
+            vec!["name", "interface", "mode", "mtu", "disabled", "comment"]
+        }
+        ("interface/veth", "add" | "set") => vec!["name", "address", "gateway", "disabled", "comment"],
+        ("interface/gre" | "interface/ipip", "add" | "set") => vec![
+            "name",
+            "local-address",
+            "remote-address",
+            "mtu",
+            "disabled",
+            "comment",
+        ],
+        ("interface/list", "add") => vec!["name", "include", "exclude", "comment"],
+        ("interface/list/member", "add") => vec!["list", "interface", "comment"],
+        ("interface/wireguard", "add" | "set") => {
+            vec!["name", "listen-port", "private-key", "mtu", "disabled", "comment"]
+        }
+        ("interface/wireguard/peers", "add" | "set") => vec![
+            "name",
+            "interface",
+            "public-key",
+            "allowed-address",
+            "endpoint-address",
+            "endpoint-port",
+            "persistent-keepalive",
+            "disabled",
+            "comment",
+        ],
+        ("interface/eoip", "add" | "set") => vec![
+            "name",
+            "local-address",
+            "remote-address",
+            "tunnel-id",
+            "keepalive",
+            "mtu",
+            "disabled",
+            "comment",
+        ],
+        ("queue/simple", "add" | "set") => {
+            vec![
+                "name",
+                "target",
+                "max-limit",
+                "limit-at",
+                "priority",
+                "queue",
+                "disabled",
+                "comment",
+            ]
+        }
+        ("queue/tree", "add" | "set") => vec![
+            "name",
+            "parent",
+            "packet-mark",
+            "max-limit",
+            "priority",
+            "queue",
+            "disabled",
+            "comment",
+        ],
+        ("queue/type", "add" | "set") => vec!["name", "kind", "cake-diffserv", "cake-flowmode"],
+        ("system/ntp/client", "set") => vec!["enabled", "mode", "servers"],
+        ("routing/bgp/connection", "add" | "set") => {
+            vec!["name", "local-as", "remote-as", "remote-address", "disabled"]
+        }
+        ("routing/ospf/area", "add" | "set") => vec!["name", "area-id", "disabled"],
+        ("routing/filter/rule", "add" | "set") => vec!["chain", "prefix", "action", "disabled"],
+        ("system/identity", "set") => vec!["name"],
+        ("system/script", "add" | "set") => vec!["name", "source", "comment"],
+        ("system/scheduler", "add" | "set") => {
+            vec!["name", "interval", "on-event", "disabled", "comment"]
+        }
+        ("system/backup", "save" | "load" | "verify") => vec!["name", "password"],
+        ("user", "add" | "set") => vec!["name", "group", "password", "disabled", "comment"],
+        ("user/group", "add" | "set") => vec!["name", "policy", "comment"],
+        ("tool/ping", _) => vec!["address", "count", "size", "interface"],
+        ("tool/traceroute", _) => vec!["address", "max-hops", "interface"],
+        (_, "comment") => vec!["comment", "numbers"],
+        (_, "remove" | "enable" | "disable" | "renew" | "release") => vec!["numbers"],
+        _ => menu.columns.to_vec(),
+    };
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// Suggest parameter values after `key=`.
+fn values_for(menu_path: &str, key: &str, interfaces: &[String]) -> Vec<String> {
+    match key {
+        "interface" | "in-interface" | "out-interface" => interfaces.to_vec(),
+        "disabled" | "enabled" | "allow-remote-requests" | "add-default-route"
+        | "use-peer-dns" | "vlan-filtering" | "preemption-mode" => {
+            vec!["yes".into(), "no".into()]
+        }
+        "protocol-mode" if menu_path == "interface/bridge" => {
+            vec!["mstp".into(), "none".into(), "rstp".into(), "stp".into()]
+        }
+        "mode" if menu_path == "interface/bonding" => vec![
+            "802.3ad".into(),
+            "active-backup".into(),
+            "balance-alb".into(),
+            "balance-rr".into(),
+            "balance-tlb".into(),
+            "balance-xor".into(),
+            "broadcast".into(),
+        ],
+        "mode" if menu_path == "interface/macvlan" => {
+            vec!["bridge".into(), "passthru".into(), "private".into(), "vepa".into()]
+        }
+        "mode" if menu_path == "system/ntp/client" => vec!["unicast".into()],
+        "kind" if menu_path == "queue/type" => vec![
+            "bfifo".into(),
+            "cake".into(),
+            "fq-codel".into(),
+            "pcq".into(),
+            "pfifo".into(),
+            "sfq".into(),
+        ],
+        "chain" if menu_path == "ip/firewall/nat" => {
+            vec!["dstnat".into(), "input".into(), "output".into(), "srcnat".into()]
+        }
+        "chain" if menu_path == "ip/firewall/raw" => vec!["output".into(), "prerouting".into()],
+        "chain" if menu_path == "ip/firewall/mangle" => vec![
+            "forward".into(),
+            "input".into(),
+            "output".into(),
+            "postrouting".into(),
+            "prerouting".into(),
+        ],
+        "chain" => vec!["forward".into(), "input".into(), "output".into()],
+        "action" if menu_path == "ip/firewall/nat" => vec![
+            "accept".into(),
+            "dst-nat".into(),
+            "log".into(),
+            "masquerade".into(),
+            "redirect".into(),
+            "return".into(),
+            "src-nat".into(),
+        ],
+        "action" if menu_path == "ip/firewall/raw" => {
+            vec!["accept".into(), "drop".into(), "log".into(), "notrack".into()]
+        }
+        "action" => vec![
+            "accept".into(),
+            "drop".into(),
+            "fasttrack-connection".into(),
+            "log".into(),
+            "reject".into(),
+            "return".into(),
+        ],
+        "protocol" => vec![
+            "gre".into(),
+            "icmp".into(),
+            "ospf".into(),
+            "tcp".into(),
+            "udp".into(),
+            "vrrp".into(),
+        ],
+        "connection-state" => vec![
+            "established,related".into(),
+            "established,related,untracked".into(),
+            "invalid".into(),
+            "new".into(),
+        ],
+        "group" => vec!["full".into(), "read".into(), "write".into()],
+        "type" if menu_path == "ip/dns/static" => vec!["A".into(), "AAAA".into()],
+        _ => Vec::new(),
+    }
+}
+
+const GLOBAL_CMDS: &[&str] = &[
+    "/export",
+    "/import",
+    "/ping",
+    "/traceroute",
+    "/undo",
+    "/redo",
+    ":put",
+    ":local",
+    ":global",
+    ":set",
+    ":if",
+    ":for",
+    ":foreach",
+    ":while",
+    ":log",
+    "safe-mode",
+    "help",
+    "quit",
+];
+
+fn resolve_slash_chain(base: &[String], raw: &str) -> Vec<String> {
+    let mut path_parts = base.to_vec();
+    for raw_seg in raw.split('/').filter(|s| !s.is_empty()) {
+        let kids = child_segments(&path_parts);
+        let kid_refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+        if let Ok(resolved) = resolve_prefix(raw_seg, &kid_refs) {
+            path_parts.push(resolved.to_string());
+        } else {
+            path_parts.push(raw_seg.to_string());
+        }
+    }
+    path_parts
+}
+
+/// Compute context-aware RouterOS completion candidates for `line`.
+pub fn complete_line_with_context(
+    line: &str,
+    context: &[String],
+    interfaces: &[String],
+) -> (usize, Vec<String>) {
+    let token_start = line.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    let prefix = &line[token_start..];
+    let before_str = line[..token_start].trim();
+    let before_tokens: Vec<&str> = before_str.split_whitespace().collect();
+
+    // Handle slash-delimited paths at token 0 (both absolute `/ip/fi` and relative `ip/fi` or `firewall/n`)
+    if before_tokens.is_empty() && (prefix.starts_with('/') || prefix.contains('/')) {
+        let is_abs = prefix.starts_with('/');
+        let base: Vec<String> = if is_abs { Vec::new() } else { context.to_vec() };
+        let body = if is_abs { &prefix[1..] } else { prefix };
+
+        if let Some(last_slash) = body.rfind('/') {
+            let parent_str = &body[..last_slash];
+            let seg_prefix = &body[last_slash + 1..];
+            let path_parts = resolve_slash_chain(&base, parent_str);
+            let replace_start = token_start + usize::from(is_abs) + last_slash + 1;
+            let mut cands = Vec::new();
+            for kid in child_segments(&path_parts) {
+                if kid.starts_with(seg_prefix) {
+                    cands.push(kid);
+                }
+            }
+            // If no submenus match and parent is a valid menu, also suggest verbs (separated by space if user typed trailing slash)
+            if cands.is_empty()
+                && let Some(menu) = openros_model::find_menu(&path_parts.join("/"))
+            {
+                for &v in menu.verbs {
+                    if v.starts_with(seg_prefix) {
+                        cands.push(v.to_string());
+                    }
+                }
+            }
+            cands.sort();
+            cands.dedup();
+            return (replace_start, cands);
+        } else {
+            // Completing top-level "/<seg>"
+            let mut cands = Vec::new();
+            for kid in child_segments(&[]) {
+                let full = format!("/{kid}");
+                if full.starts_with(prefix) {
+                    cands.push(full);
+                }
+            }
+            for &g in GLOBAL_CMDS {
+                if g.starts_with(prefix) && !cands.iter().any(|c| c == g) {
+                    cands.push(g.to_string());
+                }
+            }
+            cands.sort();
+            cands.dedup();
+            return (token_start, cands);
+        }
+    }
+
+    // Walk `before_tokens` to determine the resolved menu path and whether a verb has been entered
+    let mut path_parts: Vec<String> = Vec::new();
+    let mut verb: Option<&'static str> = None;
+    let mut used_keys: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(&first) = before_tokens.first() {
+        if !first.starts_with('/') {
+            path_parts.extend(context.iter().cloned());
+        }
+        let mut stream: Vec<&str> = Vec::new();
+        for (i, &tok) in before_tokens.iter().enumerate() {
+            if i == 0 && (tok.starts_with('/') || tok.contains('/')) {
+                for seg in tok.trim_start_matches('/').split('/').filter(|s| !s.is_empty()) {
+                    stream.push(seg);
+                }
+            } else {
+                stream.push(tok);
+            }
+        }
+        if matches!(stream.first().copied(), Some("ping")) && (first == "/ping" || first == "ping") {
+            path_parts = vec!["tool".into(), "ping".into()];
+            verb = Some("run");
+            for &tok in stream.iter().skip(1) {
+                if let Some((k, _)) = tok.split_once('=') {
+                    used_keys.insert(k.to_string());
+                }
+            }
+        } else if matches!(stream.first().copied(), Some("traceroute"))
+            && (first == "/traceroute" || first == "traceroute")
+        {
+            path_parts = vec!["tool".into(), "traceroute".into()];
+            verb = Some("run");
+            for &tok in stream.iter().skip(1) {
+                if let Some((k, _)) = tok.split_once('=') {
+                    used_keys.insert(k.to_string());
+                }
+            }
+        } else {
+            for &tok in &stream {
+                if let Some((k, _)) = tok.split_once('=') {
+                    used_keys.insert(k.to_string());
+                    continue;
+                }
+                if verb.is_some() {
+                    continue;
+                }
+                let cur_path = path_parts.join("/");
+                let kids = child_segments(&path_parts);
+                let kid_refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+                if let Some(menu) = openros_model::find_menu(&cur_path)
+                    && let Ok(v) = resolve_prefix(tok, menu.verbs)
+                    && !kid_refs.contains(&tok)
+                {
+                    verb = Some(v);
+                    continue;
+                }
+                if let Ok(seg) = resolve_prefix(tok, &kid_refs) {
+                    path_parts.push(seg.to_string());
+                }
+            }
+        }
+    } else {
+        path_parts.extend(context.iter().cloned());
+    }
+
+    let resolved_path = path_parts.join("/");
+    let resolved_menu = openros_model::find_menu(&resolved_path);
+
+    // Case 1: Completing parameter value (`key=<val>`)
+    if let Some((key, val_prefix)) = prefix.split_once('=') {
+        let eq_pos = token_start + key.len() + 1;
+        let vals = values_for(&resolved_path, key, interfaces);
+        let cands: Vec<String> = vals
+            .into_iter()
+            .filter(|v| v.starts_with(val_prefix))
+            .collect();
+        return (eq_pos, cands);
+    }
+
+    // Case 2: A verb is already present -> complete parameter names (`key=`)
+    if let (Some(menu), Some(v)) = (resolved_menu, verb) {
+        let mut cands: Vec<String> = parameters_for(menu, v)
+            .into_iter()
+            .filter(|k| !used_keys.contains(*k) && k.starts_with(prefix))
+            .map(|k| format!("{k}="))
+            .collect();
+        cands.sort();
+        return (token_start, cands);
+    }
+
+    // Case 3: Completing relative child submenus AND/OR verbs of current menu
+    let mut cands = Vec::new();
+    for kid in child_segments(&path_parts) {
+        if kid.starts_with(prefix) {
+            cands.push(kid);
+        }
+    }
+    if let Some(menu) = resolved_menu {
+        for &v in menu.verbs {
+            if v.starts_with(prefix) && !cands.iter().any(|c| c == v) {
+                cands.push(v.to_string());
+            }
+        }
+    }
+    if before_tokens.is_empty() && context.is_empty() {
+        for &g in GLOBAL_CMDS {
+            if g.starts_with(prefix) && !cands.iter().any(|c| c == g) {
+                cands.push(g.to_string());
+            }
+        }
+    } else if before_tokens.is_empty() && !context.is_empty() {
+        for nav in ["..", "/"] {
+            if nav.starts_with(prefix) && !cands.iter().any(|c| c == nav) {
+                cands.push(nav.to_string());
+            }
+        }
+    }
+    cands.sort();
+    cands.dedup();
+    (token_start, cands)
+}
+
+/// Convenience wrapper for root-context completion.
+pub fn complete_line(line: &str) -> (usize, Vec<String>) {
+    complete_line_with_context(line, &[], &[])
+}
+
+/// Syntax-highlight a RouterOS command line with ANSI colors (menus cyan, verbs magenta,
+/// parameter keys green, globals yellow, invalid tokens red).
+pub fn highlight_routeros_line(line: &str, context: &[String]) -> String {
+    if line.is_empty() {
+        return String::new();
+    }
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return format!("{DIM}{line}{RESET}");
+    }
+    if trimmed.starts_with('!') || trimmed.starts_with("sh ") {
+        return format!("{YELLOW_BOLD}{line}{RESET}");
+    }
+
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut path_parts: Vec<String> = Vec::new();
+    let mut verb: Option<&'static str> = None;
+    let mut first_tok = true;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Preserve whitespace verbatim
+        if bytes[i].is_ascii_whitespace() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&line[start..i]);
+            continue;
+        }
+        // Scan one token (keeping quoted strings intact)
+        let start = i;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                in_quotes = !in_quotes;
+                i += 1;
+            } else if !in_quotes && bytes[i].is_ascii_whitespace() {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        let tok = &line[start..i];
+
+        if first_tok {
+            first_tok = false;
+            if tok.starts_with(':')
+                || matches!(
+                    tok,
+                    "/export"
+                        | "export"
+                        | "/import"
+                        | "import"
+                        | "/ping"
+                        | "ping"
+                        | "/traceroute"
+                        | "traceroute"
+                        | "/undo"
+                        | "undo"
+                        | "/redo"
+                        | "redo"
+                        | "help"
+                        | "?"
+                        | "quit"
+                        | "exit"
+                )
+            {
+                out.push_str(&format!("{YELLOW_BOLD}{tok}{RESET}"));
+                verb = Some("run");
+                continue;
+            }
+            if tok == "/" || tok == ".." {
+                out.push_str(&format!("{CYAN_BOLD}{tok}{RESET}"));
+                continue;
+            }
+            if !tok.starts_with('/') {
+                path_parts.extend(context.iter().cloned());
+            }
+            if tok.contains('/') {
+                // Highlight each slash segment individually
+                let mut seg_i = 0;
+                for piece in tok.split('/') {
+                    if seg_i > 0 {
+                        out.push('/');
+                    }
+                    seg_i += 1;
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    let kids = child_segments(&path_parts);
+                    let kid_refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+                    if let Ok(resolved) = resolve_prefix(piece, &kid_refs) {
+                        path_parts.push(resolved.to_string());
+                        out.push_str(&format!("{CYAN_BOLD}{piece}{RESET}"));
+                    } else if kids.iter().any(|k| k.starts_with(piece)) {
+                        out.push_str(&format!("{CYAN_BOLD}{piece}{RESET}"));
+                    } else {
+                        out.push_str(&format!("{RED_BOLD}{piece}{RESET}"));
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Key=value parameter
+        if let Some((k, v)) = tok.split_once('=') {
+            out.push_str(&format!("{GREEN}{k}{RESET}={BRIGHT_WHITE}{v}{RESET}"));
+            continue;
+        }
+
+        // If verb already chosen, highlight positional args normally
+        if verb.is_some() {
+            if tok.starts_with('"') || tok.starts_with('[') {
+                out.push_str(&format!("{YELLOW_BOLD}{tok}{RESET}"));
+            } else {
+                out.push_str(&format!("{BRIGHT_WHITE}{tok}{RESET}"));
+            }
+            continue;
+        }
+
+        // Check verb or submenu segment
+        let cur_path = path_parts.join("/");
+        let kids = child_segments(&path_parts);
+        let kid_refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+        if let Some(menu) = openros_model::find_menu(&cur_path)
+            && let Ok(v) = resolve_prefix(tok, menu.verbs)
+            && !kid_refs.contains(&tok)
+        {
+            verb = Some(v);
+            out.push_str(&format!("{MAGENTA_BOLD}{tok}{RESET}"));
+        } else if let Ok(seg) = resolve_prefix(tok, &kid_refs) {
+            path_parts.push(seg.to_string());
+            out.push_str(&format!("{CYAN_BOLD}{tok}{RESET}"));
+        } else if kids.iter().any(|k| k.starts_with(tok)) {
+            out.push_str(&format!("{CYAN_BOLD}{tok}{RESET}"));
+        } else if let Some(menu) = openros_model::find_menu(&cur_path)
+            && menu.verbs.iter().any(|v| v.starts_with(tok))
+        {
+            out.push_str(&format!("{MAGENTA_BOLD}{tok}{RESET}"));
+        } else {
+            out.push_str(&format!("{RED_BOLD}{tok}{RESET}"));
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct CompletionState {
+    context: Vec<String>,
+    interfaces: Vec<String>,
+}
+
+struct RosHelper {
+    state: Arc<Mutex<CompletionState>>,
+}
 
 impl Completer for RosHelper {
     type Candidate = Pair;
@@ -82,7 +916,11 @@ impl Completer for RosHelper {
         pos: usize,
         _ctx: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        let (start, items) = complete_line(&line[..pos]);
+        let (ctx, ifaces) = {
+            let g = self.state.lock().expect("completion state mutex poisoned");
+            (g.context.clone(), g.interfaces.clone())
+        };
+        let (start, items) = complete_line_with_context(&line[..pos], &ctx, &ifaces);
         let pairs = items
             .into_iter()
             .map(|s| Pair {
@@ -97,7 +935,74 @@ impl Completer for RosHelper {
 impl Hinter for RosHelper {
     type Hint = String;
 }
-impl Highlighter for RosHelper {}
+
+impl Highlighter for RosHelper {
+    fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+        let ctx = {
+            let g = self.state.lock().expect("completion state mutex poisoned");
+            g.context.clone()
+        };
+        Cow::Owned(highlight_routeros_line(line, &ctx))
+    }
+
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+        &'s self,
+        prompt: &'p str,
+        _default: bool,
+    ) -> Cow<'b, str> {
+        if let Some((head, tail)) = prompt.split_once("] ") {
+            let colored_tail = if tail.contains("<SAFE>") {
+                tail.replace("<SAFE>", &format!("{RED_BOLD}<SAFE>{RESET}"))
+            } else {
+                tail.to_string()
+            };
+            Cow::Owned(format!(
+                "{BRIGHT_WHITE}{head}]{RESET} {CYAN_BOLD}{colored_tail}{RESET}"
+            ))
+        } else {
+            Cow::Borrowed(prompt)
+        }
+    }
+
+    fn highlight_candidate<'c>(
+        &self,
+        candidate: &'c str,
+        _completion: CompletionType,
+    ) -> Cow<'c, str> {
+        if candidate.ends_with('=') {
+            Cow::Owned(format!("{GREEN}{candidate}{RESET}"))
+        } else if candidate.starts_with(':') || candidate.starts_with("/export") || candidate.starts_with("/import") || candidate.starts_with("/ping") || candidate.starts_with("/traceroute") {
+            Cow::Owned(format!("{YELLOW_BOLD}{candidate}{RESET}"))
+        } else if matches!(
+            candidate,
+            "print"
+                | "add"
+                | "set"
+                | "remove"
+                | "enable"
+                | "disable"
+                | "comment"
+                | "move"
+                | "find"
+                | "export"
+                | "run"
+                | "save"
+                | "load"
+                | "verify"
+                | "renew"
+                | "release"
+        ) {
+            Cow::Owned(format!("{MAGENTA_BOLD}{candidate}{RESET}"))
+        } else {
+            Cow::Owned(format!("{CYAN_BOLD}{candidate}{RESET}"))
+        }
+    }
+
+    fn highlight_char(&self, _line: &str, _pos: usize, _kind: CmdKind) -> bool {
+        true
+    }
+}
+
 impl Validator for RosHelper {}
 impl Helper for RosHelper {}
 
@@ -134,25 +1039,42 @@ impl ConditionalEventHandler for InlineHelpHandler {
 }
 
 pub fn run_interactive<B: SystemBackend>(engine: &mut Engine<B>, user: &str) -> io::Result<()> {
+    let ctx = engine.context().to_vec();
+    let mut session = LocalSession {
+        engine,
+        user: user.to_string(),
+        ctx,
+        vm: ScriptVm::new(),
+    };
+    run_interactive_session(&mut session)
+}
+
+pub fn run_interactive_session<S: CliSession>(session: &mut S) -> io::Result<()> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {
-        return run_interactive_io(engine, user, stdin.lock(), io::stdout());
+        return run_interactive_session_io(session, stdin.lock(), io::stdout());
     }
 
     let mut stdout = io::stdout();
+    write!(stdout, "{}", motd_banner(true))?;
     writeln!(
         stdout,
-        "OpenROS-Rust {} (Linux 7.3 LTS target)",
-        env!("CARGO_PKG_VERSION")
-    )?;
-    writeln!(
-        stdout,
-        "Backend: {} | Tab: complete, F1/?: help, Ctrl+X: Safe Mode, 'quit': exit.\n",
-        engine.backend().backend_name()
+        "{DIM}Backend: {} | Tab: complete, F1/?: help, Ctrl+X: Safe Mode, '!cmd': shell, 'quit': exit.{RESET}\n",
+        session.backend_label()
     )?;
 
-    let mut rl = Editor::new().map_err(io::Error::other)?;
-    rl.set_helper(Some(RosHelper));
+    let config = Config::builder()
+        .completion_type(CompletionType::List)
+        .edit_mode(EditMode::Emacs)
+        .build();
+    let mut rl = Editor::with_config(config).map_err(io::Error::other)?;
+    let comp_state = Arc::new(Mutex::new(CompletionState {
+        context: session.current_context(),
+        interfaces: session.interface_names(),
+    }));
+    rl.set_helper(Some(RosHelper {
+        state: Arc::clone(&comp_state),
+    }));
     rl.bind_sequence(
         KeyEvent::ctrl('x'),
         EventHandler::Conditional(Box::new(SafeModeToggleHandler)),
@@ -163,7 +1085,12 @@ pub fn run_interactive<B: SystemBackend>(engine: &mut Engine<B>, user: &str) -> 
     );
 
     loop {
-        let prompt = engine.prompt(user);
+        {
+            let mut g = comp_state.lock().expect("completion state mutex poisoned");
+            g.context = session.current_context();
+            g.interfaces = session.interface_names();
+        }
+        let prompt = session.prompt();
         match rl.readline(&prompt) {
             Ok(line) => {
                 let trimmed = line.trim();
@@ -171,27 +1098,27 @@ pub fn run_interactive<B: SystemBackend>(engine: &mut Engine<B>, user: &str) -> 
                     break;
                 }
                 if trimmed == "__TOGGLE_SAFE_MODE__" {
-                    let cmd = if engine.safe_mode_active() {
+                    let cmd = if session.safe_mode_active() {
                         "safe-mode release"
                     } else {
                         "safe-mode take"
                     };
-                    match engine.execute(cmd, user) {
-                        Ok(out) => write!(stdout, "{}", out.text)?,
-                        Err(err) => writeln!(stdout, "error: {err}")?,
+                    match session.execute_line(cmd) {
+                        Ok(text) => write!(stdout, "{text}")?,
+                        Err(err) => writeln!(stdout, "{RED_BOLD}error:{RESET} {err}")?,
                     }
                     continue;
                 }
                 if !trimmed.is_empty() {
                     let _ = rl.add_history_entry(trimmed);
                 }
-                match engine.execute(trimmed, user) {
-                    Ok(out) => {
-                        if !out.text.is_empty() {
-                            write!(stdout, "{}", out.text)?;
+                match session.execute_line(trimmed) {
+                    Ok(text) => {
+                        if !text.is_empty() {
+                            write!(stdout, "{text}")?;
                         }
                     }
-                    Err(err) => writeln!(stdout, "error: {err}")?,
+                    Err(err) => writeln!(stdout, "{RED_BOLD}error:{RESET} {err}")?,
                 }
             }
             Err(ReadlineError::Interrupted) => {
@@ -210,23 +1137,34 @@ pub fn run_interactive<B: SystemBackend>(engine: &mut Engine<B>, user: &str) -> 
 pub fn run_interactive_io<B: SystemBackend, R: BufRead, W: Write>(
     engine: &mut Engine<B>,
     user: &str,
+    reader: R,
+    writer: W,
+) -> io::Result<()> {
+    let ctx = engine.context().to_vec();
+    let mut session = LocalSession {
+        engine,
+        user: user.to_string(),
+        ctx,
+        vm: ScriptVm::new(),
+    };
+    run_interactive_session_io(&mut session, reader, writer)
+}
+
+pub fn run_interactive_session_io<S: CliSession, R: BufRead, W: Write>(
+    session: &mut S,
     mut reader: R,
     mut writer: W,
 ) -> io::Result<()> {
-    writeln!(
-        writer,
-        "OpenROS-Rust {} (Linux 7.3 LTS target)",
-        env!("CARGO_PKG_VERSION")
-    )?;
+    write!(writer, "{}", motd_banner(false))?;
     writeln!(
         writer,
         "Backend: {} | Type '?' for help, 'quit' to exit.\n",
-        engine.backend().backend_name()
+        session.backend_label()
     )?;
 
     let mut line = String::new();
     loop {
-        write!(writer, "{}", engine.prompt(user))?;
+        write!(writer, "{}", session.prompt())?;
         writer.flush()?;
 
         line.clear();
@@ -239,10 +1177,10 @@ pub fn run_interactive_io<B: SystemBackend, R: BufRead, W: Write>(
         if trimmed == "quit" || trimmed == "exit" {
             break;
         }
-        match engine.execute(trimmed, user) {
-            Ok(out) => {
-                if !out.text.is_empty() {
-                    write!(writer, "{}", out.text)?;
+        match session.execute_line(trimmed) {
+            Ok(text) => {
+                if !text.is_empty() {
+                    write!(writer, "{text}")?;
                 }
             }
             Err(err) => {
@@ -274,14 +1212,59 @@ mod tests {
     }
 
     #[test]
-    fn tab_completion_suggests_menus_and_verbs() {
-        let (start, menus) = complete_line("/ip/fi");
-        assert_eq!(start, 0);
-        assert!(menus.contains(&"/ip/firewall/filter".to_string()));
-        assert!(menus.contains(&"/ip/firewall/nat".to_string()));
+    fn tab_completion_supports_paths_context_verbs_params_values_and_colors() {
+        let ifaces = vec!["ether1".into(), "ether2".into()];
 
+        // Slash path segment completion (absolute & relative)
+        let (start, menus) = complete_line("/ip/fi");
+        assert_eq!(start, 4);
+        assert_eq!(menus, vec!["firewall".to_string()]);
+
+        let (rel_start, rel_menus) = complete_line("ip/ad");
+        assert_eq!(rel_start, 3);
+        assert_eq!(rel_menus, vec!["address".to_string()]);
+
+        let (start2, sub) = complete_line("/ip/firewall/");
+        assert_eq!(start2, 13);
+        assert!(sub.contains(&"filter".to_string()));
+        assert!(sub.contains(&"nat".to_string()));
+
+        // Verb completion after menu
         let (vstart, verbs) = complete_line("/ip/address a");
         assert_eq!(vstart, 12);
         assert_eq!(verbs, vec!["add".to_string()]);
+
+        // Context-aware verb completion inside /ip/address
+        let ctx = vec!["ip".into(), "address".into()];
+        let (cstart, cverbs) = complete_line_with_context("pr", &ctx, &ifaces);
+        assert_eq!(cstart, 0);
+        assert_eq!(cverbs, vec!["print".to_string()]);
+
+        // Parameter name completion & deduplication
+        let (pstart, params) = complete_line_with_context("add address=1.1.1.1/24 ", &ctx, &ifaces);
+        assert_eq!(pstart, 23);
+        assert!(params.contains(&"interface=".to_string()));
+        assert!(!params.contains(&"address=".to_string()));
+
+        // Live interface value completion
+        let (istart, vals) = complete_line_with_context("add interface=et", &ctx, &ifaces);
+        assert_eq!(istart, 14);
+        assert_eq!(vals, vec!["ether1".to_string(), "ether2".to_string()]);
+
+        // Firewall NAT chain/action value completion
+        let (_, chains) =
+            complete_line_with_context("/ip/firewall/nat add chain=s", &[], &ifaces);
+        assert_eq!(chains, vec!["srcnat".to_string()]);
+        let (_, actions) =
+            complete_line_with_context("/ip/firewall/nat add action=m", &[], &ifaces);
+        assert_eq!(actions, vec!["masquerade".to_string()]);
+
+        // Syntax highlighting applies ANSI colors to menus, verbs, params, and invalid tokens
+        let hi = highlight_routeros_line("/ip/address add interface=ether1", &[]);
+        assert!(hi.contains(CYAN_BOLD));
+        assert!(hi.contains(MAGENTA_BOLD));
+        assert!(hi.contains(GREEN));
+        let bad = highlight_routeros_line("/nonexistent", &[]);
+        assert!(bad.contains(RED_BOLD));
     }
 }

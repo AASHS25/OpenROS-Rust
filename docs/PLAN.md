@@ -19,7 +19,7 @@ flowchart LR
 
 | Fase | Fokus Utama | Status | Target Deliverable |
 |---|---|---|---|
-| **Fase 0** | Fondasi Workspace & MVP Core | **Selesai** | Workspace Cargo, `openros-model`, `openros-sys` (Mock), `openros-engine`, `openros-proto-rosapi`, `openros-cli`, `openrosd`, `image/kernel.config` |
+| **Fase 0** | Fondasi Workspace & MVP Core | **Selesai** | Workspace Cargo, `openros-model`, `openros-sys`, `openros-engine`, `openros-proto-rosapi`, `openros-cli`, `openrosd`, `image/kernel.config` |
 | **Fase 1** | Linux 7.3 LTS Native Backend & Firewall | **Selesai** | `LinuxBackend` via Netlink (`rtnetlink`), `nftables` translator, persistensi config `/rw/config`, DHCP client/server |
 | **Fase 2** | Data-Plane & Daemon L2/L3 | **Selesai** | `openros-daemons`: EoIP/EoIPv6 (TAP), RSTP/MSTP, MVRP, MNDP, Scheduler, DNS proxy |
 | **Fase 3** | Protokol Manajemen & UI | **Selesai** | WinBox 4 (`EC-SRP5` + `M2 TLV`), HTTPS REST API, WebFig UI, Auth/RBAC `/user` & TLS (`rustls`) |
@@ -37,7 +37,7 @@ flowchart LR
 
 - [x] Workspace Cargo dengan `#![forbid(unsafe_code)]` dan Rust Edition 2024.
 - [x] `crates/openros-model`: Tipe data RouterOS (`Value`, `Item`), registry menu inti, *unambiguous prefix resolution*.
-- [x] `crates/openros-sys`: Trait `SystemBackend` + `MockBackend` + `StateSnapshot`.
+- [x] `crates/openros-sys`: Trait `SystemBackend` + `LinuxBackend` + `StateSnapshot`.
 - [x] `crates/openros-engine`: Command engine, navigasi konteks, **Safe Mode** (`take`/`release`/`rollback`), dan `/export`.
 - [x] `crates/openros-proto-rosapi`: Codec & server RouterOS Binary API (TCP `8728`).
 - [x] `crates/openros-cli` & `bin/openrosd`: Multi-call binary (`cli`, `exec`, `rosapi`, `version`).
@@ -175,5 +175,5 @@ flowchart LR
 
 
 Reference
-- /Users/dionipe/Documents/projects/OpenROS
+- /home/dionipe/OpenROS
 

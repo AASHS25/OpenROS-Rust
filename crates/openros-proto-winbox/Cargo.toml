@@ -10,7 +10,10 @@ cbc = { workspace = true }
 hmac = { workspace = true }
 num-bigint = { workspace = true }
 openros-auth = { path = "../openros-auth" }
+openros-cli = { path = "../openros-cli" }
 openros-engine = { path = "../openros-engine" }
+openros-model = { path = "../openros-model" }
+openros-script = { path = "../openros-script" }
 openros-sys = { path = "../openros-sys" }
 sha1 = { workspace = true }
 sha2 = { workspace = true }

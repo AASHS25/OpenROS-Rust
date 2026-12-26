@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use openros_engine::Engine;
+use openros_engine::{CommandOutput, Engine};
 use openros_sys::SystemBackend;
 
 const MAX_STEPS: usize = 100_000;
@@ -300,6 +300,21 @@ impl ScriptVm {
             let msg = self.eval_expr(rest.trim(), locals, engine, actor)?;
             return Err(msg.as_str());
         }
+        if let Some(rest) = stmt.strip_prefix(":log ") {
+            let (level, msg_expr) = split_first_word(rest.trim());
+            let (topics, msg) = match level {
+                "info" | "warning" | "error" | "debug" => (
+                    format!("script,{level}"),
+                    self.eval_expr(msg_expr, locals, engine, actor)?.as_str(),
+                ),
+                _ => (
+                    "script,info".to_string(),
+                    self.eval_expr(rest.trim(), locals, engine, actor)?.as_str(),
+                ),
+            };
+            engine.record_log(&topics, msg);
+            return Ok(());
+        }
 
         // Regular RouterOS command line with `$var` and `[...]` interpolation
         let expanded = self.interpolate_command(stmt, locals, engine, actor)?;
@@ -520,6 +535,131 @@ pub fn import_rsc_transactional<B: SystemBackend>(
         engine.execute("safe-mode rollback", actor)?;
     }
     result
+}
+
+/// Execute a single interactive CLI line with full RouterOS scripting support:
+/// - Inline scripting (`:put`, `:local`, `:global`, `:set`, `:if`, `:for`, `:foreach`, `:while`, `:do`, `:log`)
+/// - `/import <file.rsc>` (loads from absolute path or engine's `/rw/files`)
+/// - `/system script run <name|index>`
+/// - All regular RouterOS menu commands in the given session context.
+pub fn execute_cli_line<B: SystemBackend>(
+    vm: &mut ScriptVm,
+    engine: &mut Engine<B>,
+    session_ctx: &mut Vec<String>,
+    line: &str,
+    actor: &str,
+) -> Result<CommandOutput, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(CommandOutput::empty());
+    }
+
+    // 1. Inline RouterOS scripting statements (`:put`, `:local`, `:for`, `:if`, `:log`, etc.)
+    if trimmed.starts_with(':') {
+        let prev_len = vm.output.len();
+        let saved_ctx = engine.context().to_vec();
+        engine.set_context(session_ctx.clone());
+        let res = vm.eval(trimmed, engine, actor);
+        *session_ctx = engine.context().to_vec();
+        engine.set_context(saved_ctx);
+        let all_lines = res?;
+        let new_lines = &all_lines[prev_len..];
+        let text = if new_lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", new_lines.join("\n"))
+        };
+        return Ok(CommandOutput::message(text));
+    }
+
+    // 2. `/import <file.rsc>` (or `import file-name=<file.rsc>`)
+    if let Some(rest) = trimmed
+        .strip_prefix("/import ")
+        .or_else(|| trimmed.strip_prefix("import "))
+    {
+        let mut file_arg = None;
+        let mut dry_run = false;
+        for tok in rest.split_whitespace() {
+            if tok == "dry-run=yes" || tok == "--dry-run" {
+                dry_run = true;
+            } else if let Some(v) = tok.strip_prefix("file-name=") {
+                file_arg = Some(v.trim_matches('"').to_string());
+            } else if file_arg.is_none() {
+                file_arg = Some(tok.trim_matches('"').to_string());
+            }
+        }
+        let raw_name = file_arg.ok_or("usage: /import <file.rsc> [dry-run=yes]")?;
+        let path = {
+            let p = std::path::PathBuf::from(&raw_name);
+            if p.is_absolute() && p.exists() {
+                p
+            } else {
+                engine.files_dir().join(&raw_name)
+            }
+        };
+        let source = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+        let saved_ctx = engine.context().to_vec();
+        engine.set_context(Vec::new());
+        let count = import_rsc_transactional(engine, &source, actor, dry_run);
+        engine.set_context(saved_ctx);
+        let n = count?;
+        return Ok(CommandOutput::message(format!(
+            "{} {n} lines from {raw_name}\n",
+            if dry_run { "Validated" } else { "Imported" }
+        )));
+    }
+
+    // 3. `/system script run <name|index>` (works from root or from `/system/script` context)
+    let normalized = trimmed.replace('/', " ");
+    let parts: Vec<&str> = normalized.split_whitespace().collect();
+    let script_target = if parts.len() >= 4
+        && parts[0] == "system"
+        && parts[1] == "script"
+        && parts[2] == "run"
+    {
+        Some(parts[3].trim_matches('"'))
+    } else if session_ctx.as_slice() == ["system", "script"]
+        && parts.len() >= 2
+        && parts[0] == "run"
+    {
+        Some(parts[1].trim_matches('"'))
+    } else {
+        None
+    };
+
+    if let Some(target) = script_target {
+        let scripts = engine.backend().list_generic("system/script");
+        let found = if let Ok(idx) = target.parse::<usize>() {
+            scripts.get(idx).cloned()
+        } else {
+            scripts
+                .into_iter()
+                .find(|s| {
+                    s.get("name").map(String::as_str) == Some(target)
+                        || s.get(".id").map(String::as_str) == Some(target)
+                })
+        };
+        let Some(rec) = found else {
+            return Err(format!("no such script '{target}'"));
+        };
+        let source = rec.get("source").cloned().unwrap_or_default();
+        let prev_len = vm.output.len();
+        let saved_ctx = engine.context().to_vec();
+        engine.set_context(Vec::new());
+        let res = vm.eval(&source, engine, actor);
+        engine.set_context(saved_ctx);
+        let all_lines = res?;
+        let new_lines = &all_lines[prev_len..];
+        let text = if new_lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", new_lines.join("\n"))
+        };
+        return Ok(CommandOutput::message(text));
+    }
+
+    engine.execute_in_context(session_ctx, trimmed, actor)
 }
 
 // ---- Parser helpers ----
@@ -857,5 +997,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hook_out, vec!["lease:10.20.0.50"]);
+    }
+
+    #[test]
+    fn interactive_cli_executes_inline_scripts_log_and_stored_scripts() {
+        let mut engine = Engine::new(MockBackend::new());
+        let mut vm = ScriptVm::new();
+        let mut ctx = Vec::new();
+
+        let out = execute_cli_line(&mut vm, &mut engine, &mut ctx, ":put (2 + 3 * 4)", "admin")
+            .unwrap();
+        assert_eq!(out.text.trim(), "14");
+
+        execute_cli_line(&mut vm, &mut engine, &mut ctx, ":log info \"hello-log\"", "admin")
+            .unwrap();
+        let log_out = execute_cli_line(&mut vm, &mut engine, &mut ctx, "/log print", "admin")
+            .unwrap();
+        assert!(log_out.text.contains("hello-log"));
+
+        execute_cli_line(
+            &mut vm,
+            &mut engine,
+            &mut ctx,
+            "/system script add name=greet source=\":put (\\\"hi-\\\" . [/system identity get name])\"",
+            "admin",
+        )
+        .unwrap();
+        let run_out = execute_cli_line(
+            &mut vm,
+            &mut engine,
+            &mut ctx,
+            "/system script run greet",
+            "admin",
+        )
+        .unwrap();
+        assert_eq!(run_out.text.trim(), "hi-OpenROS-Rust");
     }
 }

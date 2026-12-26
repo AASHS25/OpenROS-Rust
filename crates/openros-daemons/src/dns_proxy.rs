@@ -153,8 +153,9 @@ struct CacheEntry {
 }
 
 /// Stateful DNS resolver holding static records, adlist domains, TTL cache, and upstream servers.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DnsResolver {
+    pub allow_remote_requests: bool,
     pub static_a: BTreeMap<String, Ipv4Addr>,
     pub static_aaaa: BTreeMap<String, Ipv6Addr>,
     pub adlist: BTreeSet<String>,
@@ -162,7 +163,36 @@ pub struct DnsResolver {
     cache: BTreeMap<(String, u16), CacheEntry>,
 }
 
+impl Default for DnsResolver {
+    fn default() -> Self {
+        Self {
+            allow_remote_requests: true,
+            static_a: BTreeMap::new(),
+            static_aaaa: BTreeMap::new(),
+            adlist: BTreeSet::new(),
+            upstreams: Vec::new(),
+            cache: BTreeMap::new(),
+        }
+    }
+}
+
 impl DnsResolver {
+    /// Hot-reload DNS proxy settings from live router configuration without restarting the socket.
+    pub fn reconfigure(
+        &mut self,
+        allow_remote_requests: bool,
+        upstreams: Vec<SocketAddr>,
+        static_records: Vec<(String, IpAddr)>,
+    ) {
+        self.allow_remote_requests = allow_remote_requests;
+        self.upstreams = upstreams;
+        self.static_a.clear();
+        self.static_aaaa.clear();
+        self.cache.clear();
+        for (name, ip) in static_records {
+            self.add_static(&name, ip);
+        }
+    }
     pub fn add_static(&mut self, name: &str, ip: IpAddr) {
         let key = name.trim_end_matches('.').to_ascii_lowercase();
         match ip {
@@ -289,6 +319,14 @@ pub async fn serve_udp_on_socket(
     loop {
         let (n, peer) = sock.recv_from(&mut buf).await?;
         let query = &buf[..n];
+
+        let allowed = {
+            let guard = resolver.lock().expect("dns resolver mutex poisoned");
+            guard.allow_remote_requests || peer.ip().is_loopback()
+        };
+        if !allowed {
+            continue;
+        }
 
         let local_reply = {
             let mut guard = resolver.lock().expect("dns resolver mutex poisoned");

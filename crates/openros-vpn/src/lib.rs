@@ -94,6 +94,21 @@ pub fn generate_wireguard_keypair(seed_label: &str) -> (String, String) {
     )
 }
 
+/// Derive the Curve25519 WireGuard base64 public key from an existing base64 private key.
+pub fn derive_wireguard_public_key(private_key_b64: &str) -> Result<String, String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(private_key_b64.trim())
+        .map_err(|_| "invalid base64 WireGuard private-key".to_string())?;
+    let mut priv_bytes: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| "WireGuard private-key must decode to 32 bytes".to_string())?;
+    priv_bytes[0] &= 248;
+    priv_bytes[31] &= 127;
+    priv_bytes[31] |= 64;
+    let pub_bytes = x25519_scalar_base_mult(&priv_bytes);
+    Ok(base64::engine::general_purpose::STANDARD.encode(pub_bytes))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireGuardInterface {
     pub name: String,

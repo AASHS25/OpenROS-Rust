@@ -55,14 +55,20 @@ if [ ! -d "$KSRC" ]; then
     tar -xf "$TARBALL" -C "$CACHE"
 fi
 
-log "Configuring and compiling Linux ${KERNEL_VERSION} with image/kernel.config..."
-make -C "$KSRC" x86_64_defconfig
-(cd "$KSRC" && ./scripts/kconfig/merge_config.sh -m .config "$HERE/kernel.config")
-make -C "$KSRC" olddefconfig
-make -C "$KSRC" -j"$NPROC" bzImage
-
 VMLINUZ="$OUT/vmlinuz"
-cp "$KSRC/arch/x86/boot/bzImage" "$VMLINUZ"
+KCONF_STAMP="$KSRC/.openros-kconfig.sha256"
+KCONF_HASH="$(sha256sum "$HERE/kernel.config" | awk '{print $1}')"
+if [ -f "$VMLINUZ" ] && [ -f "$KCONF_STAMP" ] && [ "$(cat "$KCONF_STAMP")" = "$KCONF_HASH" ] && [ "${FORCE_KERNEL_REBUILD:-0}" != "1" ]; then
+    log "Reusing up-to-date Linux ${KERNEL_VERSION} kernel image ($VMLINUZ)"
+else
+    log "Configuring and compiling Linux ${KERNEL_VERSION} with image/kernel.config..."
+    make -C "$KSRC" x86_64_defconfig
+    (cd "$KSRC" && ./scripts/kconfig/merge_config.sh -m .config "$HERE/kernel.config")
+    make -C "$KSRC" olddefconfig
+    make -C "$KSRC" -j"$NPROC" bzImage
+    cp "$KSRC/arch/x86/boot/bzImage" "$VMLINUZ"
+    printf '%s\n' "$KCONF_HASH" > "$KCONF_STAMP"
+fi
 cp "$BIN" "$OUT/openrosd"
 
 log "Building minimal BusyBox initramfs..."
@@ -83,17 +89,231 @@ chmod +x "$INITRD_DIR/init"
 (cd "$INITRD_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz -9 --check=crc32 > "$OUT/initramfs.cpio.xz")
 
 log "Building minimal musl SquashFS rootfs..."
-mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,proc,sys,dev,run,rw,tmp}
+mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tmp,root}
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
-ln -sf busybox "$ROOTFS_DIR/bin/sh"
+for cmd in sh setsid cttyhack sleep stty clear hostname date ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk chmod rm cp mv tail head grep mkpasswd netstat reboot poweroff halt; do
+    ln -sf busybox "$ROOTFS_DIR/bin/$cmd"
+done
+
+bundle_bin_with_libs() {
+    local bin_path="$1"
+    local dst_path="$2"
+    cp -L "$bin_path" "$dst_path"
+    chmod +x "$dst_path"
+    for lib in $(ldd "$bin_path" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}'); do
+        if [ -f "$lib" ]; then
+            mkdir -p "$ROOTFS_DIR$(dirname "$lib")"
+            cp -L "$lib" "$ROOTFS_DIR$lib"
+        fi
+    done
+    if [ -f /lib64/ld-linux-x86-64.so.2 ]; then
+        mkdir -p "$ROOTFS_DIR/lib64"
+        cp -L /lib64/ld-linux-x86-64.so.2 "$ROOTFS_DIR/lib64/ld-linux-x86-64.so.2"
+    fi
+}
+
+# Bundle nftables (nft + required shared libraries) for live kernel firewall & NAT
+if command -v nft >/dev/null 2>&1; then
+    NFT_BIN="$(command -v nft)"
+    log "Bundling nftables (${NFT_BIN}) into SquashFS rootfs..."
+    bundle_bin_with_libs "$NFT_BIN" "$ROOTFS_DIR/sbin/nft"
+else
+    log "Warning: 'nft' not found on build host; firewall rules will remain config-only in ISO"
+fi
+
+# Bundle Dropbear SSH server (port 22)
+if command -v dropbear >/dev/null 2>&1; then
+    DROPBEAR_BIN="$(command -v dropbear)"
+    log "Bundling Dropbear SSH (${DROPBEAR_BIN}) into SquashFS rootfs..."
+    bundle_bin_with_libs "$DROPBEAR_BIN" "$ROOTFS_DIR/sbin/dropbear"
+    if command -v dropbearkey >/dev/null 2>&1; then
+        bundle_bin_with_libs "$(command -v dropbearkey)" "$ROOTFS_DIR/bin/dropbearkey"
+    fi
+else
+    log "Warning: 'dropbear' not found on build host; SSH port 22 will not be available"
+fi
+
+# Bundle iproute2 (ip + tc) for live WireGuard, VXLAN, Bonding, MACVLAN, VETH, and QoS qdiscs
+if command -v ip >/dev/null 2>&1; then
+    IP_BIN="$(command -v ip)"
+    log "Bundling iproute2 ip (${IP_BIN}) into SquashFS rootfs..."
+    bundle_bin_with_libs "$IP_BIN" "$ROOTFS_DIR/sbin/ip"
+    rm -f "$ROOTFS_DIR/bin/ip"
+    ln -sf /sbin/ip "$ROOTFS_DIR/bin/ip"
+fi
+if command -v tc >/dev/null 2>&1; then
+    TC_BIN="$(command -v tc)"
+    log "Bundling iproute2 tc (${TC_BIN}) into SquashFS rootfs..."
+    bundle_bin_with_libs "$TC_BIN" "$ROOTFS_DIR/sbin/tc"
+fi
+if command -v wg >/dev/null 2>&1; then
+    WG_BIN="$(command -v wg)"
+    log "Bundling wireguard-tools wg (${WG_BIN}) into SquashFS rootfs..."
+    bundle_bin_with_libs "$WG_BIN" "$ROOTFS_DIR/bin/wg"
+fi
+
+# Generate self-signed TLS certificate for WebFig HTTPS (port 443)
+if command -v openssl >/dev/null 2>&1; then
+    log "Generating self-signed TLS certificate for WebFig HTTPS (port 443)..."
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$ROOTFS_DIR/etc/openros/webfig.key" \
+        -out "$ROOTFS_DIR/etc/openros/webfig.crt" \
+        -days 3650 -subj "/CN=OpenROS-Rust" 2>/dev/null
+    chmod 600 "$ROOTFS_DIR/etc/openros/webfig.key"
+fi
+
+# Minimal /etc files for Dropbear SSH + BusyBox
+cat > "$ROOTFS_DIR/etc/passwd" <<'EOF'
+root::0:0:root:/root:/bin/sh
+admin::0:0:OpenROS Administrator:/root:/bin/openrosd-ssh-shell
+EOF
+cat > "$ROOTFS_DIR/etc/group" <<'EOF'
+root:x:0:
+EOF
+cat > "$ROOTFS_DIR/etc/shells" <<'EOF'
+/bin/sh
+/bin/openrosd-ssh-shell
+EOF
+cat > "$ROOTFS_DIR/etc/nsswitch.conf" <<'EOF'
+passwd: files
+group: files
+hosts: files dns
+EOF
+
+cat > "$ROOTFS_DIR/bin/openrosd-ssh-shell" <<'EOF'
+#!/bin/sh
+export PATH=/bin:/sbin
+export HOME=/root
+export TERM="${TERM:-xterm-256color}"
+export OPENROS_CONFIG=/rw/etc/openros/config.json
+export OPENROS_IPC_SOCKET=/run/openrosd.sock
+if [ "$1" = "-c" ] && [ -n "$2" ]; then
+    exec /bin/openrosd exec "$2"
+fi
+exec /bin/openrosd cli
+EOF
+chmod +x "$ROOTFS_DIR/bin/openrosd-ssh-shell"
+
+# BusyBox udhcpc hook script for /ip/dhcp-client
+cat > "$ROOTFS_DIR/sbin/openros-dhcp-hook" <<'EOF'
+#!/bin/sh
+CFG="/run/openros-dhcp-${interface}.cfg"
+STATE="/run/openros-dhcp-${interface}.state"
+ADD_DEFAULT_ROUTE=yes
+USE_PEER_DNS=yes
+[ -f "$CFG" ] && . "$CFG"
+
+case "$1" in
+    deconfig)
+        ip addr flush dev "$interface" 2>/dev/null || true
+        printf 'status=searching\naddress=\ngateway=\n' > "$STATE"
+        ;;
+    bound|renew)
+        MASK="${mask:-${subnet:-24}}"
+        ip link set "$interface" up 2>/dev/null || true
+        ip addr replace "${ip}/${MASK}" dev "$interface" 2>/dev/null || true
+        GW=""
+        if [ -n "$router" ]; then
+            GW="$(echo "$router" | awk '{print $1}')"
+            if [ "$ADD_DEFAULT_ROUTE" = "yes" ]; then
+                ip route replace default via "$GW" dev "$interface" metric 1 2>/dev/null || true
+            fi
+        fi
+        if [ "$USE_PEER_DNS" = "yes" ] && [ -n "$dns" ]; then
+            : > /etc/resolv.conf
+            for d in $dns; do
+                echo "nameserver $d" >> /etc/resolv.conf
+            done
+        fi
+        printf 'status=bound\naddress=%s/%s\ngateway=%s\n' "$ip" "$MASK" "$GW" > "$STATE"
+        ;;
+esac
+exit 0
+EOF
+chmod +x "$ROOTFS_DIR/sbin/openros-dhcp-hook"
+
 cat > "$ROOTFS_DIR/sbin/init" <<'EOF'
 #!/bin/sh
 export PATH=/bin:/sbin
+export HOME=/root
 export OPENROS_CONFIG=/rw/etc/openros/config.json
+export OPENROS_IPC_SOCKET=/run/openrosd.sock
+
+mkdir -p /dev/pts /rw/etc/openros /rw/etc/dropbear /rw/files
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+hostname OpenROS 2>/dev/null || true
+ip link set lo up 2>/dev/null || true
+
 echo "Booting OpenROS-Rust (Linux 7.3 LTS)..."
-exec /bin/openrosd cli
+/bin/openrosd boot-init || true
+
+# Start Dropbear SSH server (TCP 22)
+if [ -x /sbin/dropbear ]; then
+    (
+        while true; do
+            /sbin/dropbear -F -E -R -B -p 22 >/run/openros-ssh.log 2>&1 || true
+            sleep 2
+        done
+    ) &
+fi
+
+# Start unified OpenROS runtime daemon:
+# - Local CLI IPC (/run/openrosd.sock)
+# - WinBox (TCP 8291)
+# - WebFig & REST API (TCP 80)
+# - RouterOS Binary API (TCP 8728)
+# - MNDP Neighbor Discovery (UDP 5678)
+# - DNS Caching Proxy (UDP 53)
+# - Native DHCPv4 Server (UDP 67)
+(
+    export OPENROS_ALLOW_INSECURE_LAN=1
+    while true; do
+        /bin/openrosd serve --socket /run/openrosd.sock >/run/openrosd.log 2>&1 || true
+        sleep 2
+    done
+) &
+
+# Wait briefly for unified daemon IPC socket before launching interactive consoles
+i=0
+while [ ! -S /run/openrosd.sock ] && [ "$i" -lt 8 ]; do
+    sleep 1 2>/dev/null || true
+    i=$((i + 1))
+    [ -S /run/openrosd.sock ] && break
+done
+
+spawn_cli() {
+    tty_dev="$1"
+    term_type="$2"
+    (
+        export TERM="$term_type"
+        while true; do
+            setsid -c /bin/openrosd cli <"$tty_dev" >"$tty_dev" 2>&1 || true
+            sleep 1
+        done
+    ) &
+}
+
+if [ -c /dev/tty1 ]; then
+    spawn_cli /dev/tty1 linux
+fi
+if [ -c /dev/ttyS0 ] && stty -F /dev/ttyS0 >/dev/null 2>&1; then
+    spawn_cli /dev/ttyS0 vt100
+fi
+
+# Fallback if neither tty1 nor ttyS0 was available
+if [ ! -c /dev/tty1 ] && { [ ! -c /dev/ttyS0 ] || ! stty -F /dev/ttyS0 >/dev/null 2>&1; }; then
+    while true; do
+        /bin/openrosd cli || true
+        sleep 1
+    done
+fi
+
+# Keep PID 1 alive forever and reap children
+while true; do
+    wait || sleep 5
+done
 EOF
 chmod +x "$ROOTFS_DIR/sbin/init"
 
@@ -114,10 +334,15 @@ cp "$ISOLINUX_BIN" "$LDLINUX_C32" "$ISO_DIR/boot/isolinux/"
 
 XORRISO_EFI_ARGS=()
 if command -v grub-mkstandalone >/dev/null 2>&1 && command -v mkfs.vfat >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1; then
-    grub-mkstandalone -O x86_64-efi -o "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" \
+    grub-mkstandalone -O x86_64-efi \
+        --locales="" --themes="" --fonts="" \
+        -o "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" \
         "boot/grub/grub.cfg=$HERE/grub.cfg"
-    truncate -s 4M "$ISO_DIR/boot/efiboot.img"
-    mkfs.vfat -F 12 -n OPENROSEFI "$ISO_DIR/boot/efiboot.img" >/dev/null
+    EFI_BYTES="$(stat -c%s "$ISO_DIR/EFI/BOOT/BOOTX64.EFI")"
+    EFI_MB=$(( (EFI_BYTES / 1048576) + 4 ))
+    [ "$EFI_MB" -lt 8 ] && EFI_MB=8
+    truncate -s "${EFI_MB}M" "$ISO_DIR/boot/efiboot.img"
+    mkfs.vfat -n OPENROSEFI "$ISO_DIR/boot/efiboot.img" >/dev/null
     mmd -i "$ISO_DIR/boot/efiboot.img" ::/EFI ::/EFI/BOOT
     mcopy -i "$ISO_DIR/boot/efiboot.img" "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
     XORRISO_EFI_ARGS=(-eltorito-alt-boot -e boot/efiboot.img -no-emul-boot -isohybrid-gpt-basdat)

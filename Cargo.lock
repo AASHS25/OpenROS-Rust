@@ -531,6 +531,7 @@ version = "0.1.0"
 dependencies = [
  "openros-engine",
  "openros-model",
+ "openros-script",
  "openros-sys",
  "rustyline",
 ]
@@ -553,10 +554,15 @@ dependencies = [
 name = "openros-engine"
 version = "0.1.0"
 dependencies = [
+ "openros-auth",
+ "openros-backup",
+ "openros-daemons",
  "openros-firewall",
  "openros-model",
+ "openros-qos",
  "openros-store",
  "openros-sys",
+ "openros-vpn",
 ]
 
 [[package]]
@@ -610,7 +616,10 @@ dependencies = [
  "hmac",
  "num-bigint",
  "openros-auth",
+ "openros-cli",
  "openros-engine",
+ "openros-model",
+ "openros-script",
  "openros-sys",
  "sha1",
  "sha2",
@@ -682,12 +691,15 @@ dependencies = [
  "openros-daemons",
  "openros-engine",
  "openros-firewall",
+ "openros-model",
  "openros-proto-rest",
  "openros-proto-rosapi",
  "openros-proto-winbox",
  "openros-script",
  "openros-store",
  "openros-sys",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

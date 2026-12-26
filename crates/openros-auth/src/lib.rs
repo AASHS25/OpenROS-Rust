@@ -307,6 +307,63 @@ impl AuthStore {
         Ok(())
     }
 
+    pub fn remove_user(&mut self, name: &str) -> Result<(), String> {
+        self.users
+            .remove(name)
+            .ok_or_else(|| format!("unknown user '{name}'"))?;
+        Ok(())
+    }
+
+    /// Rebuild groups and users atomically from `/user/group` and `/user` table rows.
+    pub fn sync_from_tables(
+        &mut self,
+        group_rows: &[BTreeMap<String, String>],
+        user_rows: &[BTreeMap<String, String>],
+    ) {
+        let mut fresh = Self::with_admin_password("");
+        for g in group_rows {
+            if let Some(name) = g.get("name")
+                && !name.trim().is_empty()
+            {
+                let mut policies = BTreeSet::new();
+                if let Some(p_raw) = g.get("policy") {
+                    for tok in p_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Ok(pol) = Policy::parse(tok) {
+                            policies.insert(pol);
+                        }
+                    }
+                }
+                if !policies.is_empty() {
+                    let _ = fresh.add_group(UserGroup {
+                        name: name.clone(),
+                        policies,
+                        comment: g.get("comment").cloned().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        if !user_rows.is_empty() {
+            fresh.users.clear();
+            for u in user_rows {
+                let Some(name) = u.get("name") else {
+                    continue;
+                };
+                let group = u
+                    .get("group")
+                    .map(String::as_str)
+                    .unwrap_or("read");
+                let password = u.get("password").map(String::as_str).unwrap_or("");
+                let comment = u.get("comment").map(String::as_str).unwrap_or("");
+                let disabled = u.get("disabled").map(String::as_str) == Some("yes");
+                if fresh.add_user(name, group, password, comment).is_ok() && disabled {
+                    let _ = fresh.set_user_disabled(name, true);
+                }
+            }
+        }
+        self.groups = fresh.groups;
+        self.users = fresh.users;
+    }
+
     /// Authenticate `username` + `password` and enforce `required_policy`.
     /// Note: `root` is accepted as an alias for `admin` (matching OpenROS).
     pub fn authenticate(

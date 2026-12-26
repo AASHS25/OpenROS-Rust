@@ -157,7 +157,7 @@ pub fn render_dnsmasq_config(state: &StateSnapshot) -> String {
 
 #[cfg(target_os = "linux")]
 pub mod native {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::path::Path;
@@ -165,21 +165,174 @@ pub mod native {
 
     use futures::TryStreamExt;
     use netlink_packet_route::address::AddressAttribute;
-    use netlink_packet_route::link::{LinkAttribute, LinkFlag};
+    use netlink_packet_route::link::{
+        InfoData, InfoKind, InfoVrf, LinkAttribute, LinkFlag, LinkInfo,
+    };
     use netlink_packet_route::neighbour::{NeighbourAttribute, NeighbourState};
-    use netlink_packet_route::route::{RouteAddress, RouteAttribute};
+    use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteProtocol};
     use rtnetlink::{Handle, IpVersion, new_connection};
     use tokio::runtime::Runtime;
 
     use crate::{
-        AddressListRecord, ArpRecord, DhcpClientRecord, DhcpLeaseRecord, DhcpNetworkRecord,
-        DhcpServerRecord, DnsSettings, DnsStaticRecord, FirewallRuleRecord,
-        InterfaceListMemberRecord, InterfaceListRecord, InterfaceRecord, IpAddressRecord,
-        IpPoolRecord, Ipv6AddressRecord, Ipv6RouteRecord, MockBackend, ResourceSnapshot,
-        RouteRecord, StateSnapshot, SystemBackend, VrfRecord,
+        AddressListRecord, ArpRecord, BridgePortRecord, BridgeRecord, DhcpClientRecord,
+        DhcpLeaseRecord, DhcpNetworkRecord, DhcpServerRecord, DnsSettings, DnsStaticRecord,
+        FirewallRuleRecord, InterfaceListMemberRecord, InterfaceListRecord, InterfaceRecord,
+        IpAddressRecord, IpPoolRecord, Ipv6AddressRecord, Ipv6RouteRecord, MockBackend,
+        ResourceSnapshot, RouteRecord, StateSnapshot, SystemBackend, VlanRecord, VrfRecord,
+        compute_ipv4_network,
     };
 
-    use super::{parse_proc_meminfo, parse_proc_uptime};
+    use super::{deterministic_port_names, parse_proc_meminfo, parse_proc_uptime};
+
+    fn is_kernel_ether_name(name: &str) -> bool {
+        if let Some(rest) = name.strip_prefix("eth") {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+        } else {
+            name.starts_with("eno")
+                || name.starts_with("ens")
+                || name.starts_with("enp")
+                || name.starts_with("enx")
+        }
+    }
+
+    fn parse_mac_bytes(mac: &str) -> Option<Vec<u8>> {
+        let parts: Vec<&str> = mac.split(':').collect();
+        if parts.len() != 6 {
+            return None;
+        }
+        parts
+            .into_iter()
+            .map(|p| u8::from_str_radix(p, 16).ok())
+            .collect()
+    }
+
+    /// Perform early boot router initialization matching original OpenROS `rc.boot` & `openros_ports.py`:
+    /// - Enable router kernel sysctls (`promote_secondaries`, `keep_addr_on_down`, IPv4/IPv6 forwarding)
+    /// - Deterministically rename physical Ethernet ports (`eth0`/`ens3` -> `ether1`, `ether2`, ...)
+    /// - Bring physical Ethernet ports and loopback UP so interfaces are immediately usable.
+    pub fn boot_init() -> Result<Vec<(String, String)>, String> {
+        let sysctls = [
+            ("/proc/sys/net/ipv4/conf/all/promote_secondaries", "1\n"),
+            ("/proc/sys/net/ipv6/conf/all/keep_addr_on_down", "1\n"),
+            ("/proc/sys/net/ipv4/ip_forward", "1\n"),
+            ("/proc/sys/net/ipv6/conf/all/forwarding", "1\n"),
+        ];
+        for (path, val) in sysctls {
+            if Path::new(path).exists() {
+                let _ = fs::write(path, val);
+            }
+        }
+
+        let mut raw_ports: Vec<(String, String, u32)> = Vec::new();
+        if let Ok(entries) = fs::read_dir("/sys/class/net") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == "lo" || !path.join("device").exists() {
+                    continue;
+                }
+                if path.join("phy80211").exists() || path.join("wireless").exists() {
+                    continue;
+                }
+                let link_type = fs::read_to_string(path.join("type")).unwrap_or_default();
+                if link_type.trim() != "1" {
+                    continue;
+                }
+                let bus_path = fs::canonicalize(path.join("device"))
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| name.clone());
+                let dev_port = fs::read_to_string(path.join("dev_port"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| "0".to_string());
+                let ifindex: u32 = fs::read_to_string(path.join("ifindex"))
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                raw_ports.push((name, format!("{bus_path}#{dev_port}"), ifindex));
+            }
+        }
+
+        let mapping = deterministic_port_names(&raw_ports);
+        let rt = Runtime::new().map_err(|e| format!("failed to start tokio runtime: {e}"))?;
+        let handle = rt.block_on(async {
+            let (conn, handle, _) =
+                new_connection().map_err(|e| format!("rtnetlink connection failed: {e}"))?;
+            tokio::spawn(conn);
+            Ok::<Handle, String>(handle)
+        })?;
+
+        let mut renamed = Vec::new();
+        rt.block_on(async {
+            // Bring loopback up
+            if let Ok(Some(lo)) = handle
+                .link()
+                .get()
+                .match_name("lo".to_string())
+                .execute()
+                .try_next()
+                .await
+            {
+                let _ = handle.link().set(lo.header.index).up().execute().await;
+            }
+
+            // Two-phase rename to avoid collisions when renaming eth0 -> ether1, etc.
+            let mut pending: Vec<(u32, String, String)> = Vec::new();
+            for (old_name, new_name) in &mapping {
+                if old_name == new_name || !is_kernel_ether_name(old_name) {
+                    // Already named (e.g. ether1) or custom name: just ensure it is UP.
+                    if let Ok(Some(msg)) = handle
+                        .link()
+                        .get()
+                        .match_name(old_name.clone())
+                        .execute()
+                        .try_next()
+                        .await
+                    {
+                        let _ = handle.link().set(msg.header.index).up().execute().await;
+                    }
+                    continue;
+                }
+                if let Ok(Some(msg)) = handle
+                    .link()
+                    .get()
+                    .match_name(old_name.clone())
+                    .execute()
+                    .try_next()
+                    .await
+                {
+                    let idx = msg.header.index;
+                    let tmp_name = format!("_orport{idx}");
+                    let _ = handle.link().set(idx).down().execute().await;
+                    if handle
+                        .link()
+                        .set(idx)
+                        .name(tmp_name.clone())
+                        .execute()
+                        .await
+                        .is_ok()
+                    {
+                        pending.push((idx, old_name.clone(), new_name.clone()));
+                    }
+                }
+            }
+
+            for (idx, old_name, new_name) in pending {
+                if handle
+                    .link()
+                    .set(idx)
+                    .name(new_name.clone())
+                    .execute()
+                    .await
+                    .is_ok()
+                {
+                    let _ = handle.link().set(idx).up().execute().await;
+                    renamed.push((old_name, new_name));
+                }
+            }
+        });
+
+        Ok(renamed)
+    }
 
     /// Native Linux 7.3 LTS backend using `rtnetlink`, `/proc`, and `/sys`.
     pub struct LinuxBackend {
@@ -202,17 +355,59 @@ pub mod native {
             let mut shadow = MockBackend::new();
             if let Ok(hostname) = fs::read_to_string("/proc/sys/kernel/hostname") {
                 let trimmed = hostname.trim();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && trimmed != "(none)" {
                     let _ = shadow.set_identity(trimmed.to_string());
                 }
             }
-            Ok(Self { rt, handle, shadow })
+            let backend = Self { rt, handle, shadow };
+            Ok(backend)
+        }
+
+        /// Safely run a Netlink future whether called from sync CLI or inside an outer Tokio server
+        /// (such as WinBox, ROSAPI, or REST).
+        fn run_nl<F>(&self, fut: F) -> F::Output
+        where
+            F: std::future::Future + Send,
+            F::Output: Send,
+        {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                std::thread::scope(|s| s.spawn(|| self.rt.block_on(fut)).join().unwrap())
+            } else {
+                self.rt.block_on(fut)
+            }
+        }
+
+        fn ifindex_map(&self) -> BTreeMap<u32, String> {
+            let handle = self.handle.clone();
+            self.run_nl(async move {
+                let mut links = handle.link().get().execute();
+                let mut map = BTreeMap::new();
+                while let Ok(Some(msg)) = links.try_next().await {
+                    for attr in msg.attributes {
+                        if let LinkAttribute::IfName(n) = attr {
+                            map.insert(msg.header.index, n);
+                        }
+                    }
+                }
+                map
+            })
         }
 
         fn find_ifindex(&self, name: &str) -> Result<u32, String> {
+            // Allow selecting interface by numeric list index too (e.g. "0" -> ether1)
+            let resolved_name = if let Ok(idx) = name.parse::<usize>() {
+                let ifaces = self.list_interfaces();
+                ifaces
+                    .get(idx)
+                    .map(|i| i.name.clone())
+                    .ok_or_else(|| format!("interface index {idx} out of range"))?
+            } else {
+                name.to_string()
+            };
+
             let handle = self.handle.clone();
-            let target = name.to_string();
-            self.rt.block_on(async move {
+            let target = resolved_name.clone();
+            self.run_nl(async move {
                 let mut links = handle.link().get().match_name(target.clone()).execute();
                 if let Some(msg) = links
                     .try_next()
@@ -226,9 +421,21 @@ pub mod native {
             })
         }
 
+        fn resolve_interface_name(&self, name_or_idx: &str) -> Result<String, String> {
+            if let Ok(idx) = name_or_idx.parse::<usize>() {
+                let ifaces = self.list_interfaces();
+                ifaces
+                    .get(idx)
+                    .map(|i| i.name.clone())
+                    .ok_or_else(|| format!("interface index {idx} out of range"))
+            } else {
+                Ok(name_or_idx.to_string())
+            }
+        }
+
         fn kernel_interfaces(&self) -> Result<Vec<InterfaceRecord>, String> {
             let handle = self.handle.clone();
-            self.rt.block_on(async move {
+            self.run_nl(async move {
                 let mut links = handle.link().get().execute();
                 let mut out = Vec::new();
                 while let Some(msg) = links
@@ -239,6 +446,7 @@ pub mod native {
                     let mut name = String::new();
                     let mut mtu = 1500u32;
                     let mut mac = String::from("00:00:00:00:00:00");
+                    let mut kind = String::from("ether");
                     for attr in &msg.attributes {
                         match attr {
                             LinkAttribute::IfName(n) => name = n.clone(),
@@ -248,6 +456,25 @@ pub mod native {
                                     "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                                     bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
                                 );
+                            }
+                            LinkAttribute::LinkInfo(infos) => {
+                                for info in infos {
+                                    if let LinkInfo::Kind(k) = info {
+                                        kind = match k {
+                                            InfoKind::Bridge => "bridge".into(),
+                                            InfoKind::Vlan => "vlan".into(),
+                                            InfoKind::Vrf => "vrf".into(),
+                                            InfoKind::Wireguard => "wireguard".into(),
+                                            InfoKind::Vxlan => "vxlan".into(),
+                                            InfoKind::Bond => "bonding".into(),
+                                            InfoKind::MacVlan => "macvlan".into(),
+                                            InfoKind::Dummy => "dummy".into(),
+                                            InfoKind::Veth => "veth".into(),
+                                            InfoKind::Tun => "tun".into(),
+                                            _ => "ether".into(),
+                                        };
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -259,7 +486,7 @@ pub mod native {
                     let running = msg.header.flags.contains(&LinkFlag::Running);
                     out.push(InterfaceRecord {
                         name,
-                        kind: "ether".into(),
+                        kind,
                         mtu,
                         mac,
                         running,
@@ -270,23 +497,300 @@ pub mod native {
             })
         }
 
-        fn kernel_arp(&self) -> Result<Vec<ArpRecord>, String> {
+        fn kernel_ipv4_addresses(&self) -> Result<Vec<(String, String, Option<String>)>, String> {
+            let ifaces = self.ifindex_map();
             let handle = self.handle.clone();
-            let ifaces: BTreeMap<u32, String> = self.rt.block_on(async {
-                let mut links = handle.link().get().execute();
-                let mut map = BTreeMap::new();
-                while let Ok(Some(msg)) = links.try_next().await {
-                    for attr in msg.attributes {
-                        if let LinkAttribute::IfName(n) = attr {
-                            map.insert(msg.header.index, n);
+            self.run_nl(async move {
+                let mut addrs = handle.address().get().execute();
+                let mut out = Vec::new();
+                while let Some(msg) = addrs
+                    .try_next()
+                    .await
+                    .map_err(|e| format!("netlink address list failed: {e}"))?
+                {
+                    let Some(iface) = ifaces.get(&msg.header.index) else {
+                        continue;
+                    };
+                    if iface == "lo" {
+                        continue;
+                    }
+                    let mut local_v4: Option<Ipv4Addr> = None;
+                    let mut peer_v4: Option<Ipv4Addr> = None;
+                    for attr in &msg.attributes {
+                        match attr {
+                            AddressAttribute::Local(IpAddr::V4(ip)) => local_v4 = Some(*ip),
+                            AddressAttribute::Address(IpAddr::V4(ip)) => peer_v4 = Some(*ip),
+                            _ => {}
+                        }
+                    }
+                    let Some(ip) = local_v4.or(peer_v4) else {
+                        continue;
+                    };
+                    if ip.is_loopback() {
+                        continue;
+                    }
+                    let cidr = format!("{ip}/{}", msg.header.prefix_len);
+                    let peer = match (local_v4, peer_v4) {
+                        (Some(l), Some(p)) if msg.header.prefix_len == 32 && l != p => {
+                            Some(p.to_string())
+                        }
+                        _ => None,
+                    };
+                    out.push((iface.clone(), cidr, peer));
+                }
+                Ok(out)
+            })
+        }
+
+        fn kernel_ipv6_addresses(&self) -> Result<Vec<(String, String)>, String> {
+            let ifaces = self.ifindex_map();
+            let handle = self.handle.clone();
+            self.run_nl(async move {
+                let mut addrs = handle.address().get().execute();
+                let mut out = Vec::new();
+                while let Some(msg) = addrs
+                    .try_next()
+                    .await
+                    .map_err(|e| format!("netlink IPv6 address list failed: {e}"))?
+                {
+                    let Some(iface) = ifaces.get(&msg.header.index) else {
+                        continue;
+                    };
+                    if iface == "lo" {
+                        continue;
+                    }
+                    for attr in &msg.attributes {
+                        if let AddressAttribute::Address(IpAddr::V6(ip6)) = attr {
+                            if ip6.is_loopback() {
+                                continue;
+                            }
+                            out.push((iface.clone(), format!("{ip6}/{}", msg.header.prefix_len)));
+                            break;
                         }
                     }
                 }
-                map
-            });
+                Ok(out)
+            })
+        }
 
+        fn kernel_ipv4_routes(&self) -> Result<Vec<RouteRecord>, String> {
+            let ifaces = self.ifindex_map();
             let handle = self.handle.clone();
-            self.rt.block_on(async move {
+            self.run_nl(async move {
+                let mut routes = handle.route().get(IpVersion::V4).execute();
+                let mut out = Vec::new();
+                let mut idx = 1u64;
+                while let Some(msg) = routes
+                    .try_next()
+                    .await
+                    .map_err(|e| format!("netlink route list failed: {e}"))?
+                {
+                    // Main routing table only (254)
+                    if msg.header.table != 254 {
+                        continue;
+                    }
+                    let mut dst_ip = Ipv4Addr::UNSPECIFIED;
+                    let mut gateway = String::new();
+                    let mut oif_name = String::new();
+                    let mut priority: u32 = 1;
+                    for attr in &msg.attributes {
+                        match attr {
+                            RouteAttribute::Destination(RouteAddress::Inet(ip)) => dst_ip = *ip,
+                            RouteAttribute::Gateway(RouteAddress::Inet(gw)) => {
+                                gateway = gw.to_string()
+                            }
+                            RouteAttribute::Oif(idx) => {
+                                if let Some(n) = ifaces.get(idx) {
+                                    oif_name = n.clone();
+                                }
+                            }
+                            RouteAttribute::Priority(p) => priority = *p,
+                            _ => {}
+                        }
+                    }
+                    if oif_name == "lo" {
+                        continue;
+                    }
+                    let dst = format!("{dst_ip}/{}", msg.header.destination_prefix_length);
+                    let dynamic = msg.header.protocol == RouteProtocol::Kernel
+                        || msg.header.protocol == RouteProtocol::Dhcp;
+                    if gateway.is_empty() && !oif_name.is_empty() {
+                        gateway = oif_name.clone();
+                    }
+                    out.push(RouteRecord {
+                        id: format!("*K{idx:X}"),
+                        dst_address: dst,
+                        gateway,
+                        interface: oif_name,
+                        distance: priority.min(255) as u8,
+                        blackhole: false,
+                        dynamic,
+                        disabled: false,
+                        comment: String::new(),
+                    });
+                    idx += 1;
+                }
+                Ok(out)
+            })
+        }
+
+        fn add_kernel_ipv4(
+            &self,
+            interface: &str,
+            cidr: &str,
+            peer: Option<&str>,
+        ) -> Result<(), String> {
+            let (IpAddr::V4(ip), prefix) = openros_model::Value::parse_cidr(cidr)
+                .ok_or_else(|| format!("invalid IPv4 CIDR address '{cidr}'"))?
+            else {
+                return Err(format!("expected IPv4 CIDR address, got '{cidr}'"));
+            };
+            let index = self.find_ifindex(interface)?;
+            let peer_ip = if prefix == 32 {
+                peer.and_then(|p| Ipv4Addr::from_str(p).ok())
+            } else {
+                None
+            };
+            let handle = self.handle.clone();
+            self.run_nl(async move {
+                let mut req = handle.address().add(index, IpAddr::V4(ip), prefix).replace();
+                if let Some(p) = peer_ip
+                    && p != ip
+                {
+                    req.message_mut()
+                        .attributes
+                        .retain(|a| !matches!(a, AddressAttribute::Address(_) | AddressAttribute::Local(_)));
+                    req.message_mut()
+                        .attributes
+                        .push(AddressAttribute::Local(IpAddr::V4(ip)));
+                    req.message_mut()
+                        .attributes
+                        .push(AddressAttribute::Address(IpAddr::V4(p)));
+                }
+                req.execute()
+                    .await
+                    .map_err(|e| format!("netlink address add failed: {e}"))?;
+                // Ensure the interface is up so the address is active (RouterOS behavior)
+                let _ = handle.link().set(index).up().execute().await;
+                Ok::<(), String>(())
+            })
+        }
+
+        fn del_kernel_ip(&self, interface: &str, cidr: &str) -> Result<(), String> {
+            let Some((ip, prefix)) = openros_model::Value::parse_cidr(cidr) else {
+                return Ok(());
+            };
+            let Ok(ifindex) = self.find_ifindex(interface) else {
+                return Ok(());
+            };
+            let handle = self.handle.clone();
+            self.run_nl(async move {
+                let mut addrs = handle
+                    .address()
+                    .get()
+                    .set_link_index_filter(ifindex)
+                    .execute();
+                while let Ok(Some(msg)) = addrs.try_next().await {
+                    let matches = msg.header.prefix_len == prefix
+                        && msg.attributes.iter().any(|a| {
+                            matches!(a, AddressAttribute::Local(a) | AddressAttribute::Address(a) if *a == ip)
+                        });
+                    if matches {
+                        let _ = handle.address().del(msg).execute().await;
+                        break;
+                    }
+                }
+                Ok(())
+            })
+        }
+
+        fn add_kernel_route_v4(
+            &self,
+            dst: &str,
+            gateway: &str,
+            distance: u8,
+        ) -> Result<(), String> {
+            let (IpAddr::V4(dst_ip), prefix) = openros_model::Value::parse_cidr(dst)
+                .ok_or_else(|| format!("invalid IPv4 dst-address '{dst}'"))?
+            else {
+                return Err(format!("expected IPv4 dst-address, got '{dst}'"));
+            };
+            let handle = self.handle.clone();
+            if let Ok(gw_ip) = Ipv4Addr::from_str(gateway) {
+                self.run_nl(async move {
+                    let mut req = handle
+                        .route()
+                        .add()
+                        .v4()
+                        .destination_prefix(dst_ip, prefix)
+                        .gateway(gw_ip)
+                        .replace();
+                    if distance > 0 {
+                        req.message_mut()
+                            .attributes
+                            .push(RouteAttribute::Priority(distance as u32));
+                    }
+                    req.execute()
+                        .await
+                        .map_err(|e| format!("netlink route add failed: {e}"))
+                })
+            } else {
+                // Allow interface gateway (e.g. gateway=ether1)
+                let oif = self.find_ifindex(gateway)?;
+                self.run_nl(async move {
+                    let mut req = handle
+                        .route()
+                        .add()
+                        .v4()
+                        .destination_prefix(dst_ip, prefix)
+                        .output_interface(oif)
+                        .replace();
+                    if distance > 0 {
+                        req.message_mut()
+                            .attributes
+                            .push(RouteAttribute::Priority(distance as u32));
+                    }
+                    req.execute()
+                        .await
+                        .map_err(|e| format!("netlink route add failed: {e}"))
+                })
+            }
+        }
+
+        fn del_kernel_route_v4(&self, dst: &str, gateway: &str) {
+            let Some((IpAddr::V4(dst_ip), prefix)) = openros_model::Value::parse_cidr(dst) else {
+                return;
+            };
+            let gw_ip = Ipv4Addr::from_str(gateway).ok();
+            let handle = self.handle.clone();
+            let _ = self.run_nl(async move {
+                let mut routes = handle.route().get(IpVersion::V4).execute();
+                while let Ok(Some(msg)) = routes.try_next().await {
+                    if msg.header.table != 254 || msg.header.destination_prefix_length != prefix {
+                        continue;
+                    }
+                    let dst_match = prefix == 0
+                        || msg.attributes.iter().any(|a| {
+                            matches!(a, RouteAttribute::Destination(RouteAddress::Inet(ip)) if *ip == dst_ip)
+                        });
+                    let gw_match = match gw_ip {
+                        Some(gw) => msg.attributes.iter().any(|a| {
+                            matches!(a, RouteAttribute::Gateway(RouteAddress::Inet(g)) if *g == gw)
+                        }),
+                        None => true,
+                    };
+                    if dst_match && gw_match {
+                        let _ = handle.route().del(msg).execute().await;
+                        break;
+                    }
+                }
+            });
+        }
+
+        fn kernel_arp(&self) -> Result<Vec<ArpRecord>, String> {
+            let ifaces = self.ifindex_map();
+            let handle = self.handle.clone();
+            self.run_nl(async move {
                 let mut neighs = handle
                     .neighbours()
                     .get()
@@ -304,7 +808,15 @@ pub mod native {
                     for attr in &msg.attributes {
                         match attr {
                             NeighbourAttribute::Destination(addr) => {
-                                address = format!("{addr:?}");
+                                address = match addr {
+                                    netlink_packet_route::neighbour::NeighbourAddress::Inet(ip) => {
+                                        ip.to_string()
+                                    }
+                                    netlink_packet_route::neighbour::NeighbourAddress::Inet6(
+                                        ip,
+                                    ) => ip.to_string(),
+                                    other => format!("{other:?}"),
+                                };
                             }
                             NeighbourAttribute::LinkLocalAddress(bytes) if bytes.len() == 6 => {
                                 mac = format!(
@@ -348,7 +860,7 @@ pub mod native {
             fs::read_to_string("/proc/sys/kernel/hostname")
                 .ok()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && s != "(none)")
                 .unwrap_or_else(|| self.shadow.identity())
         }
 
@@ -387,16 +899,17 @@ pub mod native {
         }
 
         fn set_interface_disabled(&mut self, name: &str, disabled: bool) -> Result<(), String> {
-            let index = self.find_ifindex(name)?;
+            let resolved = self.resolve_interface_name(name)?;
+            let index = self.find_ifindex(&resolved)?;
             let handle = self.handle.clone();
-            self.rt.block_on(async move {
+            self.run_nl(async move {
                 let req = handle.link().set(index);
                 let req = if disabled { req.down() } else { req.up() };
                 req.execute()
                     .await
                     .map_err(|e| format!("netlink link state failed: {e}"))
             })?;
-            let _ = self.shadow.set_interface_disabled(name, disabled);
+            let _ = self.shadow.set_interface_disabled(&resolved, disabled);
             Ok(())
         }
 
@@ -404,9 +917,10 @@ pub mod native {
             if !(68..=65535).contains(&mtu) {
                 return Err(format!("invalid MTU {mtu}"));
             }
-            let index = self.find_ifindex(name)?;
+            let resolved = self.resolve_interface_name(name)?;
+            let index = self.find_ifindex(&resolved)?;
             let handle = self.handle.clone();
-            self.rt.block_on(async move {
+            self.run_nl(async move {
                 handle
                     .link()
                     .set(index)
@@ -415,8 +929,262 @@ pub mod native {
                     .await
                     .map_err(|e| format!("netlink mtu update failed: {e}"))
             })?;
-            let _ = self.shadow.set_interface_mtu(name, mtu);
+            let _ = self.shadow.set_interface_mtu(&resolved, mtu);
             Ok(())
+        }
+
+        fn rename_interface(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
+            if new_name.trim().is_empty() || new_name.len() > 15 {
+                return Err(format!("invalid interface name '{new_name}'"));
+            }
+            let resolved = self.resolve_interface_name(old_name)?;
+            let index = self.find_ifindex(&resolved)?;
+            let was_up = self
+                .list_interfaces()
+                .iter()
+                .find(|i| i.name == resolved)
+                .is_some_and(|i| !i.disabled);
+            let handle = self.handle.clone();
+            let target_new = new_name.to_string();
+            self.run_nl(async move {
+                if was_up {
+                    let _ = handle.link().set(index).down().execute().await;
+                }
+                let res = handle
+                    .link()
+                    .set(index)
+                    .name(target_new)
+                    .execute()
+                    .await
+                    .map_err(|e| format!("netlink rename failed: {e}"));
+                if was_up {
+                    let _ = handle.link().set(index).up().execute().await;
+                }
+                res
+            })?;
+            let _ = self.shadow.rename_interface(&resolved, new_name);
+            Ok(())
+        }
+
+        fn list_bridges(&self) -> Vec<BridgeRecord> {
+            let mut out = self.shadow.list_bridges();
+            let known: BTreeSet<String> = out.iter().map(|b| b.name.clone()).collect();
+            for iface in self.list_interfaces() {
+                if iface.kind == "bridge" && !known.contains(&iface.name) {
+                    out.push(BridgeRecord {
+                        id: format!("*B{}", out.len() + 1),
+                        name: iface.name,
+                        mtu: iface.mtu,
+                        vlan_filtering: false,
+                        disabled: iface.disabled,
+                        comment: String::new(),
+                    });
+                }
+            }
+            out
+        }
+
+        fn add_bridge(
+            &mut self,
+            name: String,
+            mtu: u32,
+            vlan_filtering: bool,
+            disabled: bool,
+            comment: String,
+        ) -> Result<String, String> {
+            if name.trim().is_empty() || name.len() > 15 {
+                return Err(format!("invalid bridge name '{name}'"));
+            }
+            let handle = self.handle.clone();
+            let br_name = name.clone();
+            self.run_nl(async move {
+                handle
+                    .link()
+                    .add()
+                    .bridge(br_name)
+                    .execute()
+                    .await
+                    .map_err(|e| format!("netlink bridge add failed: {e}"))
+            })?;
+            if let Ok(idx) = self.find_ifindex(&name) {
+                let handle = self.handle.clone();
+                let _ = self.run_nl(async move {
+                    let mut req = handle.link().set(idx).mtu(mtu);
+                    req = if disabled { req.down() } else { req.up() };
+                    req.execute().await
+                });
+            }
+            if vlan_filtering {
+                let path = format!("/sys/class/net/{name}/bridge/vlan_filtering");
+                let _ = fs::write(path, "1\n");
+            }
+            self.shadow
+                .add_bridge_unchecked(name, mtu, vlan_filtering, disabled, comment)
+        }
+
+        fn remove_bridge(&mut self, id_or_name: &str) -> Result<(), String> {
+            let bridges = self.list_bridges();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &bridges,
+                id_or_name,
+                |b| &b.id,
+                |b| &b.name,
+            )?;
+            let name = bridges[idx].name.clone();
+            if let Ok(ifidx) = self.find_ifindex(&name) {
+                let handle = self.handle.clone();
+                self.run_nl(async move {
+                    handle
+                        .link()
+                        .del(ifidx)
+                        .execute()
+                        .await
+                        .map_err(|e| format!("netlink bridge del failed: {e}"))
+                })?;
+            }
+            let _ = self.shadow.remove_bridge(&name);
+            Ok(())
+        }
+
+        fn set_bridge_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
+            let bridges = self.list_bridges();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &bridges,
+                id_or_name,
+                |b| &b.id,
+                |b| &b.name,
+            )?;
+            let name = bridges[idx].name.clone();
+            self.set_interface_disabled(&name, disabled)?;
+            let _ = self.shadow.set_bridge_disabled(&name, disabled);
+            Ok(())
+        }
+
+        fn list_bridge_ports(&self) -> Vec<BridgePortRecord> {
+            self.shadow.list_bridge_ports()
+        }
+
+        fn add_bridge_port(
+            &mut self,
+            bridge: String,
+            interface: String,
+            pvid: u16,
+            comment: String,
+        ) -> Result<String, String> {
+            let iface = self.resolve_interface_name(&interface)?;
+            let br_idx = self.find_ifindex(&bridge)?;
+            let port_idx = self.find_ifindex(&iface)?;
+            let handle = self.handle.clone();
+            self.run_nl(async move {
+                handle
+                    .link()
+                    .set(port_idx)
+                    .controller(br_idx)
+                    .up()
+                    .execute()
+                    .await
+                    .map_err(|e| format!("netlink bridge port add failed: {e}"))
+            })?;
+            self.shadow
+                .add_bridge_port_unchecked(bridge, iface, pvid, comment)
+        }
+
+        fn remove_bridge_port(&mut self, id_or_index: &str) -> Result<(), String> {
+            let ports = self.shadow.list_bridge_ports();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &ports,
+                id_or_index,
+                |p| &p.id,
+                |p| &p.interface,
+            )?;
+            let iface = ports[idx].interface.clone();
+            if let Ok(port_idx) = self.find_ifindex(&iface) {
+                let handle = self.handle.clone();
+                let _ = self.run_nl(async move {
+                    handle.link().set(port_idx).nocontroller().execute().await
+                });
+            }
+            self.shadow.remove_bridge_port(id_or_index)
+        }
+
+        fn list_vlans(&self) -> Vec<VlanRecord> {
+            self.shadow.list_vlans()
+        }
+
+        fn add_vlan(
+            &mut self,
+            name: String,
+            interface: String,
+            vlan_id: u16,
+            mtu: u32,
+            disabled: bool,
+            comment: String,
+        ) -> Result<String, String> {
+            if name.trim().is_empty() || name.len() > 15 {
+                return Err(format!("invalid vlan name '{name}'"));
+            }
+            if !(1..=4094).contains(&vlan_id) {
+                return Err(format!("vlan-id {vlan_id} out of range (1..4094)"));
+            }
+            let parent = self.resolve_interface_name(&interface)?;
+            let parent_idx = self.find_ifindex(&parent)?;
+            let handle = self.handle.clone();
+            let vname = name.clone();
+            self.run_nl(async move {
+                handle
+                    .link()
+                    .add()
+                    .vlan(vname, parent_idx, vlan_id)
+                    .execute()
+                    .await
+                    .map_err(|e| format!("netlink vlan add failed: {e}"))
+            })?;
+            if let Ok(idx) = self.find_ifindex(&name) {
+                let handle = self.handle.clone();
+                let _ = self.run_nl(async move {
+                    let mut req = handle.link().set(idx).mtu(mtu);
+                    req = if disabled { req.down() } else { req.up() };
+                    req.execute().await
+                });
+            }
+            self.shadow
+                .add_vlan_unchecked(name, parent, vlan_id, mtu, disabled, comment)
+        }
+
+        fn remove_vlan(&mut self, id_or_name: &str) -> Result<(), String> {
+            let vlans = self.shadow.list_vlans();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &vlans,
+                id_or_name,
+                |v| &v.id,
+                |v| &v.name,
+            )?;
+            let name = vlans[idx].name.clone();
+            if let Ok(ifidx) = self.find_ifindex(&name) {
+                let handle = self.handle.clone();
+                self.run_nl(async move {
+                    handle
+                        .link()
+                        .del(ifidx)
+                        .execute()
+                        .await
+                        .map_err(|e| format!("netlink vlan del failed: {e}"))
+                })?;
+            }
+            self.shadow.remove_vlan(id_or_name)
+        }
+
+        fn set_vlan_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
+            let vlans = self.shadow.list_vlans();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &vlans,
+                id_or_name,
+                |v| &v.id,
+                |v| &v.name,
+            )?;
+            let name = vlans[idx].name.clone();
+            self.set_interface_disabled(&name, disabled)?;
+            self.shadow.set_vlan_disabled(id_or_name, disabled)
         }
 
         fn list_interface_lists(&self) -> Vec<InterfaceListRecord> {
@@ -444,15 +1212,71 @@ pub mod native {
             interface: String,
             comment: String,
         ) -> Result<String, String> {
+            let iface = self.resolve_interface_name(&interface)?;
+            let _ = self.find_ifindex(&iface)?;
+            // Bypass MockBackend's hardcoded interface check by ensuring it exists in kernel
+            let mut snap = self.shadow.snapshot();
+            if !snap.interfaces.iter().any(|i| i.name == iface) {
+                snap.interfaces.push(InterfaceRecord {
+                    name: iface.clone(),
+                    kind: "ether".into(),
+                    mtu: 1500,
+                    mac: "00:00:00:00:00:00".into(),
+                    running: true,
+                    disabled: false,
+                });
+                let _ = self.shadow.restore(snap);
+            }
             self.shadow
-                .add_interface_list_member(list, interface, comment)
+                .add_interface_list_member(list, iface, comment)
         }
         fn remove_interface_list_member(&mut self, id_or_index: &str) -> Result<(), String> {
             self.shadow.remove_interface_list_member(id_or_index)
         }
 
         fn list_addresses(&self) -> Vec<IpAddressRecord> {
-            self.shadow.list_addresses()
+            let shadow_addrs = self.shadow.list_addresses();
+            let Ok(kernel_addrs) = self.kernel_ipv4_addresses() else {
+                return shadow_addrs;
+            };
+
+            let mut out = Vec::new();
+            let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut dyn_idx = 1u64;
+
+            // Keep saved/configured addresses in their stable order first
+            for s in &shadow_addrs {
+                let key = (s.interface.clone(), s.address.clone());
+                let present = kernel_addrs
+                    .iter()
+                    .any(|(iface, cidr, _)| iface == &s.interface && cidr == &s.address);
+                if present || s.disabled {
+                    seen.insert(key);
+                    let mut rec = s.clone();
+                    if rec.network.is_empty() {
+                        rec.network = compute_ipv4_network(&rec.address);
+                    }
+                    out.push(rec);
+                }
+            }
+
+            // Append any kernel addresses not in shadow (e.g. DHCP or pre-existing)
+            for (iface, cidr, peer) in kernel_addrs {
+                if seen.insert((iface.clone(), cidr.clone())) {
+                    let net = peer.unwrap_or_else(|| compute_ipv4_network(&cidr));
+                    out.push(IpAddressRecord {
+                        id: format!("*D{dyn_idx:X}"),
+                        address: cidr,
+                        network: net,
+                        interface: iface,
+                        dynamic: true,
+                        disabled: false,
+                        comment: String::new(),
+                    });
+                    dyn_idx += 1;
+                }
+            }
+            out
         }
 
         fn add_address(
@@ -461,52 +1285,118 @@ pub mod native {
             interface: String,
             comment: String,
         ) -> Result<String, String> {
-            let (ip, prefix) = openros_model::Value::parse_cidr(&address)
-                .ok_or_else(|| format!("invalid CIDR address '{address}'"))?;
-            let index = self.find_ifindex(&interface)?;
-            let handle = self.handle.clone();
-            self.rt.block_on(async move {
-                handle
-                    .address()
-                    .add(index, ip, prefix)
-                    .execute()
-                    .await
-                    .map_err(|e| format!("netlink address add failed: {e}"))
-            })?;
+            self.add_address_opts(address, interface, None, false, comment)
+        }
+
+        fn add_address_opts(
+            &mut self,
+            address: String,
+            interface: String,
+            network: Option<String>,
+            disabled: bool,
+            comment: String,
+        ) -> Result<String, String> {
+            let iface = self.resolve_interface_name(&interface)?;
+            if !matches!(openros_model::Value::parse_cidr(&address), Some((IpAddr::V4(_), _))) {
+                return Err(format!("invalid IPv4 CIDR address '{address}'"));
+            }
+            let _ = self.find_ifindex(&iface)?;
+            if !disabled {
+                self.add_kernel_ipv4(&iface, &address, network.as_deref())?;
+            }
             self.shadow
-                .add_address_unchecked(address, interface, comment)
+                .add_address_unchecked(address, iface, network, disabled, comment)
+        }
+
+        fn set_address(
+            &mut self,
+            id_or_index: &str,
+            address: Option<String>,
+            interface: Option<String>,
+            network: Option<String>,
+            disabled: Option<bool>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            let live = self.list_addresses();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &live,
+                id_or_index,
+                |a| &a.id,
+                |a| &a.address,
+            )?;
+            let old = live[idx].clone();
+            let new_addr = address.clone().unwrap_or_else(|| old.address.clone());
+            let new_iface = match interface {
+                Some(ref i) => self.resolve_interface_name(i)?,
+                None => old.interface.clone(),
+            };
+            let new_disabled = disabled.unwrap_or(old.disabled);
+            let new_net = network.clone().or_else(|| {
+                if new_addr == old.address && !old.network.is_empty() {
+                    Some(old.network.clone())
+                } else {
+                    None
+                }
+            });
+
+            let changed_key = new_addr != old.address || new_iface != old.interface;
+            if changed_key {
+                if !new_disabled {
+                    self.add_kernel_ipv4(&new_iface, &new_addr, new_net.as_deref())?;
+                }
+                if !old.disabled {
+                    let _ = self.del_kernel_ip(&old.interface, &old.address);
+                }
+            } else if new_disabled != old.disabled {
+                if new_disabled {
+                    let _ = self.del_kernel_ip(&old.interface, &old.address);
+                } else {
+                    self.add_kernel_ipv4(&new_iface, &new_addr, new_net.as_deref())?;
+                }
+            } else if network.is_some() && !new_disabled {
+                let _ = self.del_kernel_ip(&old.interface, &old.address);
+                self.add_kernel_ipv4(&new_iface, &new_addr, new_net.as_deref())?;
+            }
+
+            // Update or insert into shadow
+            if self
+                .shadow
+                .set_address_unchecked(
+                    &old.id,
+                    Some(new_addr.clone()),
+                    Some(new_iface.clone()),
+                    new_net.clone(),
+                    Some(new_disabled),
+                    comment.clone(),
+                )
+                .is_err()
+            {
+                let _ = self.shadow.add_address_unchecked(
+                    new_addr,
+                    new_iface,
+                    new_net,
+                    new_disabled,
+                    comment.unwrap_or(old.comment),
+                );
+            }
+            Ok(())
         }
 
         fn remove_address(&mut self, id_or_index: &str) -> Result<(), String> {
-            let existing = self.shadow.list_addresses();
-            if let Ok(idx) = MockBackend::resolve_index_pub(&existing, id_or_index, |a| &a.id) {
-                let rec = &existing[idx];
-                if let (Ok(ifindex), Some((ip, prefix))) = (
-                    self.find_ifindex(&rec.interface),
-                    openros_model::Value::parse_cidr(&rec.address),
-                ) {
-                    let handle = self.handle.clone();
-                    let _ = self.rt.block_on(async move {
-                        let mut addrs = handle
-                            .address()
-                            .get()
-                            .set_link_index_filter(ifindex)
-                            .execute();
-                        while let Ok(Some(msg)) = addrs.try_next().await {
-                            let matches = msg.header.prefix_len == prefix
-                                && msg
-                                    .attributes
-                                    .iter()
-                                    .any(|a| matches!(a, AddressAttribute::Address(a) if *a == ip));
-                            if matches {
-                                let _ = handle.address().del(msg).execute().await;
-                                break;
-                            }
-                        }
-                    });
-                }
+            let live = self.list_addresses();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &live,
+                id_or_index,
+                |a| &a.id,
+                |a| &a.address,
+            )?;
+            let rec = live[idx].clone();
+            if !rec.disabled {
+                self.del_kernel_ip(&rec.interface, &rec.address)?;
             }
-            self.shadow.remove_address(id_or_index)
+            let _ = self.shadow.remove_address(&rec.id);
+            let _ = self.shadow.remove_address(&rec.address);
+            Ok(())
         }
 
         fn set_address_disabled(
@@ -514,11 +1404,26 @@ pub mod native {
             id_or_index: &str,
             disabled: bool,
         ) -> Result<(), String> {
-            self.shadow.set_address_disabled(id_or_index, disabled)
+            self.set_address(id_or_index, None, None, None, Some(disabled), None)
         }
 
         fn list_routes(&self) -> Vec<RouteRecord> {
-            self.shadow.list_routes()
+            let shadow_routes = self.shadow.list_routes();
+            let Ok(kernel_routes) = self.kernel_ipv4_routes() else {
+                return shadow_routes;
+            };
+            let mut out = Vec::new();
+            let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+            for s in &shadow_routes {
+                seen.insert((s.dst_address.clone(), s.gateway.clone()));
+                out.push(s.clone());
+            }
+            for k in kernel_routes {
+                if seen.insert((k.dst_address.clone(), k.gateway.clone())) {
+                    out.push(k);
+                }
+            }
+            out
         }
 
         fn add_route(
@@ -528,59 +1433,89 @@ pub mod native {
             distance: u8,
             comment: String,
         ) -> Result<String, String> {
-            let (IpAddr::V4(dst_ip), prefix) = openros_model::Value::parse_cidr(&dst)
-                .ok_or_else(|| format!("invalid IPv4 dst-address '{dst}'"))?
-            else {
-                return Err(format!("expected IPv4 dst-address, got '{dst}'"));
-            };
-            let gw_ip = Ipv4Addr::from_str(&gateway)
-                .map_err(|_| format!("invalid IPv4 gateway '{gateway}'"))?;
-            let handle = self.handle.clone();
-            self.rt.block_on(async move {
-                handle
-                    .route()
-                    .add()
-                    .v4()
-                    .destination_prefix(dst_ip, prefix)
-                    .gateway(gw_ip)
-                    .execute()
-                    .await
-                    .map_err(|e| format!("netlink route add failed: {e}"))
-            })?;
+            self.add_kernel_route_v4(&dst, &gateway, distance)?;
             self.shadow.add_route(dst, gateway, distance, comment)
         }
 
-        fn remove_route(&mut self, id_or_index: &str) -> Result<(), String> {
-            let existing = self.shadow.list_routes();
-            if let Ok(idx) = MockBackend::resolve_index_pub(&existing, id_or_index, |r| &r.id) {
-                let rec = &existing[idx];
-                if let Some((IpAddr::V4(dst_ip), prefix)) =
-                    openros_model::Value::parse_cidr(&rec.dst_address)
-                {
-                    let handle = self.handle.clone();
-                    let _ = self.rt.block_on(async move {
-                        let mut routes = handle.route().get(IpVersion::V4).execute();
-                        while let Ok(Some(msg)) = routes.try_next().await {
-                            let matches = msg.header.destination_prefix_length == prefix
-                                && (prefix == 0
-                                    || msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(RouteAddress::Inet(ip)) if *ip == dst_ip)));
-                            if matches {
-                                let _ = handle.route().del(msg).execute().await;
-                                break;
-                            }
-                        }
-                    });
-                }
+        fn set_route(
+            &mut self,
+            id_or_index: &str,
+            dst: Option<String>,
+            gateway: Option<String>,
+            distance: Option<u8>,
+            disabled: Option<bool>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            let live = self.list_routes();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &live,
+                id_or_index,
+                |r| &r.id,
+                |r| &r.dst_address,
+            )?;
+            let old = live[idx].clone();
+            let new_dst = dst.clone().unwrap_or_else(|| old.dst_address.clone());
+            let new_gw = gateway.clone().unwrap_or_else(|| old.gateway.clone());
+            let new_dist = distance.unwrap_or(old.distance);
+            let new_dis = disabled.unwrap_or(old.disabled);
+
+            if !old.disabled {
+                self.del_kernel_route_v4(&old.dst_address, &old.gateway);
             }
-            self.shadow.remove_route(id_or_index)
+            if !new_dis {
+                self.add_kernel_route_v4(&new_dst, &new_gw, new_dist)?;
+            }
+            let _ = self
+                .shadow
+                .set_route(&old.id, dst, gateway, distance, disabled, comment);
+            Ok(())
+        }
+
+        fn remove_route(&mut self, id_or_index: &str) -> Result<(), String> {
+            let live = self.list_routes();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &live,
+                id_or_index,
+                |r| &r.id,
+                |r| &r.dst_address,
+            )?;
+            let rec = live[idx].clone();
+            if !rec.disabled {
+                self.del_kernel_route_v4(&rec.dst_address, &rec.gateway);
+            }
+            let _ = self.shadow.remove_route(&rec.id);
+            Ok(())
         }
 
         fn set_route_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String> {
-            self.shadow.set_route_disabled(id_or_index, disabled)
+            self.set_route(id_or_index, None, None, None, Some(disabled), None)
         }
 
         fn list_ipv6_addresses(&self) -> Vec<Ipv6AddressRecord> {
-            self.shadow.list_ipv6_addresses()
+            let shadow = self.shadow.list_ipv6_addresses();
+            let Ok(kernel) = self.kernel_ipv6_addresses() else {
+                return shadow;
+            };
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut dyn_idx = 1u64;
+            for s in shadow {
+                seen.insert((s.interface.clone(), s.address.clone()));
+                out.push(s);
+            }
+            for (iface, cidr) in kernel {
+                if seen.insert((iface.clone(), cidr.clone())) {
+                    out.push(Ipv6AddressRecord {
+                        id: format!("*6D{dyn_idx:X}"),
+                        address: cidr,
+                        interface: iface,
+                        disabled: false,
+                        comment: String::new(),
+                    });
+                    dyn_idx += 1;
+                }
+            }
+            out
         }
 
         fn add_ipv6_address(
@@ -594,22 +1529,36 @@ pub mod native {
             else {
                 return Err(format!("expected IPv6 CIDR, got '{address}'"));
             };
-            let index = self.find_ifindex(&interface)?;
+            let iface = self.resolve_interface_name(&interface)?;
+            let index = self.find_ifindex(&iface)?;
             let handle = self.handle.clone();
-            self.rt.block_on(async move {
+            self.run_nl(async move {
                 handle
                     .address()
                     .add(index, IpAddr::V6(ip6), prefix)
+                    .replace()
                     .execute()
                     .await
                     .map_err(|e| format!("netlink IPv6 address add failed: {e}"))
             })?;
             self.shadow
-                .add_ipv6_address_unchecked(address, interface, comment)
+                .add_ipv6_address_unchecked(address, iface, comment)
         }
 
         fn remove_ipv6_address(&mut self, id_or_index: &str) -> Result<(), String> {
-            self.shadow.remove_ipv6_address(id_or_index)
+            let live = self.list_ipv6_addresses();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &live,
+                id_or_index,
+                |a| &a.id,
+                |a| &a.address,
+            )?;
+            let rec = live[idx].clone();
+            if !rec.disabled {
+                let _ = self.del_kernel_ip(&rec.interface, &rec.address);
+            }
+            let _ = self.shadow.remove_ipv6_address(&rec.id);
+            Ok(())
         }
 
         fn set_ipv6_address_disabled(
@@ -617,7 +1566,33 @@ pub mod native {
             id_or_index: &str,
             disabled: bool,
         ) -> Result<(), String> {
-            self.shadow.set_ipv6_address_disabled(id_or_index, disabled)
+            let live = self.list_ipv6_addresses();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &live,
+                id_or_index,
+                |a| &a.id,
+                |a| &a.address,
+            )?;
+            let rec = live[idx].clone();
+            if disabled {
+                let _ = self.del_kernel_ip(&rec.interface, &rec.address);
+            } else if let (Ok(index), Some((IpAddr::V6(ip6), prefix))) = (
+                self.find_ifindex(&rec.interface),
+                openros_model::Value::parse_cidr(&rec.address),
+            ) {
+                let handle = self.handle.clone();
+                self.run_nl(async move {
+                    handle
+                        .address()
+                        .add(index, IpAddr::V6(ip6), prefix)
+                        .replace()
+                        .execute()
+                        .await
+                        .map_err(|e| format!("netlink IPv6 address enable failed: {e}"))
+                })?;
+            }
+            let _ = self.shadow.set_ipv6_address_disabled(&rec.id, disabled);
+            Ok(())
         }
 
         fn list_ipv6_routes(&self) -> Vec<Ipv6RouteRecord> {
@@ -639,13 +1614,14 @@ pub mod native {
             let gw_ip = Ipv6Addr::from_str(&gateway)
                 .map_err(|_| format!("invalid IPv6 gateway '{gateway}'"))?;
             let handle = self.handle.clone();
-            self.rt.block_on(async move {
+            self.run_nl(async move {
                 handle
                     .route()
                     .add()
                     .v6()
                     .destination_prefix(dst_ip, prefix)
                     .gateway(gw_ip)
+                    .replace()
                     .execute()
                     .await
                     .map_err(|e| format!("netlink IPv6 route add failed: {e}"))
@@ -654,6 +1630,27 @@ pub mod native {
         }
 
         fn remove_ipv6_route(&mut self, id_or_index: &str) -> Result<(), String> {
+            let existing = self.shadow.list_ipv6_routes();
+            if let Ok(idx) = MockBackend::resolve_index_pub(&existing, id_or_index, |r| &r.id) {
+                let rec = &existing[idx];
+                if let Some((IpAddr::V6(dst_ip), prefix)) =
+                    openros_model::Value::parse_cidr(&rec.dst_address)
+                {
+                    let handle = self.handle.clone();
+                    let _ = self.run_nl(async move {
+                        let mut routes = handle.route().get(IpVersion::V6).execute();
+                        while let Ok(Some(msg)) = routes.try_next().await {
+                            let matches = msg.header.destination_prefix_length == prefix
+                                && (prefix == 0
+                                    || msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(RouteAddress::Inet6(ip)) if *ip == dst_ip)));
+                            if matches {
+                                let _ = handle.route().del(msg).execute().await;
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
             self.shadow.remove_ipv6_route(id_or_index)
         }
 
@@ -667,7 +1664,15 @@ pub mod native {
 
         fn list_arp(&self) -> Vec<ArpRecord> {
             let mut entries = self.kernel_arp().unwrap_or_default();
-            entries.extend(self.shadow.list_arp());
+            let seen: BTreeSet<(String, String)> = entries
+                .iter()
+                .map(|e| (e.interface.clone(), e.address.clone()))
+                .collect();
+            for s in self.shadow.list_arp() {
+                if !seen.contains(&(s.interface.clone(), s.address.clone())) {
+                    entries.push(s);
+                }
+            }
             entries
         }
         fn add_arp(
@@ -677,11 +1682,82 @@ pub mod native {
             interface: String,
             comment: String,
         ) -> Result<String, String> {
-            self.shadow
-                .add_arp(address, mac_address, interface, comment)
+            let ip: Ipv4Addr = address
+                .parse()
+                .map_err(|_| format!("invalid IPv4 ARP address '{address}'"))?;
+            let mac_bytes = parse_mac_bytes(&mac_address)
+                .ok_or_else(|| format!("invalid MAC address '{mac_address}'"))?;
+            let iface = self.resolve_interface_name(&interface)?;
+            let ifidx = self.find_ifindex(&iface)?;
+            let handle = self.handle.clone();
+            self.run_nl(async move {
+                handle
+                    .neighbours()
+                    .add(ifidx, IpAddr::V4(ip))
+                    .link_local_address(&mac_bytes)
+                    .state(NeighbourState::Permanent)
+                    .replace()
+                    .execute()
+                    .await
+                    .map_err(|e| format!("netlink arp add failed: {e}"))
+            })?;
+            // Ensure shadow knows interface exists
+            let mut snap = self.shadow.snapshot();
+            if !snap.interfaces.iter().any(|i| i.name == iface) {
+                snap.interfaces.push(InterfaceRecord {
+                    name: iface.clone(),
+                    kind: "ether".into(),
+                    mtu: 1500,
+                    mac: "00:00:00:00:00:00".into(),
+                    running: true,
+                    disabled: false,
+                });
+                let _ = self.shadow.restore(snap);
+            }
+            self.shadow.add_arp(address, mac_address, iface, comment)
         }
         fn remove_arp(&mut self, id_or_index: &str) -> Result<(), String> {
-            self.shadow.remove_arp(id_or_index)
+            let entries = self.list_arp();
+            if let Ok(idx) = MockBackend::resolve_index_or_name_pub(
+                &entries,
+                id_or_index,
+                |a| &a.id,
+                |a| &a.address,
+            ) {
+                let rec = &entries[idx];
+                if let (Ok(ifidx), Ok(ip)) = (
+                    self.find_ifindex(&rec.interface),
+                    Ipv4Addr::from_str(&rec.address),
+                ) {
+                    let handle = self.handle.clone();
+                    let _ = self.run_nl(async move {
+                        let mut neighs = handle
+                            .neighbours()
+                            .get()
+                            .set_family(IpVersion::V4)
+                            .execute();
+                        while let Ok(Some(msg)) = neighs.try_next().await {
+                            if msg.header.ifindex != ifidx {
+                                continue;
+                            }
+                            let matched = msg.attributes.iter().any(|a| {
+                                matches!(
+                                    a,
+                                    NeighbourAttribute::Destination(
+                                        netlink_packet_route::neighbour::NeighbourAddress::Inet(d)
+                                    ) if *d == ip
+                                )
+                            });
+                            if matched {
+                                let _ = handle.neighbours().del(msg).execute().await;
+                                break;
+                            }
+                        }
+                    });
+                }
+            }
+            let _ = self.shadow.remove_arp(id_or_index);
+            Ok(())
         }
 
         fn list_vrfs(&self) -> Vec<VrfRecord> {
@@ -696,15 +1772,38 @@ pub mod native {
         ) -> Result<String, String> {
             let handle = self.handle.clone();
             let vrf_name = name.clone();
-            self.rt.block_on(async move {
-                handle
-                    .link()
-                    .add()
-                    .vrf(vrf_name, table)
-                    .execute()
+            self.run_nl(async move {
+                let mut req = handle.link().add();
+                req.message_mut()
+                    .attributes
+                    .push(LinkAttribute::IfName(vrf_name));
+                req.message_mut()
+                    .attributes
+                    .push(LinkAttribute::LinkInfo(vec![
+                        LinkInfo::Kind(InfoKind::Vrf),
+                        LinkInfo::Data(InfoData::Vrf(vec![InfoVrf::TableId(table)])),
+                    ]));
+                req.execute()
                     .await
                     .map_err(|e| format!("netlink vrf add failed: {e}"))
             })?;
+            if let Ok(vrf_idx) = self.find_ifindex(&name) {
+                let handle = self.handle.clone();
+                let _ = self.run_nl(async move { handle.link().set(vrf_idx).up().execute().await });
+                for iface in &interfaces {
+                    if let Ok(port_idx) = self.find_ifindex(iface) {
+                        let handle = self.handle.clone();
+                        let _ = self.run_nl(async move {
+                            handle
+                                .link()
+                                .set(port_idx)
+                                .controller(vrf_idx)
+                                .execute()
+                                .await
+                        });
+                    }
+                }
+            }
             self.shadow.add_vrf(name, interfaces, table, comment)
         }
         fn remove_vrf(&mut self, id_or_name: &str) -> Result<(), String> {
@@ -715,9 +1814,7 @@ pub mod native {
             {
                 if let Ok(idx) = self.find_ifindex(&vrf.name) {
                     let handle = self.handle.clone();
-                    let _ = self
-                        .rt
-                        .block_on(async move { handle.link().del(idx).execute().await });
+                    let _ = self.run_nl(async move { handle.link().del(idx).execute().await });
                 }
             }
             self.shadow.remove_vrf(id_or_name)
@@ -736,6 +1833,35 @@ pub mod native {
         ) -> Result<String, String> {
             self.shadow
                 .add_firewall_rule(table, chain, action, params, comment)
+        }
+        fn set_firewall_rule(
+            &mut self,
+            table: &str,
+            id_or_index: &str,
+            chain: Option<String>,
+            action: Option<String>,
+            params: BTreeMap<String, String>,
+            disabled: Option<bool>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            self.shadow.set_firewall_rule(
+                table,
+                id_or_index,
+                chain,
+                action,
+                params,
+                disabled,
+                comment,
+            )
+        }
+        fn move_firewall_rule(
+            &mut self,
+            table: &str,
+            id_or_index: &str,
+            destination: usize,
+        ) -> Result<(), String> {
+            self.shadow
+                .move_firewall_rule(table, id_or_index, destination)
         }
         fn remove_firewall_rule(&mut self, table: &str, id_or_index: &str) -> Result<(), String> {
             self.shadow.remove_firewall_rule(table, id_or_index)
@@ -789,7 +1915,27 @@ pub mod native {
         }
 
         fn list_dhcp_clients(&self) -> Vec<DhcpClientRecord> {
-            self.shadow.list_dhcp_clients()
+            let mut clients = self.shadow.list_dhcp_clients();
+            for c in &mut clients {
+                if c.disabled {
+                    c.status = "stopped".into();
+                    continue;
+                }
+                let state_path = format!("/run/openros-dhcp-{}.state", c.interface);
+                if let Ok(raw) = fs::read_to_string(&state_path) {
+                    for line in raw.lines() {
+                        if let Some((k, v)) = line.split_once('=') {
+                            match k.trim() {
+                                "status" => c.status = v.trim().to_string(),
+                                "address" => c.address = v.trim().to_string(),
+                                "gateway" => c.gateway = v.trim().to_string(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            clients
         }
         fn add_dhcp_client(
             &mut self,
@@ -798,18 +1944,116 @@ pub mod native {
             use_peer_dns: bool,
             comment: String,
         ) -> Result<String, String> {
-            self.shadow
-                .add_dhcp_client(interface, add_default_route, use_peer_dns, comment)
+            let iface = self.resolve_interface_name(&interface)?;
+            let _ = self.find_ifindex(&iface)?;
+            let mut snap = self.shadow.snapshot();
+            if !snap.interfaces.iter().any(|i| i.name == iface) {
+                snap.interfaces.push(InterfaceRecord {
+                    name: iface.clone(),
+                    kind: "ether".into(),
+                    mtu: 1500,
+                    mac: "00:00:00:00:00:00".into(),
+                    running: true,
+                    disabled: false,
+                });
+                let _ = self.shadow.restore(snap);
+            }
+            let id = self.shadow.add_dhcp_client(
+                iface.clone(),
+                add_default_route,
+                use_peer_dns,
+                comment,
+            )?;
+            let _ = start_udhcpc(&iface, add_default_route, use_peer_dns);
+            Ok(id)
+        }
+        fn set_dhcp_client(
+            &mut self,
+            id_or_index: &str,
+            add_default_route: Option<bool>,
+            use_peer_dns: Option<bool>,
+            disabled: Option<bool>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            let clients = self.shadow.list_dhcp_clients();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &clients,
+                id_or_index,
+                |c| &c.id,
+                |c| &c.interface,
+            )?;
+            let iface = clients[idx].interface.clone();
+            self.shadow.set_dhcp_client(
+                &clients[idx].id,
+                add_default_route,
+                use_peer_dns,
+                disabled,
+                comment,
+            )?;
+            if let Some(updated) = self
+                .shadow
+                .list_dhcp_clients()
+                .into_iter()
+                .find(|c| c.interface == iface)
+            {
+                stop_udhcpc(&iface);
+                if !updated.disabled {
+                    let _ = start_udhcpc(
+                        &iface,
+                        updated.add_default_route,
+                        updated.use_peer_dns,
+                    );
+                }
+            }
+            Ok(())
+        }
+        fn renew_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String> {
+            let clients = self.shadow.list_dhcp_clients();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &clients,
+                id_or_index,
+                |c| &c.id,
+                |c| &c.interface,
+            )?;
+            let rec = clients[idx].clone();
+            if rec.disabled {
+                return Err("dhcp-client is disabled".into());
+            }
+            if !signal_udhcpc(&rec.interface, "-USR1") {
+                let _ = start_udhcpc(&rec.interface, rec.add_default_route, rec.use_peer_dns);
+            }
+            self.shadow.renew_dhcp_client(&rec.id)
+        }
+        fn release_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String> {
+            let clients = self.shadow.list_dhcp_clients();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &clients,
+                id_or_index,
+                |c| &c.id,
+                |c| &c.interface,
+            )?;
+            let rec = clients[idx].clone();
+            let _ = signal_udhcpc(&rec.interface, "-USR2");
+            self.shadow.release_dhcp_client(&rec.id)
         }
         fn remove_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String> {
-            self.shadow.remove_dhcp_client(id_or_index)
+            let clients = self.shadow.list_dhcp_clients();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &clients,
+                id_or_index,
+                |c| &c.id,
+                |c| &c.interface,
+            )?;
+            let iface = clients[idx].interface.clone();
+            stop_udhcpc(&iface);
+            self.shadow.remove_dhcp_client(&clients[idx].id)
         }
         fn set_dhcp_client_disabled(
             &mut self,
             id_or_index: &str,
             disabled: bool,
         ) -> Result<(), String> {
-            self.shadow.set_dhcp_client_disabled(id_or_index, disabled)
+            self.set_dhcp_client(id_or_index, None, None, Some(disabled), None)
         }
 
         fn list_dhcp_servers(&self) -> Vec<DhcpServerRecord> {
@@ -823,8 +2067,22 @@ pub mod native {
             lease_time: String,
             comment: String,
         ) -> Result<String, String> {
+            let iface = self.resolve_interface_name(&interface)?;
+            let _ = self.find_ifindex(&iface)?;
+            let mut snap = self.shadow.snapshot();
+            if !snap.interfaces.iter().any(|i| i.name == iface) {
+                snap.interfaces.push(InterfaceRecord {
+                    name: iface.clone(),
+                    kind: "ether".into(),
+                    mtu: 1500,
+                    mac: "00:00:00:00:00:00".into(),
+                    running: true,
+                    disabled: false,
+                });
+                let _ = self.shadow.restore(snap);
+            }
             self.shadow
-                .add_dhcp_server(name, interface, address_pool, lease_time, comment)
+                .add_dhcp_server(name, iface, address_pool, lease_time, comment)
         }
         fn remove_dhcp_server(&mut self, id_or_name: &str) -> Result<(), String> {
             self.shadow.remove_dhcp_server(id_or_name)
@@ -876,6 +2134,14 @@ pub mod native {
             self.shadow.dns_settings()
         }
         fn set_dns_settings(&mut self, settings: DnsSettings) -> Result<(), String> {
+            // Also update /etc/resolv.conf when writable
+            if !settings.servers.is_empty() {
+                let mut content = String::new();
+                for s in &settings.servers {
+                    content.push_str(&format!("nameserver {s}\n"));
+                }
+                let _ = fs::write("/etc/resolv.conf", content);
+            }
             self.shadow.set_dns_settings(settings)
         }
         fn list_dns_static(&self) -> Vec<DnsStaticRecord> {
@@ -895,13 +2161,738 @@ pub mod native {
             self.shadow.remove_dns_static(id_or_index)
         }
 
+        fn list_generic(&self, table: &str) -> Vec<BTreeMap<String, String>> {
+            self.shadow.list_generic(table)
+        }
+        fn add_generic(
+            &mut self,
+            table: &str,
+            fields: BTreeMap<String, String>,
+        ) -> Result<String, String> {
+            let before = self.shadow.list_generic(table);
+            let id = self.shadow.add_generic(table, fields)?;
+            let after = self.shadow.list_generic(table);
+            if let Err(e) = self.apply_tier3_linux(table, &before, &after) {
+                let _ = self.shadow.remove_generic(table, &id);
+                return Err(e);
+            }
+            Ok(id)
+        }
+        fn set_generic(
+            &mut self,
+            table: &str,
+            id_or_index: &str,
+            fields: BTreeMap<String, String>,
+        ) -> Result<(), String> {
+            let before = self.shadow.list_generic(table);
+            self.shadow.set_generic(table, id_or_index, fields)?;
+            let after = self.shadow.list_generic(table);
+            let _ = self.apply_tier3_linux(table, &before, &after);
+            Ok(())
+        }
+        fn remove_generic(&mut self, table: &str, id_or_index: &str) -> Result<(), String> {
+            let before = self.shadow.list_generic(table);
+            self.shadow.remove_generic(table, id_or_index)?;
+            let after = self.shadow.list_generic(table);
+            let _ = self.apply_tier3_linux(table, &before, &after);
+            Ok(())
+        }
+
         fn snapshot(&self) -> StateSnapshot {
-            self.shadow.snapshot()
+            let mut snap = self.shadow.snapshot();
+            snap.identity = self.identity();
+            snap.interfaces = self.list_interfaces();
+            snap.addresses = self.list_addresses();
+            snap
         }
 
         fn restore(&mut self, snapshot: StateSnapshot) -> Result<(), String> {
-            self.shadow.restore(snapshot)
+            // Reconcile hostname
+            if !snapshot.identity.trim().is_empty()
+                && Path::new("/proc/sys/kernel/hostname").exists()
+            {
+                let _ = fs::write("/proc/sys/kernel/hostname", format!("{}\n", snapshot.identity));
+            }
+
+            // Reconcile bridges & VLANs
+            for br in &snapshot.bridges {
+                if self.find_ifindex(&br.name).is_err() {
+                    let handle = self.handle.clone();
+                    let name = br.name.clone();
+                    let _ = self
+                        .run_nl(async move { handle.link().add().bridge(name).execute().await });
+                }
+                let _ = self.set_interface_disabled(&br.name, br.disabled);
+            }
+            for port in &snapshot.bridge_ports {
+                if let (Ok(br_idx), Ok(p_idx)) = (
+                    self.find_ifindex(&port.bridge),
+                    self.find_ifindex(&port.interface),
+                ) {
+                    let handle = self.handle.clone();
+                    let _ = self.run_nl(async move {
+                        handle.link().set(p_idx).controller(br_idx).up().execute().await
+                    });
+                }
+            }
+            for vlan in &snapshot.vlans {
+                if self.find_ifindex(&vlan.name).is_err()
+                    && let Ok(parent_idx) = self.find_ifindex(&vlan.interface)
+                {
+                    let handle = self.handle.clone();
+                    let name = vlan.name.clone();
+                    let vid = vlan.vlan_id;
+                    let _ = self.run_nl(async move {
+                        handle.link().add().vlan(name, parent_idx, vid).execute().await
+                    });
+                }
+                let _ = self.set_interface_disabled(&vlan.name, vlan.disabled);
+            }
+
+            // Reconcile IPv4 addresses (remove addresses no longer desired, add desired enabled ones)
+            let desired_addrs: BTreeSet<(String, String)> = snapshot
+                .addresses
+                .iter()
+                .filter(|a| !a.disabled)
+                .map(|a| (a.interface.clone(), a.address.clone()))
+                .collect();
+            if let Ok(current_addrs) = self.kernel_ipv4_addresses() {
+                for (iface, cidr, _) in current_addrs {
+                    if !desired_addrs.contains(&(iface.clone(), cidr.clone())) {
+                        let _ = self.del_kernel_ip(&iface, &cidr);
+                    }
+                }
+            }
+            for a in &snapshot.addresses {
+                if !a.disabled {
+                    let _ = self.add_kernel_ipv4(
+                        &a.interface,
+                        &a.address,
+                        if a.network.is_empty() {
+                            None
+                        } else {
+                            Some(a.network.as_str())
+                        },
+                    );
+                }
+            }
+
+            // Reconcile static IPv4 routes
+            let old_routes = self.shadow.list_routes();
+            for r in &old_routes {
+                if !r.disabled {
+                    self.del_kernel_route_v4(&r.dst_address, &r.gateway);
+                }
+            }
+            for r in &snapshot.routes {
+                if !r.disabled && !r.dynamic {
+                    let _ = self.add_kernel_route_v4(&r.dst_address, &r.gateway, r.distance);
+                }
+            }
+
+            // Reconcile DHCP clients
+            for old in self.shadow.list_dhcp_clients() {
+                stop_udhcpc(&old.interface);
+            }
+            for c in &snapshot.dhcp_clients {
+                if !c.disabled {
+                    let _ = start_udhcpc(&c.interface, c.add_default_route, c.use_peer_dns);
+                }
+            }
+
+            let tier3_tables = [
+                "interface/wireguard",
+                "interface/wireguard/peers",
+                "interface/vxlan",
+                "interface/bonding",
+                "interface/macvlan",
+                "interface/veth",
+                "interface/vrrp",
+                "queue/simple",
+                "queue/tree",
+            ];
+            let prev_generics = self.shadow.snapshot().generic_tables;
+            let next_generics = snapshot.generic_tables.clone();
+            let res = self.shadow.restore(snapshot);
+            if res.is_ok() {
+                for tbl in tier3_tables {
+                    let before = prev_generics.get(tbl).cloned().unwrap_or_default();
+                    let after = next_generics.get(tbl).cloned().unwrap_or_default();
+                    let _ = self.apply_tier3_linux(tbl, &before, &after);
+                }
+            }
+            res
         }
+    }
+
+    impl LinuxBackend {
+        fn run_cmd_checked(bin: &str, args: &[&str]) -> Result<(), String> {
+            match std::process::Command::new(bin).args(args).output() {
+                Ok(out) if out.status.success() => Ok(()),
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    Err(format!(
+                        "{bin} {} failed: {}",
+                        args.join(" "),
+                        if err.is_empty() {
+                            format!("exit {:?}", out.status.code())
+                        } else {
+                            err
+                        }
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("failed running {bin}: {e}")),
+            }
+        }
+
+        fn run_cmd_best_effort(bin: &str, args: &[&str]) {
+            let _ = std::process::Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+
+        fn ip_bin() -> &'static str {
+            if Path::new("/sbin/ip").exists() {
+                "/sbin/ip"
+            } else if Path::new("/usr/sbin/ip").exists() {
+                "/usr/sbin/ip"
+            } else {
+                "ip"
+            }
+        }
+
+        fn wg_bin() -> &'static str {
+            if Path::new("/usr/bin/wg").exists() {
+                "/usr/bin/wg"
+            } else if Path::new("/bin/wg").exists() {
+                "/bin/wg"
+            } else {
+                "wg"
+            }
+        }
+
+        fn tc_bin() -> &'static str {
+            if Path::new("/sbin/tc").exists() {
+                "/sbin/tc"
+            } else if Path::new("/usr/sbin/tc").exists() {
+                "/usr/sbin/tc"
+            } else {
+                "tc"
+            }
+        }
+
+        fn apply_tier3_linux(
+            &self,
+            table: &str,
+            before: &[BTreeMap<String, String>],
+            after: &[BTreeMap<String, String>],
+        ) -> Result<(), String> {
+            let ip = Self::ip_bin();
+            let wg = Self::wg_bin();
+            match table {
+                "interface/wireguard" => {
+                    let after_names: BTreeSet<&str> = after
+                        .iter()
+                        .filter_map(|r| r.get("name").map(String::as_str))
+                        .collect();
+                    for r in before {
+                        if let Some(name) = r.get("name")
+                            && !after_names.contains(name.as_str())
+                        {
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
+                    }
+                    for r in after {
+                        let Some(name) = r.get("name") else {
+                            continue;
+                        };
+                        if self.find_ifindex(name).is_err() {
+                            Self::run_cmd_checked(ip, &["link", "add", "dev", name, "type", "wireguard"])?;
+                        }
+                        if let Some(priv_k) = r.get("private-key").filter(|s| !s.is_empty()) {
+                            let key_path = format!("/run/openros-wg-{name}.key");
+                            let _ = fs::create_dir_all("/run");
+                            let _ = fs::write(&key_path, format!("{priv_k}\n"));
+                            let port = r.get("listen-port").map(String::as_str).unwrap_or("13231");
+                            let wg_res = Self::run_cmd_checked(
+                                wg,
+                                &["set", name, "listen-port", port, "private-key", &key_path],
+                            );
+                            let _ = fs::remove_file(&key_path);
+                            wg_res?;
+                        }
+                        if let Some(mtu) = r.get("mtu").filter(|s| !s.is_empty()) {
+                            Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, "mtu", mtu]);
+                        }
+                        let state = if r.get("disabled").map(String::as_str) == Some("yes") {
+                            "down"
+                        } else {
+                            "up"
+                        };
+                        Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                    }
+                }
+                "interface/wireguard/peers" => {
+                    let after_keys: BTreeSet<(&str, &str)> = after
+                        .iter()
+                        .filter_map(|r| Some((r.get("interface")?.as_str(), r.get("public-key")?.as_str())))
+                        .collect();
+                    for r in before {
+                        if let (Some(iface), Some(pk)) = (r.get("interface"), r.get("public-key"))
+                            && !after_keys.contains(&(iface.as_str(), pk.as_str()))
+                        {
+                            Self::run_cmd_best_effort(wg, &["set", iface, "peer", pk, "remove"]);
+                        }
+                    }
+                    for r in after {
+                        let (Some(iface), Some(pk)) = (r.get("interface"), r.get("public-key")) else {
+                            continue;
+                        };
+                        if r.get("disabled").map(String::as_str) == Some("yes") {
+                            Self::run_cmd_best_effort(wg, &["set", iface, "peer", pk, "remove"]);
+                            continue;
+                        }
+                        let mut args: Vec<String> = vec![
+                            "set".into(),
+                            iface.clone(),
+                            "peer".into(),
+                            pk.clone(),
+                        ];
+                        if let Some(allowed) = r.get("allowed-address").filter(|s| !s.is_empty()) {
+                            args.push("allowed-ips".into());
+                            args.push(allowed.clone());
+                        }
+                        if let Some(ep) = r.get("endpoint-address").filter(|s| !s.is_empty()) {
+                            let port = r.get("endpoint-port").map(String::as_str).unwrap_or("13231");
+                            args.push("endpoint".into());
+                            args.push(format!("{ep}:{port}"));
+                        }
+                        if let Some(ka) = r.get("persistent-keepalive").filter(|s| !s.is_empty() && *s != "0") {
+                            args.push("persistent-keepalive".into());
+                            args.push(ka.trim_end_matches('s').to_string());
+                        }
+                        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        Self::run_cmd_checked(wg, &refs)?;
+                    }
+                }
+                "interface/vxlan" => {
+                    let after_names: BTreeSet<&str> = after
+                        .iter()
+                        .filter_map(|r| r.get("name").map(String::as_str))
+                        .collect();
+                    for r in before {
+                        if let Some(name) = r.get("name")
+                            && !after_names.contains(name.as_str())
+                        {
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
+                    }
+                    for r in after {
+                        let Some(name) = r.get("name") else {
+                            continue;
+                        };
+                        if self.find_ifindex(name).is_err() {
+                            let vni = r.get("vni").map(String::as_str).unwrap_or("1");
+                            let port = r.get("port").map(String::as_str).unwrap_or("8472");
+                            let mut args: Vec<String> = vec![
+                                "link".into(),
+                                "add".into(),
+                                name.clone(),
+                                "type".into(),
+                                "vxlan".into(),
+                                "id".into(),
+                                vni.into(),
+                                "dstport".into(),
+                                port.into(),
+                            ];
+                            if let Some(local) = r.get("local-address").filter(|s| !s.is_empty()) {
+                                args.push("local".into());
+                                args.push(local.clone());
+                            }
+                            if let Some(remote) = r.get("remote-address").filter(|s| !s.is_empty()) {
+                                args.push("remote".into());
+                                args.push(remote.clone());
+                            }
+                            if let Some(dev) = r.get("interface").filter(|s| !s.is_empty()) {
+                                args.push("dev".into());
+                                args.push(dev.clone());
+                            }
+                            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                            Self::run_cmd_checked(ip, &refs)?;
+                        }
+                        if let Some(mtu) = r.get("mtu").filter(|s| !s.is_empty()) {
+                            Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, "mtu", mtu]);
+                        }
+                        let state = if r.get("disabled").map(String::as_str) == Some("yes") {
+                            "down"
+                        } else {
+                            "up"
+                        };
+                        Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                    }
+                }
+                "interface/bonding" => {
+                    let after_names: BTreeSet<&str> = after
+                        .iter()
+                        .filter_map(|r| r.get("name").map(String::as_str))
+                        .collect();
+                    for r in before {
+                        if let Some(name) = r.get("name")
+                            && !after_names.contains(name.as_str())
+                        {
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
+                    }
+                    for r in after {
+                        let Some(name) = r.get("name") else {
+                            continue;
+                        };
+                        let mode = r.get("mode").map(String::as_str).unwrap_or("802.3ad");
+                        if self.find_ifindex(name).is_err() {
+                            Self::run_cmd_checked(
+                                ip,
+                                &["link", "add", name, "type", "bond", "mode", mode],
+                            )?;
+                        }
+                        if let Some(slaves) = r.get("slaves").filter(|s| !s.is_empty()) {
+                            for slave in slaves.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                Self::run_cmd_best_effort(ip, &["link", "set", "dev", slave, "down"]);
+                                Self::run_cmd_best_effort(
+                                    ip,
+                                    &["link", "set", "dev", slave, "master", name],
+                                );
+                                Self::run_cmd_best_effort(ip, &["link", "set", "dev", slave, "up"]);
+                            }
+                        }
+                        if let Some(mtu) = r.get("mtu").filter(|s| !s.is_empty()) {
+                            Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, "mtu", mtu]);
+                        }
+                        let state = if r.get("disabled").map(String::as_str) == Some("yes") {
+                            "down"
+                        } else {
+                            "up"
+                        };
+                        Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                    }
+                }
+                "interface/macvlan" => {
+                    let after_names: BTreeSet<&str> = after
+                        .iter()
+                        .filter_map(|r| r.get("name").map(String::as_str))
+                        .collect();
+                    for r in before {
+                        if let Some(name) = r.get("name")
+                            && !after_names.contains(name.as_str())
+                        {
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
+                    }
+                    for r in after {
+                        let (Some(name), Some(parent)) = (r.get("name"), r.get("interface")) else {
+                            continue;
+                        };
+                        let mode = r.get("mode").map(String::as_str).unwrap_or("bridge");
+                        if self.find_ifindex(name).is_err() {
+                            Self::run_cmd_checked(
+                                ip,
+                                &["link", "add", name, "link", parent, "type", "macvlan", "mode", mode],
+                            )?;
+                        }
+                        let state = if r.get("disabled").map(String::as_str) == Some("yes") {
+                            "down"
+                        } else {
+                            "up"
+                        };
+                        Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                    }
+                }
+                "interface/veth" => {
+                    let after_names: BTreeSet<&str> = after
+                        .iter()
+                        .filter_map(|r| r.get("name").map(String::as_str))
+                        .collect();
+                    for r in before {
+                        if let Some(name) = r.get("name")
+                            && !after_names.contains(name.as_str())
+                        {
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
+                    }
+                    for r in after {
+                        let Some(name) = r.get("name") else {
+                            continue;
+                        };
+                        if self.find_ifindex(name).is_err() {
+                            let peer = format!("{name}-peer");
+                            Self::run_cmd_checked(
+                                ip,
+                                &["link", "add", name, "type", "veth", "peer", "name", &peer],
+                            )?;
+                        }
+                        let state = if r.get("disabled").map(String::as_str) == Some("yes") {
+                            "down"
+                        } else {
+                            "up"
+                        };
+                        Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                    }
+                }
+                "interface/vrrp" => {
+                    let after_names: BTreeSet<&str> = after
+                        .iter()
+                        .filter_map(|r| r.get("name").map(String::as_str))
+                        .collect();
+                    for r in before {
+                        if let Some(name) = r.get("name")
+                            && !after_names.contains(name.as_str())
+                        {
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
+                    }
+                    for r in after {
+                        let (Some(name), Some(parent)) = (r.get("name"), r.get("interface")) else {
+                            continue;
+                        };
+                        let vrid: u8 = r.get("vrid").and_then(|v| v.parse().ok()).unwrap_or(1);
+                        let mac = format!("00:00:5e:00:01:{vrid:02x}");
+                        if self.find_ifindex(name).is_err() {
+                            Self::run_cmd_checked(
+                                ip,
+                                &[
+                                    "link", "add", name, "link", parent, "address", &mac, "type",
+                                    "macvlan", "mode", "bridge",
+                                ],
+                            )?;
+                        }
+                        let state = if r.get("disabled").map(String::as_str) == Some("yes") {
+                            "down"
+                        } else {
+                            "up"
+                        };
+                        Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                    }
+                }
+                "queue/simple" | "queue/tree" | "queue/type" => {
+                    let tc = Self::tc_bin();
+                    if !Path::new(tc).exists() {
+                        return Ok(());
+                    }
+                    let all_ifaces: Vec<String> = self
+                        .list_interfaces()
+                        .into_iter()
+                        .map(|i| i.name)
+                        .collect();
+                    let simple_rows = self.shadow.list_generic("queue/simple");
+                    let type_rows = self.shadow.list_generic("queue/type");
+                    let mut touched: BTreeSet<String> = BTreeSet::new();
+                    for r in &simple_rows {
+                        if r.get("disabled").map(String::as_str) == Some("yes") {
+                            continue;
+                        }
+                        let target = r.get("target").map(String::as_str).unwrap_or("");
+                        let iface = if all_ifaces.iter().any(|i| i == target) {
+                            target.to_string()
+                        } else if let Some(first) = all_ifaces.first() {
+                            first.clone()
+                        } else {
+                            continue;
+                        };
+                        let max_lim = r.get("max-limit").map(String::as_str).unwrap_or("0/0");
+                        let rate_raw = max_lim.split('/').next().unwrap_or("0").trim();
+                        let q_name = r.get("queue").map(String::as_str).unwrap_or("fq-codel");
+                        let kind = type_rows
+                            .iter()
+                            .find(|qt| qt.get("name").map(String::as_str) == Some(q_name))
+                            .and_then(|qt| qt.get("kind").map(String::as_str))
+                            .unwrap_or(q_name);
+                        let rate_tc = if rate_raw.is_empty() || rate_raw == "0" {
+                            None
+                        } else if rate_raw.ends_with(['k', 'K', 'm', 'M', 'g', 'G']) {
+                            let (n, u) = rate_raw.split_at(rate_raw.len() - 1);
+                            Some(format!("{n}{}bit", u.to_ascii_lowercase()))
+                        } else {
+                            Some(format!("{rate_raw}bit"))
+                        };
+                        match kind {
+                            "cake" => {
+                                if let Some(bw) = rate_tc {
+                                    Self::run_cmd_best_effort(
+                                        tc,
+                                        &["qdisc", "replace", "dev", &iface, "root", "cake", "bandwidth", &bw, "diffserv3"],
+                                    );
+                                } else {
+                                    Self::run_cmd_best_effort(
+                                        tc,
+                                        &["qdisc", "replace", "dev", &iface, "root", "cake", "diffserv3"],
+                                    );
+                                }
+                            }
+                            _ => {
+                                if let Some(bw) = rate_tc {
+                                    Self::run_cmd_best_effort(
+                                        tc,
+                                        &["qdisc", "replace", "dev", &iface, "root", "handle", "1:", "htb", "default", "10"],
+                                    );
+                                    Self::run_cmd_best_effort(
+                                        tc,
+                                        &["class", "replace", "dev", &iface, "parent", "1:", "classid", "1:10", "htb", "rate", &bw],
+                                    );
+                                    Self::run_cmd_best_effort(
+                                        tc,
+                                        &["qdisc", "replace", "dev", &iface, "parent", "1:10", "fq_codel"],
+                                    );
+                                } else {
+                                    Self::run_cmd_best_effort(
+                                        tc,
+                                        &["qdisc", "replace", "dev", &iface, "root", "fq_codel"],
+                                    );
+                                }
+                            }
+                        }
+                        touched.insert(iface);
+                    }
+                    // Clear root qdisc if all simple queues were removed for a previously queued target
+                    for r in before {
+                        if let Some(target) = r.get("target")
+                            && all_ifaces.iter().any(|i| i == target)
+                            && !touched.contains(target)
+                        {
+                            Self::run_cmd_best_effort(tc, &["qdisc", "del", "dev", target, "root"]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    fn dhcp_pid_path(iface: &str) -> String {
+        format!("/run/openros-dhcp-{iface}.pid")
+    }
+
+    fn dhcp_cfg_path(iface: &str) -> String {
+        format!("/run/openros-dhcp-{iface}.cfg")
+    }
+
+    fn dhcp_state_path(iface: &str) -> String {
+        format!("/run/openros-dhcp-{iface}.state")
+    }
+
+    fn ensure_dhcp_hook_script() -> String {
+        let primary = "/sbin/openros-dhcp-hook";
+        if Path::new(primary).exists() {
+            return primary.to_string();
+        }
+        let fallback = "/run/openros-dhcp-hook.sh";
+        let script = r#"#!/bin/sh
+CFG="/run/openros-dhcp-${interface}.cfg"
+STATE="/run/openros-dhcp-${interface}.state"
+ADD_DEFAULT_ROUTE=yes
+USE_PEER_DNS=yes
+[ -f "$CFG" ] && . "$CFG"
+
+case "$1" in
+  deconfig)
+    ip addr flush dev "$interface" 2>/dev/null || true
+    printf 'status=searching\naddress=\ngateway=\n' > "$STATE"
+    ;;
+  bound|renew)
+    MASK="${mask:-24}"
+    ip link set "$interface" up 2>/dev/null || true
+    ip addr replace "${ip}/${MASK}" dev "$interface" 2>/dev/null || true
+    GW=""
+    if [ -n "$router" ]; then
+      GW="$(echo "$router" | awk '{print $1}')"
+      if [ "$ADD_DEFAULT_ROUTE" = "yes" ]; then
+        ip route replace default via "$GW" dev "$interface" metric 1 2>/dev/null || true
+      fi
+    fi
+    if [ "$USE_PEER_DNS" = "yes" ] && [ -n "$dns" ]; then
+      : > /etc/resolv.conf
+      for d in $dns; do
+        echo "nameserver $d" >> /etc/resolv.conf
+      done
+    fi
+    printf 'status=bound\naddress=%s/%s\ngateway=%s\n' "$ip" "$MASK" "$GW" > "$STATE"
+    ;;
+esac
+exit 0
+"#;
+        let _ = fs::write(fallback, script);
+        let _ = std::process::Command::new("chmod")
+            .args(["+x", fallback])
+            .status();
+        fallback.to_string()
+    }
+
+    fn start_udhcpc(
+        iface: &str,
+        add_default_route: bool,
+        use_peer_dns: bool,
+    ) -> Result<(), String> {
+        stop_udhcpc(iface);
+        let _ = fs::create_dir_all("/run");
+        let cfg = format!(
+            "ADD_DEFAULT_ROUTE={}\nUSE_PEER_DNS={}\n",
+            if add_default_route { "yes" } else { "no" },
+            if use_peer_dns { "yes" } else { "no" }
+        );
+        let _ = fs::write(dhcp_cfg_path(iface), cfg);
+        let _ = fs::write(
+            dhcp_state_path(iface),
+            "status=searching\naddress=\ngateway=\n",
+        );
+        let hook = ensure_dhcp_hook_script();
+        let pid_file = dhcp_pid_path(iface);
+        match std::process::Command::new("udhcpc")
+            .args([
+                "-b",
+                "-R",
+                "-i",
+                iface,
+                "-p",
+                &pid_file,
+                "-s",
+                &hook,
+                "-T",
+                "2",
+                "-t",
+                "3",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("failed to start udhcpc on '{iface}': {e}")),
+        }
+    }
+
+    fn signal_udhcpc(iface: &str, sig: &str) -> bool {
+        let Ok(pid_raw) = fs::read_to_string(dhcp_pid_path(iface)) else {
+            return false;
+        };
+        let pid = pid_raw.trim();
+        if pid.is_empty() {
+            return false;
+        }
+        std::process::Command::new("kill")
+            .args([sig, pid])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn stop_udhcpc(iface: &str) {
+        let _ = signal_udhcpc(iface, "-TERM");
+        let _ = fs::remove_file(dhcp_pid_path(iface));
+        let _ = fs::remove_file(dhcp_state_path(iface));
     }
 }
 

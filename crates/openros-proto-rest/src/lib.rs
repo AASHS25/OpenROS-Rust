@@ -30,29 +30,320 @@ const WEBFIG_HTML: &str = r#"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>OpenROS-Rust WebFig</title>
 <style>
-  body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
-  .card{background:#1e293b;border-radius:12px;padding:20px;max-width:900px;margin:0 auto 16px;box-shadow:0 4px 20px rgba(0,0,0,.3)}
-  h1{margin:0 0 8px;color:#38bdf8}
-  pre{background:#020617;padding:12px;border-radius:8px;overflow:auto;font-size:13px}
-  button{background:#0ea5e9;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer;margin-right:8px}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;display:flex;min-height:100vh}
+  aside{width:230px;background:#111827;border-right:1px solid #1f2937;padding:14px 10px;display:flex;flex-direction:column;gap:2px;overflow-y:auto}
+  aside h1{font-size:17px;margin:0 0 8px 8px;color:#f97316;letter-spacing:.3px}
+  .sec{font-size:10px;color:#64748b;text-transform:uppercase;letter-spacing:.8px;margin:10px 8px 4px;font-weight:700}
+  aside button{background:transparent;color:#cbd5e1;border:0;text-align:left;padding:7px 11px;border-radius:7px;cursor:pointer;font-size:13px}
+  aside button:hover,aside button.active{background:#1e293b;color:#fff}
+  .shell{flex:1;display:flex;flex-direction:column;min-width:0}
+  header{background:#111827;border-bottom:1px solid #1f2937;padding:10px 20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  header .title{font-weight:700;color:#f8fafc;margin-right:auto}
+  main{flex:1;padding:20px;overflow:auto}
+  .card{background:#111827;border:1px solid #1f2937;border-radius:11px;padding:16px;margin-bottom:14px}
+  h2{margin:0 0 10px;font-size:16px;color:#f8fafc}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:7px 9px;border-bottom:1px solid #1f2937;word-break:break-word}
+  th{color:#94a3b8;font-weight:600;text-transform:uppercase;font-size:11px}
+  input,select,textarea{background:#0b1120;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:6px 9px;font-size:13px}
+  .btn{background:#f97316;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px;font-weight:600}
+  .btn.sec-btn{background:#1e293b;color:#e2e8f0;border:1px solid #334155}
+  .btn.safe-on{background:#dc2626}
+  .btn.del{background:#dc2626;padding:4px 8px;font-size:11px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center}
+  pre{background:#020617;border:1px solid #1e293b;padding:12px;border-radius:8px;overflow:auto;font-size:12px;min-height:180px;max-height:460px;white-space:pre-wrap}
+  .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;background:#1e293b;color:#38bdf8}
+  #authbar{margin-top:auto;padding-top:10px;border-top:1px solid #1f2937;display:flex;flex-direction:column;gap:6px}
 </style>
 </head>
 <body>
-  <div class="card">
-    <h1>OpenROS-Rust WebFig</h1>
-    <p>Linux 7.3 LTS RouterOS-compatible management console</p>
-    <button onclick="load('/rest/system/resource')">Resources</button>
-    <button onclick="load('/rest/interface')">Interfaces</button>
-    <button onclick="load('/rest/ip/address')">IP Addresses</button>
-    <button onclick="load('/rest/ip/route')">Routes</button>
-    <button onclick="load('/rest/ip/firewall/filter')">Firewall Filter</button>
+<aside>
+  <h1>OpenROS-Rust</h1>
+  <div class="sec">Overview</div>
+  <button class="active" onclick="showTab('dashboard',this)">Dashboard</button>
+  <button onclick="showTab('interfaces',this)">Interfaces &amp; Bridge</button>
+  <button onclick="showTab('vlans',this)">VLANs</button>
+  <button onclick="showTab('wireguard',this)">WireGuard VPN</button>
+  <button onclick="showTab('tunnels',this)">VXLAN / Bonding / VRRP</button>
+  <button onclick="showTab('queues',this)">Queues (QoS)</button>
+  <div class="sec">IP &amp; Routing</div>
+  <button onclick="showTab('addresses',this)">IP Addresses</button>
+  <button onclick="showTab('routes',this)">IP Routes</button>
+  <button onclick="showTab('arp',this)">ARP Table</button>
+  <button onclick="showTab('dhcp',this)">DHCP Client / Server</button>
+  <button onclick="showTab('dns',this)">DNS Settings &amp; Static</button>
+  <button onclick="showTab('firewall',this)">Firewall &amp; NAT</button>
+  <button onclick="showTab('services',this)">IP Services</button>
+  <div class="sec">System</div>
+  <button onclick="showTab('users',this)">Users &amp; Groups</button>
+  <button onclick="showTab('ntp',this)">NTP Client</button>
+  <button onclick="showTab('scripts',this)">Scripts &amp; Scheduler</button>
+  <button onclick="showTab('files',this)">Files &amp; Backup</button>
+  <button onclick="showTab('log',this)">Log</button>
+  <button onclick="showTab('terminal',this)">Web Terminal</button>
+  <div id="authbar">
+    <input id="u" value="admin" placeholder="User">
+    <input id="p" type="password" value="" placeholder="Password (empty)">
+    <button class="btn" onclick="renderTab()">Login / Refresh</button>
   </div>
-  <div class="card"><pre id="out">Click a menu above to query /rest/*</pre></div>
+</aside>
+<div class="shell">
+  <header>
+    <span class="title" id="hdr_id">OpenROS-Rust WebFig</span>
+    <button class="btn sec-btn" onclick="execQuick('/undo')">Undo</button>
+    <button class="btn sec-btn" onclick="execQuick('/redo')">Redo</button>
+    <button class="btn sec-btn" id="safe_btn" onclick="toggleSafe()">Safe Mode: OFF</button>
+    <button class="btn sec-btn" onclick="renderTab()">Refresh</button>
+  </header>
+  <main id="content"></main>
+</div>
 <script>
-async function load(path){
-  const r = await fetch(path, {headers: {'X-OpenROS-Request': '1'}});
-  document.getElementById('out').textContent = await r.text();
+let currentTab = 'dashboard';
+let safeActive = false;
+function authHdr(){
+  const u = document.getElementById('u').value || 'admin';
+  const p = document.getElementById('p').value || '';
+  return {'Authorization':'Basic '+btoa(u+':'+p),'X-OpenROS-Request':'1','Content-Type':'application/json'};
 }
+async function api(method, path, body){
+  const opts = {method, headers: authHdr()};
+  if(body !== undefined) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  const txt = await r.text();
+  let data; try{data=JSON.parse(txt)}catch{data=txt}
+  if(!r.ok) throw new Error(data.message || ('HTTP '+r.status));
+  return data;
+}
+async function execCmd(command){
+  return api('POST','/rest/exec',{command});
+}
+async function execQuick(cmd){
+  try{ await execCmd(cmd); renderTab(); }catch(e){ alert(e.message); }
+}
+async function toggleSafe(){
+  await execQuick(safeActive ? 'safe-mode release' : 'safe-mode take');
+  safeActive = !safeActive;
+  const b = document.getElementById('safe_btn');
+  b.textContent = safeActive ? 'Safe Mode: ON' : 'Safe Mode: OFF';
+  b.className = safeActive ? 'btn safe-on' : 'btn sec-btn';
+}
+function showTab(t, btn){
+  currentTab = t;
+  document.querySelectorAll('aside button').forEach(b=>b.classList.remove('active'));
+  if(btn) btn.classList.add('active');
+  renderTab();
+}
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function tbl(cols, rows, act){
+  let h = '<table><thead><tr>'+cols.map(c=>'<th>'+esc(c)+'</th>').join('')+(act?'<th>Action</th>':'')+'</tr></thead><tbody>';
+  for(const r of (rows||[])){
+    h += '<tr>'+cols.map(c=>'<td>'+esc(r[c]??'')+'</td>').join('')+(act?'<td>'+act(r)+'</td>':'')+'</tr>';
+  }
+  return h + '</tbody></table>';
+}
+async function renderTab(){
+  const el = document.getElementById('content');
+  try{
+    if(currentTab==='dashboard'){
+      const [id, res] = await Promise.all([api('GET','/rest/system/identity'), api('GET','/rest/system/resource')]);
+      const r = res[0]||{}; const n = (id[0]||{}).name||'OpenROS';
+      document.getElementById('hdr_id').textContent = n + ' · WebFig';
+      el.innerHTML = `<div class="card"><h2>${esc(n)} <span class="badge">${esc(r.version||'OpenROS-Rust')}</span></h2>
+        <div class="row">
+          <input id="new_id" value="${esc(n)}" placeholder="Router Identity">
+          <button class="btn" onclick="execQuick('/system identity set name='+JSON.stringify(document.getElementById('new_id').value))">Set Identity</button>
+        </div>
+        ${tbl(['kernel','architecture','uptime','free-memory','total-memory','cpu-count'], [r])}</div>`;
+    } else if(currentTab==='interfaces'){
+      const [ifaces, brs, ports] = await Promise.all([
+        api('GET','/rest/interface'), api('GET','/rest/interface/bridge'), api('GET','/rest/interface/bridge/port')
+      ]);
+      el.innerHTML = `<div class="card"><h2>Interfaces</h2>${tbl(['name','type','mtu','mac-address','disabled'], ifaces, r=>
+        `<button class="btn sec-btn" onclick="execQuick('/interface ${r.disabled==='yes'?'enable':'disable'} ${esc(r.name)}')">${r.disabled==='yes'?'Enable':'Disable'}</button>`)}</div>
+      <div class="card"><h2>Bridges</h2>
+        <div class="row"><input id="br_n" placeholder="bridge1"><button class="btn" onclick="execQuick('/interface bridge add name='+document.getElementById('br_n').value)">Add Bridge</button></div>
+        ${tbl(['.id','name','mtu','vlan-filtering','disabled'], brs, r=>`<button class="btn del" onclick="execQuick('/interface bridge remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>Bridge Ports</h2>
+        <div class="row"><input id="bp_b" placeholder="bridge1"><input id="bp_i" placeholder="ether2"><button class="btn" onclick="execQuick('/interface bridge port add bridge='+document.getElementById('bp_b').value+' interface='+document.getElementById('bp_i').value)">Add Port</button></div>
+        ${tbl(['.id','bridge','interface','pvid'], ports, r=>`<button class="btn del" onclick="execQuick('/interface bridge port remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
+    } else if(currentTab==='vlans'){
+      const rows = await api('GET','/rest/interface/vlan');
+      el.innerHTML = `<div class="card"><h2>802.1Q VLANs</h2>
+        <div class="row"><input id="vl_n" placeholder="vlan10"><input id="vl_i" placeholder="ether1" value="ether1"><input id="vl_id" placeholder="10">
+        <button class="btn" onclick="execQuick('/interface vlan add name='+document.getElementById('vl_n').value+' interface='+document.getElementById('vl_i').value+' vlan-id='+document.getElementById('vl_id').value)">Add VLAN</button></div>
+        ${tbl(['.id','name','interface','vlan-id','mtu','disabled'], rows, r=>`<button class="btn del" onclick="execQuick('/interface vlan remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
+    } else if(currentTab==='addresses'){
+      const rows = await api('GET','/rest/ip/address');
+      el.innerHTML = `<div class="card"><h2>IP Addresses</h2>
+        <div class="row">
+          <input id="ip_a" placeholder="192.168.88.1/24"><input id="ip_i" placeholder="ether1" value="ether1"><input id="ip_c" placeholder="comment">
+          <button class="btn" onclick="addIp()">Add IP</button>
+        </div>
+        ${tbl(['.id','address','network','interface','disabled','comment'], rows, r=>`<button class="btn del" onclick="delIp('${esc(r['.id'])}')">Remove</button>`)}</div>`;
+    } else if(currentTab==='routes'){
+      const rows = await api('GET','/rest/ip/route');
+      el.innerHTML = `<div class="card"><h2>IP Routes</h2>
+        <div class="row">
+          <input id="rt_d" placeholder="0.0.0.0/0" value="0.0.0.0/0"><input id="rt_g" placeholder="gateway">
+          <button class="btn" onclick="addRoute()">Add Route</button>
+        </div>
+        ${tbl(['.id','dst-address','gateway','distance','disabled','comment'], rows, r=>`<button class="btn del" onclick="delRoute('${esc(r['.id'])}')">Remove</button>`)}</div>`;
+    } else if(currentTab==='arp'){
+      const rows = await api('GET','/rest/ip/arp');
+      el.innerHTML = `<div class="card"><h2>ARP Table</h2>${tbl(['.id','address','mac-address','interface'], rows)}</div>`;
+    } else if(currentTab==='dhcp'){
+      const [cli, srv, pools, nets, leases] = await Promise.all([
+        api('GET','/rest/ip/dhcp-client'), api('GET','/rest/ip/dhcp-server'), api('GET','/rest/ip/pool'),
+        api('GET','/rest/ip/dhcp-server/network'), api('GET','/rest/ip/dhcp-server/lease')
+      ]);
+      el.innerHTML = `<div class="card"><h2>DHCP Client</h2>
+        <div class="row"><input id="dc_i" placeholder="ether1" value="ether1"><button class="btn" onclick="execQuick('/ip dhcp-client add interface='+document.getElementById('dc_i').value)">Add Client</button></div>
+        ${tbl(['.id','interface','status','address','gateway','disabled'], cli, r=>`<button class="btn del" onclick="execQuick('/ip dhcp-client remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>IP Pools</h2>
+        <div class="row"><input id="pl_n" placeholder="lan-pool"><input id="pl_r" placeholder="192.168.88.100-192.168.88.199"><button class="btn" onclick="execQuick('/ip pool add name='+document.getElementById('pl_n').value+' ranges='+document.getElementById('pl_r').value)">Add Pool</button></div>
+        ${tbl(['.id','name','ranges'], pools, r=>`<button class="btn del" onclick="execQuick('/ip pool remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>DHCP Servers</h2>
+        <div class="row"><input id="ds_n" placeholder="lan"><input id="ds_i" placeholder="ether2"><input id="ds_p" placeholder="lan-pool"><button class="btn" onclick="execQuick('/ip dhcp-server add name='+document.getElementById('ds_n').value+' interface='+document.getElementById('ds_i').value+' address-pool='+document.getElementById('ds_p').value)">Add Server</button></div>
+        ${tbl(['.id','name','interface','address-pool'], srv, r=>`<button class="btn del" onclick="execQuick('/ip dhcp-server remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>DHCP Networks &amp; Leases</h2>
+        ${tbl(['.id','address','gateway','dns-server'], nets)}
+        ${tbl(['.id','address','mac-address','server'], leases)}</div>`;
+    } else if(currentTab==='dns'){
+      const [dns, st] = await Promise.all([api('GET','/rest/ip/dns'), api('GET','/rest/ip/dns/static')]);
+      const d = dns[0]||{};
+      el.innerHTML = `<div class="card"><h2>DNS Settings</h2>
+        <div class="row">
+          <input id="dns_s" value="${esc(d.servers||'')}" placeholder="8.8.8.8,1.1.1.1">
+          <select id="dns_r"><option value="no" ${d['allow-remote-requests']==='no'?'selected':''}>Remote: no</option><option value="yes" ${d['allow-remote-requests']==='yes'?'selected':''}>Remote: yes</option></select>
+          <button class="btn" onclick="execQuick('/ip dns set servers='+document.getElementById('dns_s').value+' allow-remote-requests='+document.getElementById('dns_r').value)">Save DNS</button>
+        </div></div>
+      <div class="card"><h2>DNS Static Records</h2>
+        <div class="row"><input id="dst_n" placeholder="router.lan"><input id="dst_a" placeholder="192.168.88.1"><button class="btn" onclick="execQuick('/ip dns static add name='+document.getElementById('dst_n').value+' address='+document.getElementById('dst_a').value)">Add Static</button></div>
+        ${tbl(['.id','name','type','address'], st, r=>`<button class="btn del" onclick="execQuick('/ip dns static remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
+    } else if(currentTab==='firewall'){
+      const [flt, nat, al] = await Promise.all([
+        api('GET','/rest/ip/firewall/filter'), api('GET','/rest/ip/firewall/nat'), api('GET','/rest/ip/firewall/address-list')
+      ]);
+      el.innerHTML = `<div class="card"><h2>Firewall Filter</h2>
+        <div class="row"><select id="ff_c"><option>input</option><option>forward</option><option>output</option></select>
+        <select id="ff_a"><option>accept</option><option>drop</option><option>reject</option></select>
+        <input id="ff_p" placeholder="protocol (tcp/udp/icmp)"><input id="ff_dp" placeholder="dst-port">
+        <button class="btn" onclick="addFlt()">Add Filter</button></div>
+        ${tbl(['.id','chain','action','in-interface','protocol','dst-port'], flt, r=>`<button class="btn del" onclick="execQuick('/ip firewall filter remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>Firewall NAT</h2>
+        <div class="row"><select id="fn_c"><option>srcnat</option><option>dstnat</option></select>
+        <select id="fn_a"><option>masquerade</option><option>src-nat</option><option>dst-nat</option></select>
+        <input id="fn_o" placeholder="out-interface (ether1)">
+        <button class="btn" onclick="addNat()">Add NAT</button></div>
+        ${tbl(['.id','chain','action','out-interface','to-addresses'], nat, r=>`<button class="btn del" onclick="execQuick('/ip firewall nat remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>Address Lists</h2>${tbl(['.id','list','address'], al, r=>`<button class="btn del" onclick="execQuick('/ip firewall address-list remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
+    } else if(currentTab==='services'){
+      const rows = await api('GET','/rest/ip/service');
+      el.innerHTML = `<div class="card"><h2>IP Services</h2>${tbl(['name','port','address','disabled'], rows)}</div>`;
+    } else if(currentTab==='users'){
+      const [us, gs] = await Promise.all([api('GET','/rest/user'), api('GET','/rest/user/group')]);
+      el.innerHTML = `<div class="card"><h2>Users</h2>
+        <div class="row"><input id="un" placeholder="username"><select id="ug"><option>full</option><option>write</option><option>read</option></select><input id="up" type="password" placeholder="password">
+        <button class="btn" onclick="execQuick('/user add name='+document.getElementById('un').value+' group='+document.getElementById('ug').value+' password='+JSON.stringify(document.getElementById('up').value))">Add User</button></div>
+        ${tbl(['.id','name','group','disabled','comment'], us, r=>`<button class="btn del" onclick="execQuick('/user remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>Groups</h2>${tbl(['name','policy'], gs)}</div>`;
+    } else if(currentTab==='scripts'){
+      const [sc, sh] = await Promise.all([api('GET','/rest/system/script'), api('GET','/rest/system/scheduler')]);
+      el.innerHTML = `<div class="card"><h2>Scripts</h2>
+        <div class="row"><input id="sc_n" placeholder="name"><input id="sc_s" style="flex:1" placeholder=':put "hello"'>
+        <button class="btn" onclick="execQuick('/system script add name='+document.getElementById('sc_n').value+' source='+JSON.stringify(document.getElementById('sc_s').value))">Add Script</button></div>
+        ${tbl(['.id','name','source'], sc, r=>`<button class="btn sec-btn" onclick="execQuick('/system script run '+JSON.stringify('${esc(r.name)}'))">Run</button> <button class="btn del" onclick="execQuick('/system script remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>Scheduler</h2>${tbl(['.id','name','interval','on-event','disabled'], sh)}</div>`;
+    } else if(currentTab==='files'){
+      const rows = await api('GET','/rest/file');
+      el.innerHTML = `<div class="card"><h2>Backup &amp; Files</h2>
+        <div class="row"><input id="bk_n" placeholder="backup-name" value="router"><input id="bk_p" type="password" placeholder="passphrase">
+        <button class="btn" onclick="execQuick('/system backup save name='+document.getElementById('bk_n').value+(document.getElementById('bk_p').value?' password='+JSON.stringify(document.getElementById('bk_p').value):''))">Save Backup</button></div>
+        ${tbl(['name','type','size'], rows, r=>`<button class="btn del" onclick="execQuick('/file remove '+JSON.stringify('${esc(r.name)}'))">Remove</button>`)}</div>`;
+    } else if(currentTab==='log'){
+      const res = await execCmd('/log print');
+      el.innerHTML = `<div class="card"><h2>System &amp; Daemon Log</h2><pre>${esc(res.text||'(empty)')}</pre></div>`;
+    } else if(currentTab==='wireguard'){
+      const [wgs, peers] = await Promise.all([api('GET','/rest/interface/wireguard'), api('GET','/rest/interface/wireguard/peers')]);
+      el.innerHTML = `<div class="card"><h2>WireGuard Interfaces</h2>
+        <div class="row"><input id="wg_n" placeholder="wg0" value="wg0"><input id="wg_p" placeholder="13231" value="13231">
+        <button class="btn" onclick="execQuick('/interface wireguard add name='+document.getElementById('wg_n').value+' listen-port='+document.getElementById('wg_p').value)">Add WireGuard</button></div>
+        ${tbl(['.id','name','listen-port','mtu','public-key','disabled'], wgs, r=>`<button class="btn del" onclick="execQuick('/interface wireguard remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>WireGuard Peers</h2>
+        <div class="row"><input id="wgp_i" placeholder="wg0" value="wg0"><input id="wgp_k" placeholder="public-key"><input id="wgp_a" placeholder="10.10.0.2/32">
+        <button class="btn" onclick="execQuick('/interface wireguard peers add interface='+document.getElementById('wgp_i').value+' public-key='+JSON.stringify(document.getElementById('wgp_k').value)+' allowed-address='+document.getElementById('wgp_a').value)">Add Peer</button></div>
+        ${tbl(['.id','interface','public-key','allowed-address','endpoint-address'], peers, r=>`<button class="btn del" onclick="execQuick('/interface wireguard peers remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
+    } else if(currentTab==='tunnels'){
+      const [vx, bd, vr, eo] = await Promise.all([
+        api('GET','/rest/interface/vxlan'), api('GET','/rest/interface/bonding'),
+        api('GET','/rest/interface/vrrp'), api('GET','/rest/interface/eoip')
+      ]);
+      el.innerHTML = `<div class="card"><h2>VXLAN Tunnels</h2>
+        <div class="row"><input id="vx_n" placeholder="vxlan100"><input id="vx_v" placeholder="VNI (100)"><input id="vx_p" placeholder="8472" value="8472">
+        <button class="btn" onclick="execQuick('/interface vxlan add name='+document.getElementById('vx_n').value+' vni='+document.getElementById('vx_v').value+' port='+document.getElementById('vx_p').value)">Add VXLAN</button></div>
+        ${tbl(['.id','name','vni','port','mtu'], vx, r=>`<button class="btn del" onclick="execQuick('/interface vxlan remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>Bonding</h2>
+        <div class="row"><input id="bd_n" placeholder="bond1"><input id="bd_m" value="802.3ad">
+        <button class="btn" onclick="execQuick('/interface bonding add name='+document.getElementById('bd_n').value+' mode='+document.getElementById('bd_m').value)">Add Bond</button></div>
+        ${tbl(['.id','name','mode','slaves','mtu'], bd, r=>`<button class="btn del" onclick="execQuick('/interface bonding remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>VRRP &amp; EoIP</h2>
+        ${tbl(['.id','name','interface','vrid','priority'], vr)}
+        ${tbl(['.id','name','remote-address','tunnel-id','keepalive'], eo)}</div>`;
+    } else if(currentTab==='queues'){
+      const [qs, qt] = await Promise.all([api('GET','/rest/queue/simple'), api('GET','/rest/queue/type')]);
+      el.innerHTML = `<div class="card"><h2>Simple Queues (Linux tc QoS)</h2>
+        <div class="row"><input id="q_n" placeholder="wan-limit"><input id="q_t" placeholder="ether1" value="ether1"><input id="q_m" placeholder="10M/50M" value="10M/50M"><select id="q_k"><option>cake</option><option>fq-codel</option></select>
+        <button class="btn" onclick="execQuick('/queue simple add name='+document.getElementById('q_n').value+' target='+document.getElementById('q_t').value+' max-limit='+document.getElementById('q_m').value+' queue='+document.getElementById('q_k').value)">Add Queue</button></div>
+        ${tbl(['.id','name','target','max-limit','queue','priority'], qs, r=>`<button class="btn del" onclick="execQuick('/queue simple remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>Queue Types</h2>${tbl(['.id','name','kind'], qt)}</div>`;
+    } else if(currentTab==='ntp'){
+      const rows = await api('GET','/rest/system/ntp/client');
+      const n = rows[0]||{};
+      el.innerHTML = `<div class="card"><h2>NTP / SNTP Client</h2>
+        <div class="row"><select id="ntp_e"><option value="no" ${n.enabled==='no'?'selected':''}>Disabled</option><option value="yes" ${n.enabled==='yes'?'selected':''}>Enabled</option></select>
+        <input id="ntp_s" value="${esc(n.servers||'pool.ntp.org')}" placeholder="pool.ntp.org">
+        <button class="btn" onclick="execQuick('/system ntp client set enabled='+document.getElementById('ntp_e').value+' servers='+document.getElementById('ntp_s').value)">Save NTP</button></div>
+        ${tbl(['enabled','mode','servers','status','synced-server','system-offset'], rows)}</div>`;
+    } else if(currentTab==='terminal'){
+      el.innerHTML = `<div class="card"><h2>Web Terminal</h2>
+        <div class="row"><input id="cmd" style="flex:1" placeholder="/ping 127.0.0.1 count=2" onkeydown="if(event.key==='Enter')runCmd()">
+        <button class="btn" onclick="runCmd()">Run</button></div>
+        <pre id="term">OpenROS-Rust 0.1.0 (Linux 7.3 LTS)\nhttps://www.dionipe.id\n\n</pre></div>`;
+    }
+  }catch(e){
+    el.innerHTML = `<div class="card"><h2>Error</h2><pre>${esc(e.message)}</pre></div>`;
+  }
+}
+async function addIp(){
+  await api('PUT','/rest/ip/address',{address:document.getElementById('ip_a').value,interface:document.getElementById('ip_i').value,comment:document.getElementById('ip_c').value});
+  renderTab();
+}
+async function delIp(id){ await api('DELETE','/rest/ip/address/'+encodeURIComponent(id)); renderTab(); }
+async function addRoute(){
+  await api('PUT','/rest/ip/route',{'dst-address':document.getElementById('rt_d').value,gateway:document.getElementById('rt_g').value});
+  renderTab();
+}
+async function delRoute(id){ await api('DELETE','/rest/ip/route/'+encodeURIComponent(id)); renderTab(); }
+async function addFlt(){
+  let cmd = '/ip firewall filter add chain='+document.getElementById('ff_c').value+' action='+document.getElementById('ff_a').value;
+  const p = document.getElementById('ff_p').value.trim(); if(p) cmd += ' protocol='+p;
+  const dp = document.getElementById('ff_dp').value.trim(); if(dp) cmd += ' dst-port='+dp;
+  await execQuick(cmd);
+}
+async function addNat(){
+  let cmd = '/ip firewall nat add chain='+document.getElementById('fn_c').value+' action='+document.getElementById('fn_a').value;
+  const o = document.getElementById('fn_o').value.trim(); if(o) cmd += ' out-interface='+o;
+  await execQuick(cmd);
+}
+async function runCmd(){
+  const c = document.getElementById('cmd').value.trim(); if(!c) return;
+  const out = document.getElementById('term');
+  out.textContent += '> ' + c + '\n';
+  try{ const res = await execCmd(c); out.textContent += (res.text || JSON.stringify(res.rows)) + '\n'; }
+  catch(e){ out.textContent += 'error: ' + e.message + '\n'; }
+}
+renderTab();
 </script>
 </body>
 </html>
@@ -217,6 +508,35 @@ pub fn handle_http_request<B: SystemBackend>(
     }
 
     let menu_path = path_only.trim_start_matches("/rest/").trim_end_matches('/');
+
+    // Direct command execution endpoint for WebFig Terminal: POST /rest/exec {"command":"..."}
+    if menu_path == "exec" && req.method == "POST" {
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON {\"command\": \"...\"}"}),
+            );
+        };
+        let Some(cmd_line) = val.get("command").and_then(|v| v.as_str()) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "missing 'command' string"}),
+            );
+        };
+        let res = {
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            guard.execute(cmd_line, &actor)
+        };
+        return match res {
+            Ok(out) => HttpResponse::json(200, "OK", &json!({"text": out.text, "rows": out.rows})),
+            Err(err) => {
+                HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": err}))
+            }
+        };
+    }
+
     let (cmd, extra_args) = match req.method.as_str() {
         "GET" => (format!("/{menu_path} print"), Vec::new()),
         "PUT" => {
@@ -330,12 +650,42 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     B: SystemBackend,
 {
-    let mut buf = vec![0u8; MAX_HTTP_BYTES];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut expected_total: Option<usize> = None;
+
+    while raw.len() < MAX_HTTP_BYTES {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if expected_total.is_none()
+            && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let head = String::from_utf8_lossy(&raw[..hdr_end]);
+            let clen = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            expected_total = Some(hdr_end + 4 + clen);
+        }
+        if let Some(total) = expected_total
+            && raw.len() >= total
+        {
+            break;
+        }
+    }
+    if raw.is_empty() {
         return Ok(());
     }
-    let resp = match parse_http_request(&buf[..n]) {
+    let resp = match parse_http_request(&raw) {
         Some(req) => handle_http_request(&req, &engine, &auth),
         None => HttpResponse::json(
             400,

@@ -506,13 +506,20 @@ pub fn apply_nftables(state: &StateSnapshot) -> Result<String, String> {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        let mut child = Command::new("nft")
+        let mut child = match Command::new("nft")
             .args(["-f", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("failed to spawn nft: {e}"))?;
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Minimal rootfs without userspace `nft` binary: keep rules persisted & exportable.
+                return Ok(script);
+            }
+            Err(e) => return Err(format!("failed to spawn nft: {e}")),
+        };
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(script.as_bytes())

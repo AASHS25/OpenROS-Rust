@@ -5,10 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+openros-auth = { path = "../openros-auth" }
+openros-backup = { path = "../openros-backup" }
+openros-daemons = { path = "../openros-daemons" }
 openros-firewall = { path = "../openros-firewall" }
 openros-model = { path = "../openros-model" }
+openros-qos = { path = "../openros-qos" }
 openros-store = { path = "../openros-store" }
 openros-sys = { path = "../openros-sys" }
+openros-vpn = { path = "../openros-vpn" }
 
 [lints]
 workspace = true

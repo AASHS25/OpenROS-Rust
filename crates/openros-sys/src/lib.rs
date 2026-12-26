@@ -44,11 +44,31 @@ pub struct InterfaceListMemberRecord {
     pub comment: String,
 }
 
+/// Compute the network address for an IPv4 CIDR (e.g. `192.168.88.1/24` -> `192.168.88.0`).
+/// For `/32`, returns the IP itself unless an explicit peer network is specified.
+pub fn compute_ipv4_network(cidr: &str) -> String {
+    if let Some((IpAddr::V4(ip), prefix)) = openros_model::Value::parse_cidr(cidr) {
+        let mask: u32 = if prefix == 0 {
+            0
+        } else {
+            !0u32 << (32 - prefix)
+        };
+        let net = Ipv4Addr::from(u32::from(ip) & mask);
+        net.to_string()
+    } else {
+        String::new()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpAddressRecord {
     pub id: String,
     pub address: String,
+    #[serde(default)]
+    pub network: String,
     pub interface: String,
+    #[serde(default)]
+    pub dynamic: bool,
     pub disabled: bool,
     pub comment: String,
 }
@@ -58,8 +78,63 @@ pub struct RouteRecord {
     pub id: String,
     pub dst_address: String,
     pub gateway: String,
+    #[serde(default)]
+    pub interface: String,
     pub distance: u8,
+    #[serde(default)]
+    pub blackhole: bool,
+    #[serde(default)]
+    pub dynamic: bool,
     pub disabled: bool,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_mtu")]
+    pub mtu: u32,
+    #[serde(default)]
+    pub vlan_filtering: bool,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub comment: String,
+}
+
+fn default_mtu() -> u32 {
+    1500
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgePortRecord {
+    pub id: String,
+    pub bridge: String,
+    pub interface: String,
+    #[serde(default = "default_pvid")]
+    pub pvid: u16,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub comment: String,
+}
+
+fn default_pvid() -> u16 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlanRecord {
+    pub id: String,
+    pub name: String,
+    pub interface: String,
+    pub vlan_id: u16,
+    #[serde(default = "default_mtu")]
+    pub mtu: u32,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
     pub comment: String,
 }
 
@@ -242,6 +317,14 @@ pub struct StateSnapshot {
     pub dns: DnsSettings,
     #[serde(default)]
     pub dns_static: Vec<DnsStaticRecord>,
+    #[serde(default)]
+    pub bridges: Vec<BridgeRecord>,
+    #[serde(default)]
+    pub bridge_ports: Vec<BridgePortRecord>,
+    #[serde(default)]
+    pub vlans: Vec<VlanRecord>,
+    #[serde(default)]
+    pub generic_tables: BTreeMap<String, Vec<BTreeMap<String, String>>>,
 }
 
 /// Trait implemented by platform backends (Linux 7.3 LTS, Mock, future FreeBSD).
@@ -256,6 +339,42 @@ pub trait SystemBackend: Send {
     fn list_interfaces(&self) -> Vec<InterfaceRecord>;
     fn set_interface_disabled(&mut self, name: &str, disabled: bool) -> Result<(), String>;
     fn set_interface_mtu(&mut self, name: &str, mtu: u32) -> Result<(), String>;
+    fn rename_interface(&mut self, old_name: &str, new_name: &str) -> Result<(), String>;
+
+    fn list_bridges(&self) -> Vec<BridgeRecord>;
+    fn add_bridge(
+        &mut self,
+        name: String,
+        mtu: u32,
+        vlan_filtering: bool,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String>;
+    fn remove_bridge(&mut self, id_or_name: &str) -> Result<(), String>;
+    fn set_bridge_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String>;
+
+    fn list_bridge_ports(&self) -> Vec<BridgePortRecord>;
+    fn add_bridge_port(
+        &mut self,
+        bridge: String,
+        interface: String,
+        pvid: u16,
+        comment: String,
+    ) -> Result<String, String>;
+    fn remove_bridge_port(&mut self, id_or_index: &str) -> Result<(), String>;
+
+    fn list_vlans(&self) -> Vec<VlanRecord>;
+    fn add_vlan(
+        &mut self,
+        name: String,
+        interface: String,
+        vlan_id: u16,
+        mtu: u32,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String>;
+    fn remove_vlan(&mut self, id_or_name: &str) -> Result<(), String>;
+    fn set_vlan_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String>;
 
     fn list_interface_lists(&self) -> Vec<InterfaceListRecord>;
     fn add_interface_list(
@@ -283,6 +402,26 @@ pub trait SystemBackend: Send {
         interface: String,
         comment: String,
     ) -> Result<String, String>;
+    fn add_address_opts(
+        &mut self,
+        address: String,
+        interface: String,
+        network: Option<String>,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        let _ = (network, disabled);
+        self.add_address(address, interface, comment)
+    }
+    fn set_address(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        interface: Option<String>,
+        network: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String>;
     fn remove_address(&mut self, id_or_index: &str) -> Result<(), String>;
     fn set_address_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String>;
 
@@ -294,6 +433,15 @@ pub trait SystemBackend: Send {
         distance: u8,
         comment: String,
     ) -> Result<String, String>;
+    fn set_route(
+        &mut self,
+        id_or_index: &str,
+        dst: Option<String>,
+        gateway: Option<String>,
+        distance: Option<u8>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String>;
     fn remove_route(&mut self, id_or_index: &str) -> Result<(), String>;
     fn set_route_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String>;
 
@@ -351,6 +499,22 @@ pub trait SystemBackend: Send {
         params: BTreeMap<String, String>,
         comment: String,
     ) -> Result<String, String>;
+    fn set_firewall_rule(
+        &mut self,
+        table: &str,
+        id_or_index: &str,
+        chain: Option<String>,
+        action: Option<String>,
+        params: BTreeMap<String, String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String>;
+    fn move_firewall_rule(
+        &mut self,
+        table: &str,
+        id_or_index: &str,
+        destination: usize,
+    ) -> Result<(), String>;
     fn remove_firewall_rule(&mut self, table: &str, id_or_index: &str) -> Result<(), String>;
     fn set_firewall_rule_disabled(
         &mut self,
@@ -391,6 +555,16 @@ pub trait SystemBackend: Send {
         use_peer_dns: bool,
         comment: String,
     ) -> Result<String, String>;
+    fn set_dhcp_client(
+        &mut self,
+        id_or_index: &str,
+        add_default_route: Option<bool>,
+        use_peer_dns: Option<bool>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String>;
+    fn renew_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String>;
+    fn release_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String>;
     fn remove_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String>;
     fn set_dhcp_client_disabled(&mut self, id_or_index: &str, disabled: bool)
     -> Result<(), String>;
@@ -440,6 +614,20 @@ pub trait SystemBackend: Send {
     ) -> Result<String, String>;
     fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String>;
 
+    fn list_generic(&self, table: &str) -> Vec<BTreeMap<String, String>>;
+    fn add_generic(
+        &mut self,
+        table: &str,
+        fields: BTreeMap<String, String>,
+    ) -> Result<String, String>;
+    fn set_generic(
+        &mut self,
+        table: &str,
+        id_or_index: &str,
+        fields: BTreeMap<String, String>,
+    ) -> Result<(), String>;
+    fn remove_generic(&mut self, table: &str, id_or_index: &str) -> Result<(), String>;
+
     fn snapshot(&self) -> StateSnapshot;
     fn restore(&mut self, snapshot: StateSnapshot) -> Result<(), String>;
 }
@@ -465,6 +653,63 @@ impl SystemBackend for Box<dyn SystemBackend> {
     }
     fn set_interface_mtu(&mut self, name: &str, mtu: u32) -> Result<(), String> {
         (**self).set_interface_mtu(name, mtu)
+    }
+    fn rename_interface(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
+        (**self).rename_interface(old_name, new_name)
+    }
+    fn list_bridges(&self) -> Vec<BridgeRecord> {
+        (**self).list_bridges()
+    }
+    fn add_bridge(
+        &mut self,
+        name: String,
+        mtu: u32,
+        vlan_filtering: bool,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        (**self).add_bridge(name, mtu, vlan_filtering, disabled, comment)
+    }
+    fn remove_bridge(&mut self, id_or_name: &str) -> Result<(), String> {
+        (**self).remove_bridge(id_or_name)
+    }
+    fn set_bridge_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
+        (**self).set_bridge_disabled(id_or_name, disabled)
+    }
+    fn list_bridge_ports(&self) -> Vec<BridgePortRecord> {
+        (**self).list_bridge_ports()
+    }
+    fn add_bridge_port(
+        &mut self,
+        bridge: String,
+        interface: String,
+        pvid: u16,
+        comment: String,
+    ) -> Result<String, String> {
+        (**self).add_bridge_port(bridge, interface, pvid, comment)
+    }
+    fn remove_bridge_port(&mut self, id_or_index: &str) -> Result<(), String> {
+        (**self).remove_bridge_port(id_or_index)
+    }
+    fn list_vlans(&self) -> Vec<VlanRecord> {
+        (**self).list_vlans()
+    }
+    fn add_vlan(
+        &mut self,
+        name: String,
+        interface: String,
+        vlan_id: u16,
+        mtu: u32,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        (**self).add_vlan(name, interface, vlan_id, mtu, disabled, comment)
+    }
+    fn remove_vlan(&mut self, id_or_name: &str) -> Result<(), String> {
+        (**self).remove_vlan(id_or_name)
+    }
+    fn set_vlan_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
+        (**self).set_vlan_disabled(id_or_name, disabled)
     }
     fn list_interface_lists(&self) -> Vec<InterfaceListRecord> {
         (**self).list_interface_lists()
@@ -506,6 +751,27 @@ impl SystemBackend for Box<dyn SystemBackend> {
     ) -> Result<String, String> {
         (**self).add_address(address, interface, comment)
     }
+    fn add_address_opts(
+        &mut self,
+        address: String,
+        interface: String,
+        network: Option<String>,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        (**self).add_address_opts(address, interface, network, disabled, comment)
+    }
+    fn set_address(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        interface: Option<String>,
+        network: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_address(id_or_index, address, interface, network, disabled, comment)
+    }
     fn remove_address(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_address(id_or_index)
     }
@@ -523,6 +789,17 @@ impl SystemBackend for Box<dyn SystemBackend> {
         comment: String,
     ) -> Result<String, String> {
         (**self).add_route(dst, gateway, distance, comment)
+    }
+    fn set_route(
+        &mut self,
+        id_or_index: &str,
+        dst: Option<String>,
+        gateway: Option<String>,
+        distance: Option<u8>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_route(id_or_index, dst, gateway, distance, disabled, comment)
     }
     fn remove_route(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_route(id_or_index)
@@ -612,6 +889,26 @@ impl SystemBackend for Box<dyn SystemBackend> {
     ) -> Result<String, String> {
         (**self).add_firewall_rule(table, chain, action, params, comment)
     }
+    fn set_firewall_rule(
+        &mut self,
+        table: &str,
+        id_or_index: &str,
+        chain: Option<String>,
+        action: Option<String>,
+        params: BTreeMap<String, String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_firewall_rule(table, id_or_index, chain, action, params, disabled, comment)
+    }
+    fn move_firewall_rule(
+        &mut self,
+        table: &str,
+        id_or_index: &str,
+        destination: usize,
+    ) -> Result<(), String> {
+        (**self).move_firewall_rule(table, id_or_index, destination)
+    }
     fn remove_firewall_rule(&mut self, table: &str, id_or_index: &str) -> Result<(), String> {
         (**self).remove_firewall_rule(table, id_or_index)
     }
@@ -670,6 +967,22 @@ impl SystemBackend for Box<dyn SystemBackend> {
         comment: String,
     ) -> Result<String, String> {
         (**self).add_dhcp_client(interface, add_default_route, use_peer_dns, comment)
+    }
+    fn set_dhcp_client(
+        &mut self,
+        id_or_index: &str,
+        add_default_route: Option<bool>,
+        use_peer_dns: Option<bool>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_dhcp_client(id_or_index, add_default_route, use_peer_dns, disabled, comment)
+    }
+    fn renew_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String> {
+        (**self).renew_dhcp_client(id_or_index)
+    }
+    fn release_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String> {
+        (**self).release_dhcp_client(id_or_index)
     }
     fn remove_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_dhcp_client(id_or_index)
@@ -752,6 +1065,27 @@ impl SystemBackend for Box<dyn SystemBackend> {
     fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_dns_static(id_or_index)
     }
+    fn list_generic(&self, table: &str) -> Vec<BTreeMap<String, String>> {
+        (**self).list_generic(table)
+    }
+    fn add_generic(
+        &mut self,
+        table: &str,
+        fields: BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        (**self).add_generic(table, fields)
+    }
+    fn set_generic(
+        &mut self,
+        table: &str,
+        id_or_index: &str,
+        fields: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        (**self).set_generic(table, id_or_index, fields)
+    }
+    fn remove_generic(&mut self, table: &str, id_or_index: &str) -> Result<(), String> {
+        (**self).remove_generic(table, id_or_index)
+    }
     fn snapshot(&self) -> StateSnapshot {
         (**self).snapshot()
     }
@@ -790,6 +1124,10 @@ pub struct MockBackend {
     dhcp_leases: Vec<DhcpLeaseRecord>,
     dns: DnsSettings,
     dns_static: Vec<DnsStaticRecord>,
+    bridges: Vec<BridgeRecord>,
+    bridge_ports: Vec<BridgePortRecord>,
+    vlans: Vec<VlanRecord>,
+    generic_tables: BTreeMap<String, Vec<BTreeMap<String, String>>>,
     next_id: u64,
 }
 
@@ -799,8 +1137,80 @@ impl Default for MockBackend {
     }
 }
 
+fn default_ip_services() -> Vec<BTreeMap<String, String>> {
+    let defs = [
+        ("*S1", "winbox", "8291", "0.0.0.0/0", "no"),
+        ("*S2", "api", "8728", "0.0.0.0/0", "no"),
+        ("*S3", "api-ssl", "8729", "0.0.0.0/0", "yes"),
+        ("*S4", "www", "80", "0.0.0.0/0", "no"),
+        ("*S5", "www-ssl", "443", "0.0.0.0/0", "no"),
+        ("*S6", "ssh", "22", "0.0.0.0/0", "no"),
+        ("*S7", "telnet", "23", "0.0.0.0/0", "yes"),
+        ("*S8", "ftp", "21", "0.0.0.0/0", "yes"),
+    ];
+    defs.into_iter()
+        .map(|(id, name, port, address, disabled)| {
+            let mut row = BTreeMap::new();
+            row.insert(".id".into(), id.into());
+            row.insert("name".into(), name.into());
+            row.insert("port".into(), port.into());
+            row.insert("address".into(), address.into());
+            row.insert("disabled".into(), disabled.into());
+            row
+        })
+        .collect()
+}
+
+fn default_user_groups() -> Vec<BTreeMap<String, String>> {
+    let defs = [
+        (
+            "*G1",
+            "full",
+            "local,ssh,reboot,read,write,policy,test,winbox,password,web,sensitive,api,rest-api",
+            "Full administrative access",
+        ),
+        (
+            "*G2",
+            "write",
+            "local,ssh,reboot,read,write,test,winbox,password,web,api,rest-api",
+            "Read/write network configuration",
+        ),
+        (
+            "*G3",
+            "read",
+            "local,ssh,read,winbox,web,api,rest-api",
+            "Read-only monitoring access",
+        ),
+    ];
+    defs.into_iter()
+        .map(|(id, name, policy, comment)| {
+            let mut row = BTreeMap::new();
+            row.insert(".id".into(), id.into());
+            row.insert("name".into(), name.into());
+            row.insert("policy".into(), policy.into());
+            row.insert("comment".into(), comment.into());
+            row
+        })
+        .collect()
+}
+
+fn default_users() -> Vec<BTreeMap<String, String>> {
+    let mut row = BTreeMap::new();
+    row.insert(".id".into(), "*U1".into());
+    row.insert("name".into(), "admin".into());
+    row.insert("group".into(), "full".into());
+    row.insert("password".into(), String::new());
+    row.insert("disabled".into(), "no".into());
+    row.insert("comment".into(), "System default administrator".into());
+    vec![row]
+}
+
 impl MockBackend {
     pub fn new() -> Self {
+        let mut generic_tables = BTreeMap::new();
+        generic_tables.insert("ip/service".to_string(), default_ip_services());
+        generic_tables.insert("user/group".to_string(), default_user_groups());
+        generic_tables.insert("user".to_string(), default_users());
         Self {
             identity: "OpenROS-Rust".to_string(),
             interfaces: vec![
@@ -838,6 +1248,10 @@ impl MockBackend {
             dhcp_leases: Vec::new(),
             dns: DnsSettings::default(),
             dns_static: Vec::new(),
+            bridges: Vec::new(),
+            bridge_ports: Vec::new(),
+            vlans: Vec::new(),
+            generic_tables,
             next_id: 1,
         }
     }
@@ -862,14 +1276,145 @@ impl MockBackend {
         &mut self,
         address: String,
         interface: String,
+        network: Option<String>,
+        disabled: bool,
         comment: String,
     ) -> Result<String, String> {
+        let net = network
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| compute_ipv4_network(&address));
+        if let Some(existing) = self
+            .addresses
+            .iter_mut()
+            .find(|a| a.interface == interface && a.address == address)
+        {
+            existing.network = net;
+            existing.disabled = disabled;
+            if !comment.is_empty() {
+                existing.comment = comment;
+            }
+            return Ok(existing.id.clone());
+        }
         let id = self.alloc_id();
         self.addresses.push(IpAddressRecord {
             id: id.clone(),
             address,
+            network: net,
             interface,
+            dynamic: false,
+            disabled,
+            comment,
+        });
+        Ok(id)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn set_address_unchecked(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        interface: Option<String>,
+        network: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(
+            &self.addresses,
+            id_or_index,
+            |a| &a.id,
+            |a| &a.address,
+        )?;
+        let rec = &mut self.addresses[idx];
+        if let Some(addr) = address {
+            rec.address = addr.clone();
+            if network.is_none() {
+                rec.network = compute_ipv4_network(&addr);
+            }
+        }
+        if let Some(iface) = interface {
+            rec.interface = iface;
+        }
+        if let Some(net) = network {
+            rec.network = net;
+        }
+        if let Some(dis) = disabled {
+            rec.disabled = dis;
+        }
+        if let Some(c) = comment {
+            rec.comment = c;
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn resolve_index_or_name_pub<T>(
+        items: &[T],
+        selector: &str,
+        get_id: impl Fn(&T) -> &str,
+        get_name: impl Fn(&T) -> &str,
+    ) -> Result<usize, String> {
+        Self::resolve_index_or_name(items, selector, get_id, get_name)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn add_bridge_unchecked(
+        &mut self,
+        name: String,
+        mtu: u32,
+        vlan_filtering: bool,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        let id = self.alloc_id();
+        self.bridges.push(BridgeRecord {
+            id: id.clone(),
+            name,
+            mtu,
+            vlan_filtering,
+            disabled,
+            comment,
+        });
+        Ok(id)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn add_bridge_port_unchecked(
+        &mut self,
+        bridge: String,
+        interface: String,
+        pvid: u16,
+        comment: String,
+    ) -> Result<String, String> {
+        let id = self.alloc_id();
+        self.bridge_ports.push(BridgePortRecord {
+            id: id.clone(),
+            bridge,
+            interface,
+            pvid,
             disabled: false,
+            comment,
+        });
+        Ok(id)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn add_vlan_unchecked(
+        &mut self,
+        name: String,
+        interface: String,
+        vlan_id: u16,
+        mtu: u32,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        let id = self.alloc_id();
+        self.vlans.push(VlanRecord {
+            id: id.clone(),
+            name,
+            interface,
+            vlan_id,
+            mtu,
+            disabled,
             comment,
         });
         Ok(id)
@@ -949,7 +1494,7 @@ impl SystemBackend for MockBackend {
     fn resources(&self) -> ResourceSnapshot {
         ResourceSnapshot {
             version: format!("OpenROS-Rust {}", env!("CARGO_PKG_VERSION")),
-            kernel: "Linux 7.3-lts (mock)".into(),
+            kernel: "Linux 7.3-lts".into(),
             architecture: std::env::consts::ARCH.into(),
             uptime_secs: 42,
             free_memory_kib: 96 * 1024,
@@ -987,6 +1532,162 @@ impl SystemBackend for MockBackend {
             .find(|i| i.name == name)
             .ok_or_else(|| format!("no such interface '{name}'"))?;
         iface.mtu = mtu;
+        Ok(())
+    }
+
+    fn rename_interface(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
+        if new_name.trim().is_empty() || new_name.len() > 15 {
+            return Err(format!("invalid interface name '{new_name}'"));
+        }
+        if self.interfaces.iter().any(|i| i.name == new_name) {
+            return Err(format!("interface '{new_name}' already exists"));
+        }
+        let iface = self
+            .interfaces
+            .iter_mut()
+            .find(|i| i.name == old_name)
+            .ok_or_else(|| format!("no such interface '{old_name}'"))?;
+        iface.name = new_name.to_string();
+        for addr in &mut self.addresses {
+            if addr.interface == old_name {
+                addr.interface = new_name.to_string();
+            }
+        }
+        Ok(())
+    }
+
+    fn list_bridges(&self) -> Vec<BridgeRecord> {
+        self.bridges.clone()
+    }
+
+    fn add_bridge(
+        &mut self,
+        name: String,
+        mtu: u32,
+        vlan_filtering: bool,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        if name.trim().is_empty() || name.len() > 15 {
+            return Err(format!("invalid bridge name '{name}'"));
+        }
+        if self.interfaces.iter().any(|i| i.name == name)
+            || self.bridges.iter().any(|b| b.name == name)
+        {
+            return Err(format!("interface '{name}' already exists"));
+        }
+        self.interfaces.push(InterfaceRecord {
+            name: name.clone(),
+            kind: "bridge".into(),
+            mtu,
+            mac: "02:00:00:00:00:b0".into(),
+            running: !disabled,
+            disabled,
+        });
+        self.add_bridge_unchecked(name, mtu, vlan_filtering, disabled, comment)
+    }
+
+    fn remove_bridge(&mut self, id_or_name: &str) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(&self.bridges, id_or_name, |b| &b.id, |b| &b.name)?;
+        let name = self.bridges.remove(idx).name;
+        self.interfaces.retain(|i| i.name != name);
+        self.bridge_ports.retain(|p| p.bridge != name);
+        Ok(())
+    }
+
+    fn set_bridge_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(&self.bridges, id_or_name, |b| &b.id, |b| &b.name)?;
+        self.bridges[idx].disabled = disabled;
+        let name = self.bridges[idx].name.clone();
+        if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == name) {
+            iface.disabled = disabled;
+            iface.running = !disabled;
+        }
+        Ok(())
+    }
+
+    fn list_bridge_ports(&self) -> Vec<BridgePortRecord> {
+        self.bridge_ports.clone()
+    }
+
+    fn add_bridge_port(
+        &mut self,
+        bridge: String,
+        interface: String,
+        pvid: u16,
+        comment: String,
+    ) -> Result<String, String> {
+        if !self.bridges.iter().any(|b| b.name == bridge) {
+            return Err(format!("bridge '{bridge}' does not exist"));
+        }
+        if !self.interfaces.iter().any(|i| i.name == interface) {
+            return Err(format!("interface '{interface}' does not exist"));
+        }
+        self.add_bridge_port_unchecked(bridge, interface, pvid, comment)
+    }
+
+    fn remove_bridge_port(&mut self, id_or_index: &str) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(
+            &self.bridge_ports,
+            id_or_index,
+            |p| &p.id,
+            |p| &p.interface,
+        )?;
+        self.bridge_ports.remove(idx);
+        Ok(())
+    }
+
+    fn list_vlans(&self) -> Vec<VlanRecord> {
+        self.vlans.clone()
+    }
+
+    fn add_vlan(
+        &mut self,
+        name: String,
+        interface: String,
+        vlan_id: u16,
+        mtu: u32,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        if name.trim().is_empty() || name.len() > 15 {
+            return Err(format!("invalid vlan name '{name}'"));
+        }
+        if !(1..=4094).contains(&vlan_id) {
+            return Err(format!("vlan-id {vlan_id} out of range (1..4094)"));
+        }
+        if !self.interfaces.iter().any(|i| i.name == interface) {
+            return Err(format!("interface '{interface}' does not exist"));
+        }
+        if self.interfaces.iter().any(|i| i.name == name) {
+            return Err(format!("interface '{name}' already exists"));
+        }
+        self.interfaces.push(InterfaceRecord {
+            name: name.clone(),
+            kind: "vlan".into(),
+            mtu,
+            mac: "02:00:00:00:00:v0".into(),
+            running: !disabled,
+            disabled,
+        });
+        self.add_vlan_unchecked(name, interface, vlan_id, mtu, disabled, comment)
+    }
+
+    fn remove_vlan(&mut self, id_or_name: &str) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(&self.vlans, id_or_name, |v| &v.id, |v| &v.name)?;
+        let name = self.vlans.remove(idx).name;
+        self.interfaces.retain(|i| i.name != name);
+        Ok(())
+    }
+
+    fn set_vlan_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(&self.vlans, id_or_name, |v| &v.id, |v| &v.name)?;
+        self.vlans[idx].disabled = disabled;
+        let name = self.vlans[idx].name.clone();
+        if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == name) {
+            iface.disabled = disabled;
+            iface.running = !disabled;
+        }
         Ok(())
     }
 
@@ -1067,31 +1768,66 @@ impl SystemBackend for MockBackend {
         interface: String,
         comment: String,
     ) -> Result<String, String> {
+        self.add_address_opts(address, interface, None, false, comment)
+    }
+
+    fn add_address_opts(
+        &mut self,
+        address: String,
+        interface: String,
+        network: Option<String>,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
         if !self.interfaces.iter().any(|i| i.name == interface) {
             return Err(format!("interface '{interface}' does not exist"));
         }
-        if openros_model::Value::parse_cidr(&address).is_none() {
-            return Err(format!("invalid CIDR address '{address}'"));
+        if !matches!(openros_model::Value::parse_cidr(&address), Some((IpAddr::V4(_), _))) {
+            return Err(format!("invalid IPv4 CIDR address '{address}'"));
         }
-        let id = self.alloc_id();
-        self.addresses.push(IpAddressRecord {
-            id: id.clone(),
-            address,
-            interface,
-            disabled: false,
-            comment,
-        });
-        Ok(id)
+        self.add_address_unchecked(address, interface, network, disabled, comment)
+    }
+
+    fn set_address(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        interface: Option<String>,
+        network: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        if let Some(ref addr) = address
+            && !matches!(openros_model::Value::parse_cidr(addr), Some((IpAddr::V4(_), _)))
+        {
+            return Err(format!("invalid IPv4 CIDR address '{addr}'"));
+        }
+        if let Some(ref iface) = interface
+            && !self.interfaces.iter().any(|i| i.name == *iface)
+        {
+            return Err(format!("interface '{iface}' does not exist"));
+        }
+        self.set_address_unchecked(id_or_index, address, interface, network, disabled, comment)
     }
 
     fn remove_address(&mut self, id_or_index: &str) -> Result<(), String> {
-        let idx = Self::resolve_index(&self.addresses, id_or_index, |a| &a.id)?;
+        let idx = Self::resolve_index_or_name(
+            &self.addresses,
+            id_or_index,
+            |a| &a.id,
+            |a| &a.address,
+        )?;
         self.addresses.remove(idx);
         Ok(())
     }
 
     fn set_address_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String> {
-        let idx = Self::resolve_index(&self.addresses, id_or_index, |a| &a.id)?;
+        let idx = Self::resolve_index_or_name(
+            &self.addresses,
+            id_or_index,
+            |a| &a.id,
+            |a| &a.address,
+        )?;
         self.addresses[idx].disabled = disabled;
         Ok(())
     }
@@ -1115,11 +1851,50 @@ impl SystemBackend for MockBackend {
             id: id.clone(),
             dst_address: dst,
             gateway,
+            interface: String::new(),
             distance,
+            blackhole: false,
+            dynamic: false,
             disabled: false,
             comment,
         });
         Ok(id)
+    }
+
+    fn set_route(
+        &mut self,
+        id_or_index: &str,
+        dst: Option<String>,
+        gateway: Option<String>,
+        distance: Option<u8>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(
+            &self.routes,
+            id_or_index,
+            |r| &r.id,
+            |r| &r.dst_address,
+        )?;
+        if let Some(d) = dst {
+            if openros_model::Value::parse_cidr(&d).is_none() {
+                return Err(format!("invalid dst-address '{d}'"));
+            }
+            self.routes[idx].dst_address = d;
+        }
+        if let Some(g) = gateway {
+            self.routes[idx].gateway = g;
+        }
+        if let Some(dist) = distance {
+            self.routes[idx].distance = dist;
+        }
+        if let Some(dis) = disabled {
+            self.routes[idx].disabled = dis;
+        }
+        if let Some(c) = comment {
+            self.routes[idx].comment = c;
+        }
+        Ok(())
     }
 
     fn remove_route(&mut self, id_or_index: &str) -> Result<(), String> {
@@ -1319,6 +2094,97 @@ impl SystemBackend for MockBackend {
         Ok(id)
     }
 
+    fn set_firewall_rule(
+        &mut self,
+        table: &str,
+        id_or_index: &str,
+        chain: Option<String>,
+        action: Option<String>,
+        params: BTreeMap<String, String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let table_indices: Vec<usize> = self
+            .firewall_rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.table == table)
+            .map(|(i, _)| i)
+            .collect();
+        let pos = if let Ok(idx) = id_or_index.parse::<usize>() {
+            *table_indices
+                .get(idx)
+                .ok_or_else(|| format!("rule index {idx} out of range"))?
+        } else {
+            table_indices
+                .into_iter()
+                .find(|&i| self.firewall_rules[i].id == id_or_index)
+                .ok_or_else(|| format!("no such firewall rule '{id_or_index}'"))?
+        };
+        let rule = &mut self.firewall_rules[pos];
+        if let Some(c) = chain {
+            rule.chain = c;
+        }
+        if let Some(a) = action {
+            rule.action = a;
+        }
+        for (k, v) in params {
+            if v.is_empty() {
+                rule.params.remove(&k);
+            } else {
+                rule.params.insert(k, v);
+            }
+        }
+        if let Some(d) = disabled {
+            rule.disabled = d;
+        }
+        if let Some(c) = comment {
+            rule.comment = c;
+        }
+        Ok(())
+    }
+
+    fn move_firewall_rule(
+        &mut self,
+        table: &str,
+        id_or_index: &str,
+        destination: usize,
+    ) -> Result<(), String> {
+        let table_indices: Vec<usize> = self
+            .firewall_rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.table == table)
+            .map(|(i, _)| i)
+            .collect();
+        let src_table_pos = if let Ok(idx) = id_or_index.parse::<usize>() {
+            if idx >= table_indices.len() {
+                return Err(format!("rule index {idx} out of range"));
+            }
+            idx
+        } else {
+            table_indices
+                .iter()
+                .position(|&i| self.firewall_rules[i].id == id_or_index)
+                .ok_or_else(|| format!("no such firewall rule '{id_or_index}'"))?
+        };
+        let clamped_dest = destination.min(table_indices.len().saturating_sub(1));
+        if src_table_pos == clamped_dest {
+            return Ok(());
+        }
+        let src_global = table_indices[src_table_pos];
+        let dest_global = table_indices[clamped_dest];
+        let item = self.firewall_rules.remove(src_global);
+        let insert_at = if src_global < dest_global {
+            dest_global
+        } else {
+            dest_global
+        };
+        let insert_at = insert_at.min(self.firewall_rules.len());
+        self.firewall_rules.insert(insert_at, item);
+        Ok(())
+    }
+
     fn remove_firewall_rule(&mut self, table: &str, id_or_index: &str) -> Result<(), String> {
         let table_indices: Vec<usize> = self
             .firewall_rules
@@ -1475,6 +2341,63 @@ impl SystemBackend for MockBackend {
             comment,
         });
         Ok(id)
+    }
+
+    fn set_dhcp_client(
+        &mut self,
+        id_or_index: &str,
+        add_default_route: Option<bool>,
+        use_peer_dns: Option<bool>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(
+            &self.dhcp_clients,
+            id_or_index,
+            |c| &c.id,
+            |c| &c.interface,
+        )?;
+        let rec = &mut self.dhcp_clients[idx];
+        if let Some(v) = add_default_route {
+            rec.add_default_route = v;
+        }
+        if let Some(v) = use_peer_dns {
+            rec.use_peer_dns = v;
+        }
+        if let Some(v) = disabled {
+            rec.disabled = v;
+            rec.status = if v { "stopped" } else { "searching" }.into();
+        }
+        if let Some(c) = comment {
+            rec.comment = c;
+        }
+        Ok(())
+    }
+
+    fn renew_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(
+            &self.dhcp_clients,
+            id_or_index,
+            |c| &c.id,
+            |c| &c.interface,
+        )?;
+        if !self.dhcp_clients[idx].disabled {
+            self.dhcp_clients[idx].status = "renewing".into();
+        }
+        Ok(())
+    }
+
+    fn release_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(
+            &self.dhcp_clients,
+            id_or_index,
+            |c| &c.id,
+            |c| &c.interface,
+        )?;
+        self.dhcp_clients[idx].status = "searching".into();
+        self.dhcp_clients[idx].address.clear();
+        self.dhcp_clients[idx].gateway.clear();
+        Ok(())
     }
 
     fn remove_dhcp_client(&mut self, id_or_index: &str) -> Result<(), String> {
@@ -1656,6 +2579,64 @@ impl SystemBackend for MockBackend {
         Ok(())
     }
 
+    fn list_generic(&self, table: &str) -> Vec<BTreeMap<String, String>> {
+        self.generic_tables.get(table).cloned().unwrap_or_default()
+    }
+
+    fn add_generic(
+        &mut self,
+        table: &str,
+        mut fields: BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let id = self.alloc_id();
+        fields.insert(".id".into(), id.clone());
+        fields.entry("disabled".into()).or_insert_with(|| "no".into());
+        self.generic_tables
+            .entry(table.to_string())
+            .or_default()
+            .push(fields);
+        Ok(id)
+    }
+
+    fn set_generic(
+        &mut self,
+        table: &str,
+        id_or_index: &str,
+        fields: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let rows = self
+            .generic_tables
+            .get_mut(table)
+            .ok_or_else(|| format!("no items in '/{table}'"))?;
+        let idx = Self::resolve_index_or_name(
+            rows,
+            id_or_index,
+            |r| r.get(".id").map(String::as_str).unwrap_or(""),
+            |r| r.get("name").map(String::as_str).unwrap_or(""),
+        )?;
+        for (k, v) in fields {
+            if k != ".id" {
+                rows[idx].insert(k, v);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_generic(&mut self, table: &str, id_or_index: &str) -> Result<(), String> {
+        let rows = self
+            .generic_tables
+            .get_mut(table)
+            .ok_or_else(|| format!("no items in '/{table}'"))?;
+        let idx = Self::resolve_index_or_name(
+            rows,
+            id_or_index,
+            |r| r.get(".id").map(String::as_str).unwrap_or(""),
+            |r| r.get("name").map(String::as_str).unwrap_or(""),
+        )?;
+        rows.remove(idx);
+        Ok(())
+    }
+
     fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
             identity: self.identity.clone(),
@@ -1677,6 +2658,10 @@ impl SystemBackend for MockBackend {
             dhcp_leases: self.dhcp_leases.clone(),
             dns: self.dns.clone(),
             dns_static: self.dns_static.clone(),
+            bridges: self.bridges.clone(),
+            bridge_ports: self.bridge_ports.clone(),
+            vlans: self.vlans.clone(),
+            generic_tables: self.generic_tables.clone(),
         }
     }
 
@@ -1700,6 +2685,22 @@ impl SystemBackend for MockBackend {
         self.dhcp_leases = snapshot.dhcp_leases;
         self.dns = snapshot.dns;
         self.dns_static = snapshot.dns_static;
+        self.bridges = snapshot.bridges;
+        self.bridge_ports = snapshot.bridge_ports;
+        self.vlans = snapshot.vlans;
+        self.generic_tables = snapshot.generic_tables;
+        if !self.generic_tables.contains_key("ip/service") {
+            self.generic_tables
+                .insert("ip/service".to_string(), default_ip_services());
+        }
+        if !self.generic_tables.contains_key("user/group") {
+            self.generic_tables
+                .insert("user/group".to_string(), default_user_groups());
+        }
+        if !self.generic_tables.contains_key("user") {
+            self.generic_tables
+                .insert("user".to_string(), default_users());
+        }
         Ok(())
     }
 }

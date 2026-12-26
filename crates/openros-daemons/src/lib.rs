@@ -7,13 +7,16 @@
 //! - [`mvrpd`]: IEEE 802.1ak MVRP PDU codec & dynamic VLAN registrar
 //! - [`scheduler`]: Precision `/system scheduler` interval parser & async job runner
 //! - [`dns_proxy`]: RFC 1035 DNS caching forwarder with static records, adlist blocking & UDP server
+//! - [`dhcp_server`]: RFC 2131 pure-Rust async DHCPv4 server with pools & static leases
 
+pub mod dhcp_server;
 pub mod dns_proxy;
 pub mod eoip;
 pub mod mndp;
 pub mod mvrpd;
 pub mod rstpd;
 pub mod scheduler;
+pub mod sntp;
 
 #[cfg(test)]
 mod fuzz_tests {
@@ -37,6 +40,7 @@ mod fuzz_tests {
             let _ = mvrpd::unpack_mvrp_pdu(&buf);
             let _ = mndp::decode_packet(&buf);
             let _ = dns_proxy::parse_query(&buf);
+            let _ = dhcp_server::parse_packet(&buf);
         }
     }
 }
