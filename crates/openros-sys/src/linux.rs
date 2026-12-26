@@ -889,11 +889,25 @@ pub mod native {
                         .cloned()
                         .unwrap_or_else(|| format!("if{}", msg.header.ifindex));
                     let dynamic = msg.header.state != NeighbourState::Permanent;
+                    let status = match msg.header.state {
+                        NeighbourState::Reachable => "reachable",
+                        NeighbourState::Stale => "stale",
+                        NeighbourState::Delay => "delay",
+                        NeighbourState::Probe => "probe",
+                        NeighbourState::Permanent => "permanent",
+                        NeighbourState::Failed => "failed",
+                        NeighbourState::Incomplete => "incomplete",
+                        NeighbourState::Noarp => "noarp",
+                        _ => if mac.is_empty() { "incomplete" } else { "reachable" },
+                    }
+                    .to_string();
                     out.push(ArpRecord {
                         id: format!("*{idx:X}"),
                         address,
                         mac_address: mac,
                         interface: iface,
+                        vrf: "main".into(),
+                        status,
                         dynamic,
                         disabled: false,
                         comment: String::new(),

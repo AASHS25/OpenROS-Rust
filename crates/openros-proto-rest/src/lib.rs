@@ -207,7 +207,7 @@ async function renderTab(){
       const [rows, neighs, v6n] = await Promise.all([
         api('GET','/rest/ip/arp'), api('GET','/rest/ip/neighbor'), api('GET','/rest/ipv6/neighbor')
       ]);
-      el.innerHTML = `<div class="card"><h2>ARP Table</h2>${tbl(['.id','address','mac-address','interface'], rows)}</div>
+      el.innerHTML = `<div class="card"><h2>ARP Table</h2>${tbl(['.id','address','mac-address','interface','vrf','status'], rows)}</div>
       <div class="card"><h2>MNDP Neighbors (UDP 5678)</h2>${tbl(['interface','address','mac-address','identity','platform','version'], neighs)}</div>
       <div class="card"><h2>IPv6 Neighbors (NDP)</h2>${tbl(['address','interface','mac-address','status'], v6n)}</div>`;
     } else if(currentTab==='dhcp'){

@@ -149,7 +149,123 @@ pub fn build_nxdomain(query_pkt: &[u8], q: &DnsQuestion) -> Vec<u8> {
 #[derive(Debug, Clone)]
 struct CacheEntry {
     raw_response: Vec<u8>,
+    data_text: String,
+    negative: bool,
     expires_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsCacheSnapshotEntry {
+    pub name: String,
+    pub rtype: String,
+    pub data: String,
+    pub ttl_secs: u32,
+    pub is_static: bool,
+    pub negative: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AdlistEntry {
+    pub id: String,
+    pub source: String,
+    pub domains: BTreeSet<String>,
+    pub match_count: u64,
+}
+
+/// Extract the first A/AAAA IP address or status summary from a raw DNS wire response.
+fn summarize_dns_response(raw: &[u8]) -> (String, bool) {
+    if raw.len() < 12 {
+        return (String::new(), true);
+    }
+    let rcode = raw[3] & 0x0F;
+    let qdcount = u16::from_be_bytes([raw[4], raw[5]]);
+    let ancount = u16::from_be_bytes([raw[6], raw[7]]);
+    if rcode == 3 || ancount == 0 {
+        return ("NXDOMAIN".into(), true);
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        while pos < raw.len() {
+            let l = raw[pos] as usize;
+            if l == 0 {
+                pos += 1;
+                break;
+            }
+            if l & 0xC0 == 0xC0 {
+                pos += 2;
+                break;
+            }
+            pos += 1 + l;
+        }
+        pos += 4;
+    }
+    for _ in 0..ancount {
+        if pos >= raw.len() {
+            break;
+        }
+        if raw[pos] & 0xC0 == 0xC0 {
+            pos += 2;
+        } else {
+            while pos < raw.len() {
+                let l = raw[pos] as usize;
+                pos += 1;
+                if l == 0 {
+                    break;
+                }
+                pos += l;
+            }
+        }
+        if pos + 10 > raw.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
+        let rdlen = u16::from_be_bytes([raw[pos + 8], raw[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > raw.len() {
+            break;
+        }
+        if rtype == QTYPE_A && rdlen == 4 {
+            let ip = Ipv4Addr::new(raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]);
+            return (ip.to_string(), false);
+        }
+        if rtype == QTYPE_AAAA && rdlen == 16 {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&raw[pos..pos + 16]);
+            return (Ipv6Addr::from(b).to_string(), false);
+        }
+        pos += rdlen;
+    }
+    (String::new(), false)
+}
+
+/// Parse hosts-format or domain-per-line adlist text into a normalized domain set.
+pub fn parse_adlist_text(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in text.lines() {
+        let stripped = line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let toks: Vec<&str> = stripped.split_whitespace().collect();
+        let dom = if toks.len() >= 2
+            && (toks[0] == "0.0.0.0" || toks[0] == "127.0.0.1" || toks[0] == "::" || toks[0] == "::1")
+        {
+            toks[1]
+        } else {
+            toks[0]
+        };
+        let d = dom.trim_matches('.').to_ascii_lowercase();
+        if !d.is_empty()
+            && d.contains('.')
+            && d != "localhost"
+            && d != "localhost.localdomain"
+            && !d.starts_with("http://")
+            && !d.starts_with("https://")
+        {
+            out.insert(d);
+        }
+    }
+    out
 }
 
 /// Stateful DNS resolver holding static records, adlist domains, TTL cache, and upstream servers.
@@ -159,6 +275,8 @@ pub struct DnsResolver {
     pub static_a: BTreeMap<String, Ipv4Addr>,
     pub static_aaaa: BTreeMap<String, Ipv6Addr>,
     pub adlist: BTreeSet<String>,
+    pub adlist_entries: Vec<AdlistEntry>,
+    pub adlist_paused_until: Option<Instant>,
     pub upstreams: Vec<SocketAddr>,
     cache: BTreeMap<(String, u16), CacheEntry>,
 }
@@ -170,6 +288,8 @@ impl Default for DnsResolver {
             static_a: BTreeMap::new(),
             static_aaaa: BTreeMap::new(),
             adlist: BTreeSet::new(),
+            adlist_entries: Vec::new(),
+            adlist_paused_until: None,
             upstreams: Vec::new(),
             cache: BTreeMap::new(),
         }
@@ -188,10 +308,103 @@ impl DnsResolver {
         self.upstreams = upstreams;
         self.static_a.clear();
         self.static_aaaa.clear();
-        self.cache.clear();
         for (name, ip) in static_records {
             self.add_static(&name, ip);
         }
+    }
+
+    pub fn flush_cache(&mut self) {
+        self.cache.clear();
+        self.write_cache_tsv(std::path::Path::new("/run/openros-dns-cache.tsv"));
+    }
+
+    pub fn set_adlist_entries(&mut self, entries: Vec<AdlistEntry>) {
+        let mut combined = BTreeSet::new();
+        for e in &entries {
+            combined.extend(e.domains.iter().cloned());
+        }
+        self.adlist = combined;
+        self.adlist_entries = entries;
+        self.write_adlist_stats_tsv(std::path::Path::new("/run/openros-dns-adlist-stats.tsv"));
+    }
+
+    pub fn cache_snapshot(&self, now: Instant) -> Vec<DnsCacheSnapshotEntry> {
+        let mut out = Vec::new();
+        for (name, ip) in &self.static_a {
+            out.push(DnsCacheSnapshotEntry {
+                name: name.clone(),
+                rtype: "A".into(),
+                data: ip.to_string(),
+                ttl_secs: 86_400,
+                is_static: true,
+                negative: false,
+            });
+        }
+        for (name, ip) in &self.static_aaaa {
+            out.push(DnsCacheSnapshotEntry {
+                name: name.clone(),
+                rtype: "AAAA".into(),
+                data: ip.to_string(),
+                ttl_secs: 86_400,
+                is_static: true,
+                negative: false,
+            });
+        }
+        for ((name, qtype), entry) in &self.cache {
+            if now < entry.expires_at {
+                let rem = entry.expires_at.saturating_duration_since(now).as_secs() as u32;
+                let rtype = match *qtype {
+                    QTYPE_A => "A",
+                    QTYPE_AAAA => "AAAA",
+                    2 => "NS",
+                    5 => "CNAME",
+                    12 => "PTR",
+                    15 => "MX",
+                    16 => "TXT",
+                    _ => "A",
+                };
+                out.push(DnsCacheSnapshotEntry {
+                    name: name.clone(),
+                    rtype: rtype.into(),
+                    data: entry.data_text.clone(),
+                    ttl_secs: rem,
+                    is_static: false,
+                    negative: entry.negative,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn write_cache_tsv(&self, path: &std::path::Path) {
+        let entries = self.cache_snapshot(Instant::now());
+        let mut out = String::new();
+        for e in entries {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.name.replace('\t', " "),
+                e.rtype,
+                e.data.replace('\t', " "),
+                e.ttl_secs,
+                if e.is_static { "1" } else { "0" },
+                if e.negative { "1" } else { "0" },
+            ));
+        }
+        let _ = std::fs::write(path, out);
+    }
+
+    pub fn write_adlist_stats_tsv(&self, path: &std::path::Path) {
+        let mut out = String::new();
+        for e in &self.adlist_entries {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                e.id.replace('\t', " "),
+                e.source.replace('\t', " "),
+                e.domains.len(),
+                e.match_count,
+            ));
+        }
+        let _ = std::fs::write(path, out);
     }
     pub fn add_static(&mut self, name: &str, ip: IpAddr) {
         let key = name.trim_end_matches('.').to_ascii_lowercase();
@@ -243,7 +456,19 @@ impl DnsResolver {
         }
 
         // 2. Adlist sinkhole (0.0.0.0 / ::)
-        if self.is_blocked(&q.qname) {
+        let paused = self.adlist_paused_until.is_some_and(|t| now < t);
+        if !paused && self.is_blocked(&q.qname) {
+            let lower = q.qname.trim_end_matches('.').to_ascii_lowercase();
+            for entry in &mut self.adlist_entries {
+                if entry.domains.contains(&lower)
+                    || lower
+                        .split_once('.')
+                        .is_some_and(|(_, p)| entry.domains.contains(p))
+                {
+                    entry.match_count = entry.match_count.saturating_add(1);
+                }
+            }
+            self.write_adlist_stats_tsv(std::path::Path::new("/run/openros-dns-adlist-stats.tsv"));
             return match q.qtype {
                 QTYPE_A => Some(build_ip_response(
                     query_pkt,
@@ -286,13 +511,17 @@ impl DnsResolver {
         if self.cache.len() >= 8192 {
             self.cache.clear();
         }
+        let (data_text, negative) = summarize_dns_response(&raw_response);
         self.cache.insert(
             (qname, qtype),
             CacheEntry {
                 raw_response,
+                data_text,
+                negative,
                 expires_at: Instant::now() + ttl,
             },
         );
+        self.write_cache_tsv(std::path::Path::new("/run/openros-dns-cache.tsv"));
     }
 }
 

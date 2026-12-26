@@ -565,6 +565,7 @@ dependencies = [
  "openros-store",
  "openros-sys",
  "openros-vpn",
+ "serde_json",
 ]
 
 [[package]]

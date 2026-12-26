@@ -487,9 +487,150 @@ pub struct ArpRecord {
     pub address: String,
     pub mac_address: String,
     pub interface: String,
+    #[serde(default = "default_vrf_main")]
+    pub vrf: String,
+    #[serde(default = "default_arp_status")]
+    pub status: String,
     pub dynamic: bool,
     pub disabled: bool,
     pub comment: String,
+}
+
+fn default_vrf_main() -> String {
+    "main".into()
+}
+
+fn default_arp_status() -> String {
+    "reachable".into()
+}
+
+/// Built-in IANA timezone catalog `(name, utc_offset_seconds)`.
+pub const IANA_TIMEZONES: &[(&str, i32)] = &[
+    ("UTC", 0),
+    ("GMT", 0),
+    ("Asia/Jakarta", 7 * 3600),
+    ("Asia/Pontianak", 7 * 3600),
+    ("Asia/Makassar", 8 * 3600),
+    ("Asia/Jayapura", 9 * 3600),
+    ("Asia/Singapore", 8 * 3600),
+    ("Asia/Kuala_Lumpur", 8 * 3600),
+    ("Asia/Bangkok", 7 * 3600),
+    ("Asia/Ho_Chi_Minh", 7 * 3600),
+    ("Asia/Manila", 8 * 3600),
+    ("Asia/Hong_Kong", 8 * 3600),
+    ("Asia/Shanghai", 8 * 3600),
+    ("Asia/Taipei", 8 * 3600),
+    ("Asia/Tokyo", 9 * 3600),
+    ("Asia/Seoul", 9 * 3600),
+    ("Asia/Kolkata", 5 * 3600 + 1800),
+    ("Asia/Dhaka", 6 * 3600),
+    ("Asia/Karachi", 5 * 3600),
+    ("Asia/Dubai", 4 * 3600),
+    ("Asia/Riyadh", 3 * 3600),
+    ("Asia/Tehran", 3 * 3600 + 1800),
+    ("Asia/Jerusalem", 2 * 3600),
+    ("Europe/London", 0),
+    ("Europe/Dublin", 0),
+    ("Europe/Lisbon", 0),
+    ("Europe/Amsterdam", 3600),
+    ("Europe/Berlin", 3600),
+    ("Europe/Paris", 3600),
+    ("Europe/Rome", 3600),
+    ("Europe/Madrid", 3600),
+    ("Europe/Zurich", 3600),
+    ("Europe/Warsaw", 3600),
+    ("Europe/Athens", 2 * 3600),
+    ("Europe/Helsinki", 2 * 3600),
+    ("Europe/Kyiv", 2 * 3600),
+    ("Europe/Istanbul", 3 * 3600),
+    ("Europe/Moscow", 3 * 3600),
+    ("Africa/Cairo", 2 * 3600),
+    ("Africa/Johannesburg", 2 * 3600),
+    ("Africa/Nairobi", 3 * 3600),
+    ("Africa/Lagos", 3600),
+    ("America/New_York", -5 * 3600),
+    ("America/Toronto", -5 * 3600),
+    ("America/Chicago", -6 * 3600),
+    ("America/Mexico_City", -6 * 3600),
+    ("America/Denver", -7 * 3600),
+    ("America/Phoenix", -7 * 3600),
+    ("America/Los_Angeles", -8 * 3600),
+    ("America/Vancouver", -8 * 3600),
+    ("America/Anchorage", -9 * 3600),
+    ("Pacific/Honolulu", -10 * 3600),
+    ("America/Sao_Paulo", -3 * 3600),
+    ("America/Buenos_Aires", -3 * 3600),
+    ("America/Santiago", -4 * 3600),
+    ("America/Bogota", -5 * 3600),
+    ("Australia/Perth", 8 * 3600),
+    ("Australia/Adelaide", 9 * 3600 + 1800),
+    ("Australia/Brisbane", 10 * 3600),
+    ("Australia/Sydney", 10 * 3600),
+    ("Australia/Melbourne", 10 * 3600),
+    ("Pacific/Auckland", 12 * 3600),
+    ("manual", 0),
+];
+
+pub fn timezone_offset_secs(name: &str) -> Option<i32> {
+    if let Some((_, off)) = IANA_TIMEZONES
+        .iter()
+        .find(|(tz, _)| tz.eq_ignore_ascii_case(name.trim()))
+    {
+        return Some(*off);
+    }
+    parse_utc_offset(name)
+}
+
+pub fn parse_utc_offset(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (-1i32, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (1i32, r)
+    } else {
+        (1i32, s)
+    };
+    let (hh, mm) = rest.split_once(':')?;
+    let h: i32 = hh.parse().ok()?;
+    let m: i32 = mm.parse().ok()?;
+    if h > 14 || m >= 60 {
+        return None;
+    }
+    Some(sign * (h * 3600 + m * 60))
+}
+
+pub fn format_utc_offset(secs: i32) -> String {
+    let sign = if secs < 0 { '-' } else { '+' };
+    let abs_mins = secs.unsigned_abs() / 60;
+    format!("{sign}{:02}:{:02}", abs_mins / 60, abs_mins % 60)
+}
+
+/// Convert Unix epoch seconds + UTC offset seconds into `(YYYY-MM-DD, HH:MM:SS)` using civil calendar math.
+pub fn format_epoch_civil(unix_secs: i64, offset_secs: i32) -> (String, String) {
+    let local = unix_secs + i64::from(offset_secs);
+    let days = local.div_euclid(86_400);
+    let sod = local.rem_euclid(86_400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    (format!("{y:04}-{m:02}-{d:02}"), format!("{hh:02}:{mm:02}:{ss:02}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,7 +735,7 @@ pub struct DnsStaticRecord {
     pub comment: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceSnapshot {
     pub version: String,
     pub kernel: String,
@@ -2588,6 +2729,8 @@ impl SystemBackend for MockBackend {
             address,
             mac_address: mac_address.to_ascii_uppercase(),
             interface,
+            vrf: "main".into(),
+            status: "permanent".into(),
             dynamic: false,
             disabled: false,
             comment,

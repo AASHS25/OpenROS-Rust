@@ -463,7 +463,19 @@ pub(crate) fn list_reply(msg: &M2Message, objs: Vec<M2Message>) -> M2Message {
 fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
     let is_singleton = matches!(
         to,
-        [24, 0] | [24, 1] | [24, 2] | [14, 1] | [14, 2] | [48, 5] | [24, 24] | [47, 1] | [20, 17]
+        [24, 0]
+            | [24, 1]
+            | [24, 2]
+            | [24, 14]
+            | [24, 24]
+            | [24, 33]
+            | [14, 2]
+            | [34]
+            | [47, 1]
+            | [48, 5]
+            | [20, 17]
+            | [129, 1]
+            | [19, 13]
     );
     let is_firewall_table = matches!(
         to,
@@ -500,6 +512,19 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         if to == [24] {
             cmds.push((5, true)); // System Reboot
             cmds.push((6, true)); // System Shutdown
+        }
+        if to == [14, 1] {
+            cmds.push((1, true)); // DNS Flush Cache
+        }
+        if to == [14, 5] {
+            cmds.push((1, true)); // Adlist Pause
+            cmds.push((2, true)); // Adlist Reload
+        }
+        if to == [3, 1] {
+            cmds.push((4, true)); // Clear Log Action
+        }
+        if to == [19, 1] {
+            cmds.push((1, true)); // Sign Certificate
         }
     }
     let entries: Vec<M2Message> = cmds
@@ -668,8 +693,23 @@ fn dispatch_message<B: SystemBackend>(
     match (to, cmd) {
         // WinBox 3/4 login sysinfo & capabilities
         ([13, 4], 7) => vec![handle_login_sysinfo(msg)],
-        // System Clock ([24, 0])
-        ([24, 0], _) => vec![windows::handle_system_clock(msg, cmd)],
+        // System Clock ([24, 0]) & Timezone dropdown ([24, 7])
+        ([24, 0], _) => vec![windows::handle_system_clock(session, msg, cmd, engine)],
+        ([24, 7], _) => vec![windows::handle_system_timezones(msg, cmd)],
+        // System Note ([24, 33]), Health ([24, 29] / [24, 14]), Watchdog ([129, 1]), Supout ([24, 25])
+        ([24, 33], _) => vec![windows::handle_system_note(session, msg, cmd, engine)],
+        ([24, 29] | [24, 14], _) => vec![windows::handle_system_health(msg, cmd, to)],
+        ([129, 1], _) => vec![windows::handle_system_watchdog(session, msg, cmd, engine)],
+        ([24, 25], _) => vec![windows::handle_supout(session, msg, cmd, engine)],
+        // SNMP Settings ([34]), Communities ([34, 1]), Trap Generators ([34, 2])
+        ([34], _) => vec![windows::handle_snmp_settings(session, msg, cmd, engine)],
+        ([34, 1], _) => vec![windows::handle_snmp_communities(session, msg, cmd, engine)],
+        ([34, 2], _) => vec![windows::handle_snmp_traps(msg, cmd)],
+        // Certificates ([19, 1] & [19, 13])
+        ([19, 1], _) => vec![windows::handle_certificates(session, msg, cmd, engine)],
+        ([19, 13], _) => vec![base_reply(msg)],
+        // Tools -> Netwatch ([51, 1])
+        ([51, 1], _) => vec![windows::handle_netwatch(session, msg, cmd, engine)],
         // Tools -> Ping ([22]) & Traceroute ([26])
         ([22], _) => vec![windows::handle_ping_tool(session, msg, cmd)],
         ([26], _) => vec![windows::handle_traceroute_tool(session, msg, cmd)],
@@ -742,11 +782,16 @@ fn dispatch_message<B: SystemBackend>(
         }
         // Disks ([79, 1])
         ([79, 1], _) => vec![windows::handle_disks(session, msg, cmd, engine)],
-        // DNS Settings ([14, 2] RouterOS 7, [14, 1] legacy) & Static ([14, 3])
-        ([14, 1] | [14, 2], _) => vec![windows::handle_dns_settings(session, msg, cmd, engine)],
+        // DNS Cache ([14, 1]), Settings ([14, 2]), Static ([14, 3]), Adlist ([14, 5]), Forwarders ([14, 6])
+        ([14, 1], _) => vec![windows::handle_dns_cache(session, msg, cmd, engine)],
+        ([14, 2], _) => vec![windows::handle_dns_settings(session, msg, cmd, engine)],
         ([14, 3], _) => vec![windows::handle_dns_static(session, msg, cmd, engine)],
-        // Log ([3, 4], [3, 3], [3, 5])
+        ([14, 5], _) => vec![windows::handle_dns_adlist(session, msg, cmd, engine)],
+        ([14, 6], _) => vec![windows::handle_dns_forwarders(session, msg, cmd, engine)],
+        // Log ([3, 4], [3, 3] topics, [3, 5] buffers) & Logging Actions ([3, 1]) / Rules ([3, 2])
         ([3, 3] | [3, 4] | [3, 5], _) => vec![windows::handle_log(msg, cmd, to, engine)],
+        ([3, 1], _) => vec![windows::handle_logging_actions(session, msg, cmd, engine)],
+        ([3, 2], _) => vec![windows::handle_logging_rules(session, msg, cmd, engine)],
         // Files ([72], [72, 5])
         ([72] | [72, 5], _) => vec![windows::handle_files(session, msg, cmd, to, engine)],
         // Bridge Ports ([16, 2]) & Bridge Settings ([20, 17])
@@ -898,6 +943,65 @@ fn handle_login_sysinfo(msg: &M2Message) -> M2Message {
     rep
 }
 
+fn encode_arp_obj(
+    a: &openros_sys::ArpRecord,
+    ifaces: &[openros_sys::InterfaceRecord],
+    vrfs: &[openros_sys::VrfRecord],
+) -> M2Message {
+    let mut o = M2Message::new();
+    o.add_u32(STD_ID, stable_obj_id(&a.id));
+    if let Ok(ip) = Ipv4Addr::from_str(&a.address) {
+        o.add_u32(0x01, ipv4_to_le_u32(ip));
+    }
+    let mac_bytes: Vec<u8> = a
+        .mac_address
+        .split(':')
+        .filter_map(|p| u8::from_str_radix(p, 16).ok())
+        .collect();
+    let has_mac = mac_bytes.len() == 6;
+    let complete = has_mac && mac_bytes.iter().any(|&b| b != 0);
+    o.add_bool(0x07, has_mac); // MAC Address opt flag
+    if has_mac {
+        o.add_raw(0x02, mac_bytes);
+    }
+    if let Some(pos) = ifaces.iter().position(|i| i.name == a.interface) {
+        o.add_u32(0x03, (pos + 1) as u32);
+    }
+    // VRF ID (ua / 0x0A): 1 = built-in 'main' VRF, or matching custom VRF ID
+    let vrf_name = if a.vrf.is_empty() { "main" } else { a.vrf.as_str() };
+    let vrf_id = if vrf_name == "main" {
+        1
+    } else {
+        vrfs.iter()
+            .find(|v| v.name == vrf_name)
+            .map(|v| {
+                let raw = stable_obj_id(&v.id);
+                if raw == 1 { 2 } else { raw }
+            })
+            .unwrap_or(1)
+    };
+    o.add_u32(0x0A, vrf_id);
+    let status = if !a.status.is_empty() {
+        a.status.as_str()
+    } else if !a.dynamic {
+        "permanent"
+    } else if complete {
+        "reachable"
+    } else {
+        "incomplete"
+    };
+    o.add_string(0x09, status); // Status column
+    o.add_bool(0x05, false); // Published
+    o.add_bool(0x06, complete); // Complete (C flag)
+    o.add_bool(0x04, false); // DHCP flag
+    o.add_bool(STD_DYNAMIC, a.dynamic);
+    o.add_bool(STD_DISABLED, a.disabled);
+    if !a.comment.is_empty() {
+        o.add_string(STD_COMMENT, &a.comment);
+    }
+    o
+}
+
 fn handle_arp<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -908,33 +1012,30 @@ fn handle_arp<B: SystemBackend>(
         STD_LIST => {
             let guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
+            let vrfs = guard.backend().list_vrfs();
             let entries = guard.backend().list_arp();
-            let mut objs = Vec::new();
-            for a in &entries {
-                let mut o = M2Message::new();
-                o.add_u32(STD_ID, stable_obj_id(&a.id));
-                if let Ok(ip) = Ipv4Addr::from_str(&a.address) {
-                    o.add_u32(0x01, ipv4_to_le_u32(ip));
-                }
-                let mac_bytes: Vec<u8> = a
-                    .mac_address
-                    .split(':')
-                    .filter_map(|p| u8::from_str_radix(p, 16).ok())
-                    .collect();
-                if mac_bytes.len() == 6 {
-                    o.add_raw(0x02, mac_bytes);
-                }
-                if let Some(pos) = ifaces.iter().position(|i| i.name == a.interface) {
-                    o.add_u32(0x03, (pos + 1) as u32);
-                }
-                o.add_bool(STD_DYNAMIC, a.dynamic);
-                o.add_bool(STD_DISABLED, a.disabled);
-                if !a.comment.is_empty() {
-                    o.add_string(STD_COMMENT, &a.comment);
-                }
-                objs.push(o);
-            }
+            let objs: Vec<M2Message> = entries
+                .iter()
+                .map(|a| encode_arp_obj(a, &ifaces, &vrfs))
+                .collect();
             list_reply(msg, objs)
+        }
+        STD_GET => {
+            let Some(id) = msg.get_u32(STD_ID) else {
+                return base_reply(msg);
+            };
+            let guard = engine.lock().expect("engine mutex poisoned");
+            let ifaces = guard.backend().list_interfaces();
+            let vrfs = guard.backend().list_vrfs();
+            let entries = guard.backend().list_arp();
+            let Some(a) = entries.iter().find(|a| stable_obj_id(&a.id) == id) else {
+                return error_reply(msg, ERR_NO_ITEM, "ARP entry not found");
+            };
+            let mut rep = base_reply(msg);
+            for (k, v) in encode_arp_obj(a, &ifaces, &vrfs).fields {
+                rep.fields.push((k, v));
+            }
+            rep
         }
         STD_ADD => {
             let Some(ip_u32) = msg.get_u32(0x01) else {
@@ -956,13 +1057,20 @@ fn handle_arp<B: SystemBackend>(
                 .get(msg.get_u32(0x03).unwrap_or(1).saturating_sub(1) as usize)
                 .map(|i| i.name.clone())
                 .unwrap_or_else(|| "ether1".into());
-            match guard.execute(
-                &format!(
+            let comment = msg.get_text(STD_COMMENT).unwrap_or_default();
+            let cmd_str = if comment.is_empty() {
+                format!(
                     "/ip arp add address={} mac-address={mac} interface={iface}",
                     le_u32_to_ipv4(ip_u32)
-                ),
-                &session.username,
-            ) {
+                )
+            } else {
+                format!(
+                    "/ip arp add address={} mac-address={mac} interface={iface} comment=\"{}\"",
+                    le_u32_to_ipv4(ip_u32),
+                    comment.replace('"', "\\\"")
+                )
+            };
+            match guard.execute(&cmd_str, &session.username) {
                 Ok(out) => {
                     let id = out
                         .rows
@@ -976,6 +1084,14 @@ fn handle_arp<B: SystemBackend>(
                 }
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
         }
         STD_REMOVE => {
             let ids = msg.get_target_ids();
@@ -3780,8 +3896,85 @@ mod tests {
                 let _ = recv_req(&mut stream, &cli_keys, rid_n).await;
             }
 
+            // 7. Log [3,3]/[3,4] non-zero IDs + STD_NEXT, Clock [24,7]/[24,0] Asia/Jakarta, DNS Cache [14,1] + Adlist [14,5], ARP [20,8] VRF main + Status
+            let mut lt_req = M2Message::new();
+            lt_req.add_u32_array(SYS_TO, vec![3, 3]);
+            lt_req.add_u32_array(SYS_FROM, vec![0, 44]);
+            lt_req.add_u32(SYS_CMD, STD_LIST);
+            lt_req.add_u32(SYS_REQID, 29);
+            send_m2(&mut stream, &cli_keys, &lt_req).await;
+            let lt_rep = recv_req(&mut stream, &cli_keys, 29).await;
+            let lt_ok = lt_rep.fields.iter().any(|(k, v)| {
+                *k == (STD_OBJECTS & 0x00FF_FFFF)
+                    && matches!(v, m2::M2Value::MsgArray(arr) if !arr.is_empty() && arr.iter().all(|o| o.get_u32(STD_ID).unwrap_or(0) > 0))
+            });
+            assert!(lt_ok, "Log topics [3,3] must all have non-zero STD_ID");
+
+            let mut lg_req = M2Message::new();
+            lg_req.add_u32_array(SYS_TO, vec![3, 4]);
+            lg_req.add_u32_array(SYS_FROM, vec![0, 44]);
+            lg_req.add_u32(SYS_CMD, STD_LIST);
+            lg_req.add_u32(SYS_REQID, 30);
+            send_m2(&mut stream, &cli_keys, &lg_req).await;
+            let lg_rep = recv_req(&mut stream, &cli_keys, 30).await;
+            let lg_ok = lg_rep.fields.iter().any(|(k, v)| {
+                *k == (STD_OBJECTS & 0x00FF_FFFF)
+                    && matches!(v, m2::M2Value::MsgArray(arr) if !arr.is_empty() && arr.iter().all(|o| o.get_u32(m2::STD_NEXT).is_some() && o.get_u32_array(0x04).is_some_and(|t| t.iter().all(|&x| x > 0))))
+            });
+            assert!(lg_ok, "Log entries [3,4] must carry STD_NEXT and non-zero topic IDs");
+
+            let mut tz_req = M2Message::new();
+            tz_req.add_u32_array(SYS_TO, vec![24, 7]);
+            tz_req.add_u32_array(SYS_FROM, vec![0, 45]);
+            tz_req.add_u32(SYS_CMD, STD_LIST);
+            tz_req.add_u32(SYS_REQID, 31);
+            send_m2(&mut stream, &cli_keys, &tz_req).await;
+            let tz_rep = recv_req(&mut stream, &cli_keys, 31).await;
+            assert!(tz_rep.get_u32(STD_COUNT).unwrap_or(0) > 20, "Timezone list [24,7] must be populated");
+
+            let mut ck_set = M2Message::new();
+            ck_set.add_u32_array(SYS_TO, vec![24, 0]);
+            ck_set.add_u32_array(SYS_FROM, vec![0, 45]);
+            ck_set.add_u32(SYS_CMD, STD_ITEM_SET);
+            ck_set.add_u32(SYS_REQID, 32);
+            ck_set.add_string(0x1A, "Asia/Jakarta");
+            send_m2(&mut stream, &cli_keys, &ck_set).await;
+            let _ = recv_req(&mut stream, &cli_keys, 32).await;
+
+            let mut ck_get = M2Message::new();
+            ck_get.add_u32_array(SYS_TO, vec![24, 0]);
+            ck_get.add_u32_array(SYS_FROM, vec![0, 45]);
+            ck_get.add_u32(SYS_CMD, STD_ITEM_GET);
+            ck_get.add_u32(SYS_REQID, 33);
+            send_m2(&mut stream, &cli_keys, &ck_get).await;
+            let ck_rep = recv_req(&mut stream, &cli_keys, 33).await;
+            assert_eq!(ck_rep.get_text(0x1A).as_deref(), Some("Asia/Jakarta"));
+            assert_eq!(ck_rep.get_u32(0x1B), Some(25_200));
+
+            let mut dc_req = M2Message::new();
+            dc_req.add_u32_array(SYS_TO, vec![14, 1]);
+            dc_req.add_u32_array(SYS_FROM, vec![0, 46]);
+            dc_req.add_u32(SYS_CMD, STD_LIST);
+            dc_req.add_u32(SYS_REQID, 34);
+            send_m2(&mut stream, &cli_keys, &dc_req).await;
+            let dc_rep = recv_req(&mut stream, &cli_keys, 34).await;
+            assert!(dc_rep.get_u32(STD_COUNT).is_some(), "DNS Cache [14,1] must return list");
+
+            let mut arp_req = M2Message::new();
+            arp_req.add_u32_array(SYS_TO, vec![20, 8]);
+            arp_req.add_u32_array(SYS_FROM, vec![0, 47]);
+            arp_req.add_u32(SYS_CMD, STD_LIST);
+            arp_req.add_u32(SYS_REQID, 35);
+            send_m2(&mut stream, &cli_keys, &arp_req).await;
+            let arp_rep = recv_req(&mut stream, &cli_keys, 35).await;
+            let arp_ok = arp_rep.fields.iter().any(|(k, v)| {
+                *k == (STD_OBJECTS & 0x00FF_FFFF)
+                    && matches!(v, m2::M2Value::MsgArray(arr) if !arr.is_empty() && arr.iter().all(|o| o.get_u32(0x0A) == Some(1) && o.get_text(0x09).is_some()))
+            });
+            assert!(arp_ok, "ARP [20,8] entries must all have VRF=main (1) and Status (s9)");
+
             println!(
-                "[OK] Live QEMU WinBox 4 probe: clean interfaces ({names:?}, autoneg=done, ether1 rx={rx_b}B), Hardware/CPU/IRQ/RPS, NAT sub/add/q2710/reset/remove/STD_DEAD, Ping [22] ({} live replies), DNS [14,2]+VRF main, NTP [47,1]+[47,2], Bridge/VLAN/Bridge-VLAN CRUD+edit",
+                "[OK] Live QEMU WinBox 4 probe: clean interfaces ({names:?}, autoneg=done, ether1 rx={rx_b}B), Hardware/CPU/IRQ/RPS, NAT sub/add/q2710/reset/remove/STD_DEAD, Ping [22] ({} live replies), DNS [14,1]/[14,2]/[14,5]+VRF main, NTP [47,1]+[47,2], Bridge/VLAN CRUD, Log [3,3]/[3,4] safe, Clock Asia/Jakarta (+07:00), ARP VRF=main+Status",
                 ping_rows.len()
             );
         });
@@ -3912,5 +4105,117 @@ mod tests {
         d_req.add_u32(SYS_CMD, STD_LIST);
         let d_rep = dispatch_message(&mut session, &d_req, &engine);
         assert!(d_rep[0].get_u32(SYS_ERRNO).is_none());
+
+        // 7. Log [3,3] topics MUST have strictly non-zero IDs (0 crashes WinBox 4) and [3,4] MUST have STD_NEXT
+        let mut lt = M2Message::new();
+        lt.add_u32_array(SYS_TO, vec![3, 3]);
+        lt.add_u32(SYS_CMD, STD_LIST);
+        let lt_rep = dispatch_message(&mut session, &lt, &engine);
+        let lt_objs = lt_rep[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(arr),
+                _ => None,
+            })
+            .expect("log topics array");
+        assert!(!lt_objs.is_empty());
+        assert!(
+            lt_objs.iter().all(|o| o.get_u32(STD_ID).unwrap_or(0) > 0),
+            "every log topic STD_ID must be > 0"
+        );
+
+        let mut lg = M2Message::new();
+        lg.add_u32_array(SYS_TO, vec![3, 4]);
+        lg.add_u32(SYS_CMD, STD_LIST);
+        let lg_rep = dispatch_message(&mut session, &lg, &engine);
+        let lg_objs = lg_rep[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(arr),
+                _ => None,
+            })
+            .expect("log rows array");
+        assert!(!lg_objs.is_empty());
+        assert!(lg_objs[0].get_u32(m2::STD_NEXT).is_some(), "ordered log row must carry STD_NEXT");
+        let topic_arr = lg_objs[0].get_u32_array(0x04).expect("log topics U4");
+        assert!(topic_arr.iter().all(|&id| id > 0), "log topic refs must be > 0");
+
+        // 8. Clock [24,7] Timezone dropdown + [24,0] set Asia/Jakarta (+07:00 = 25200s)
+        let mut tz_req = M2Message::new();
+        tz_req.add_u32_array(SYS_TO, vec![24, 7]);
+        tz_req.add_u32(SYS_CMD, STD_LIST);
+        let tz_rep = dispatch_message(&mut session, &tz_req, &engine);
+        let has_jkt = tz_rep[0].fields.iter().any(|(k, v)| {
+            *k == (STD_OBJECTS & 0x00FF_FFFF)
+                && matches!(v, m2::M2Value::MsgArray(arr) if arr.iter().any(|o| o.get_text(STD_NAME).as_deref() == Some("Asia/Jakarta")))
+        });
+        assert!(has_jkt, "expected Asia/Jakarta in [24,7] timezone list");
+
+        let mut ck_set = M2Message::new();
+        ck_set.add_u32_array(SYS_TO, vec![24, 0]);
+        ck_set.add_u32(SYS_CMD, STD_ITEM_SET);
+        ck_set.add_string(0x1A, "Asia/Jakarta");
+        let _ = dispatch_message(&mut session, &ck_set, &engine);
+        let mut ck_get = M2Message::new();
+        ck_get.add_u32_array(SYS_TO, vec![24, 0]);
+        ck_get.add_u32(SYS_CMD, STD_ITEM_GET);
+        let ck_rep = dispatch_message(&mut session, &ck_get, &engine);
+        assert_eq!(ck_rep[0].get_text(0x1A).as_deref(), Some("Asia/Jakarta"));
+        assert_eq!(ck_rep[0].get_u32(0x1B), Some(25_200));
+
+        // 9. DNS Cache [14,1] + DNS Adlist [14,5]
+        let mut dc_req = M2Message::new();
+        dc_req.add_u32_array(SYS_TO, vec![14, 1]);
+        dc_req.add_u32(SYS_CMD, STD_LIST);
+        let dc_rep = dispatch_message(&mut session, &dc_req, &engine);
+        assert!(dc_rep[0].get_u32(STD_COUNT).is_some(), "DNS Cache [14,1] must return list_reply");
+
+        let mut ad_add = M2Message::new();
+        ad_add.add_u32_array(SYS_TO, vec![14, 5]);
+        ad_add.add_u32(SYS_CMD, STD_ADD);
+        ad_add.add_string(0x02, "https://example.invalid/hosts");
+        let ad_rep = dispatch_message(&mut session, &ad_add, &engine);
+        assert!(ad_rep[0].get_u32(STD_ID).is_some());
+
+        // 10. ARP [20,8] VRF main (ua=1) and Status (s9)
+        let mut arp_add = M2Message::new();
+        arp_add.add_u32_array(SYS_TO, vec![20, 8]);
+        arp_add.add_u32(SYS_CMD, STD_ADD);
+        arp_add.add_u32(0x01, ipv4_to_le_u32(Ipv4Addr::new(192, 168, 88, 50)));
+        arp_add.add_raw(0x02, vec![0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        arp_add.add_u32(0x03, 1);
+        let _ = dispatch_message(&mut session, &arp_add, &engine);
+
+        let mut arp_ls = M2Message::new();
+        arp_ls.add_u32_array(SYS_TO, vec![20, 8]);
+        arp_ls.add_u32(SYS_CMD, STD_LIST);
+        let arp_rep = dispatch_message(&mut session, &arp_ls, &engine);
+        let arp_objs = arp_rep[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(arr),
+                _ => None,
+            })
+            .expect("arp list");
+        assert_eq!(arp_objs[0].get_u32(0x0A), Some(1), "ARP VRF must be main (1)");
+        assert_eq!(arp_objs[0].get_text(0x09).as_deref(), Some("permanent"), "ARP status must be populated");
+        assert_eq!(arp_objs[0].get_bool(0x06), Some(true), "ARP complete flag must be set");
+
+        // 11. Tier 7 WinBox windows: SNMP [34], Netwatch [51,1], Certificates [19,1]
+        let mut snmp_set = M2Message::new();
+        snmp_set.add_u32_array(SYS_TO, vec![34]);
+        snmp_set.add_u32(SYS_CMD, STD_ITEM_SET);
+        snmp_set.add_bool(0x01, true);
+        snmp_set.add_string(0x03, "Jakarta-DC");
+        let _ = dispatch_message(&mut session, &snmp_set, &engine);
+        let mut snmp_get = M2Message::new();
+        snmp_get.add_u32_array(SYS_TO, vec![34]);
+        snmp_get.add_u32(SYS_CMD, STD_ITEM_GET);
+        let snmp_rep = dispatch_message(&mut session, &snmp_get, &engine);
+        assert_eq!(snmp_rep[0].get_bool(0x01), Some(true));
+        assert_eq!(snmp_rep[0].get_text(0x03).as_deref(), Some("Jakarta-DC"));
     }
 }

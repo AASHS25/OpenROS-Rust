@@ -83,6 +83,8 @@ struct SharedRuntime {
     dns_resolver: Arc<Mutex<DnsResolver>>,
     dhcp_state: Arc<Mutex<DhcpServerState>>,
     dhcpv6_state: Arc<Mutex<Dhcpv6ServerState>>,
+    snmp_state: Arc<Mutex<openros_daemons::snmp::SnmpState>>,
+    ntp_server_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn build_dhcp_configs(snap: &openros_sys::StateSnapshot) -> Vec<DhcpServerConfig> {
@@ -242,6 +244,149 @@ fn sync_runtime_services(rt: &SharedRuntime) {
             .collect();
         let mut dns = rt.dns_resolver.lock().expect("dns mutex poisoned");
         dns.reconfigure(snap.dns.allow_remote_requests, upstreams, static_records);
+        if Path::new("/run/openros-dns-flush").exists() {
+            let _ = std::fs::remove_file("/run/openros-dns-flush");
+            dns.flush_cache();
+        }
+        // Sync adlists from /ip/dns/adlist
+        if let Some(ad_rows) = snap.generic_tables.get("ip/dns/adlist") {
+            let mut entries = Vec::new();
+            for r in ad_rows {
+                if r.get("disabled").map(String::as_str) == Some("yes") {
+                    continue;
+                }
+                let id = r.get(".id").cloned().unwrap_or_default();
+                let source = r
+                    .get("file")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| r.get("url").filter(|s| !s.is_empty()))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut domains = std::collections::BTreeSet::new();
+                if let Some(fname) = r.get("file").filter(|s| !s.is_empty()) {
+                    let p = if fname.starts_with('/') {
+                        PathBuf::from(fname)
+                    } else {
+                        PathBuf::from("/rw/files").join(fname)
+                    };
+                    if let Ok(text) = std::fs::read_to_string(&p) {
+                        domains.extend(openros_daemons::dns_proxy::parse_adlist_text(&text));
+                    }
+                }
+                // Check cached downloaded adlist file by sanitized ID
+                let cache_path = format!("/run/openros-adlist-{}.txt", id.trim_start_matches('*'));
+                if let Ok(text) = std::fs::read_to_string(&cache_path) {
+                    domains.extend(openros_daemons::dns_proxy::parse_adlist_text(&text));
+                }
+                entries.push(openros_daemons::dns_proxy::AdlistEntry {
+                    id,
+                    source,
+                    domains,
+                    match_count: 0,
+                });
+            }
+            dns.set_adlist_entries(entries);
+        }
+        dns.write_cache_tsv(Path::new("/run/openros-dns-cache.tsv"));
+    }
+
+    // 3b. Sync live SNMPv2c Agent state
+    {
+        let snmp_row = snap
+            .generic_tables
+            .get("snmp")
+            .and_then(|v| v.first());
+        let enabled = snmp_row
+            .and_then(|r| r.get("enabled"))
+            .map(String::as_str)
+            == Some("yes");
+        let contact = snmp_row
+            .and_then(|r| r.get("contact"))
+            .cloned()
+            .unwrap_or_default();
+        let location = snmp_row
+            .and_then(|r| r.get("location"))
+            .cloned()
+            .unwrap_or_default();
+        let mut communities: Vec<String> = snap
+            .generic_tables
+            .get("snmp/community")
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.get("disabled").map(String::as_str) != Some("yes"))
+                    .filter_map(|r| r.get("name").cloned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if communities.is_empty() {
+            communities.push("public".into());
+        }
+        let ifaces: Vec<openros_daemons::snmp::SnmpIfaceEntry> = snap
+            .interfaces
+            .iter()
+            .enumerate()
+            .map(|(i, iface)| {
+                let read_stat = |field: &str| -> u32 {
+                    std::fs::read_to_string(format!(
+                        "/sys/class/net/{}/statistics/{field}",
+                        iface.name
+                    ))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0) as u32
+                };
+                openros_daemons::snmp::SnmpIfaceEntry {
+                    index: (i + 1) as u32,
+                    name: iface.name.clone(),
+                    oper_up: iface.running && !iface.disabled,
+                    speed_bps: 1_000_000_000,
+                    rx_bytes: read_stat("rx_bytes"),
+                    tx_bytes: read_stat("tx_bytes"),
+                }
+            })
+            .collect();
+        let uptime_ticks = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .map(|secs| (secs * 100.0) as u32)
+            .unwrap_or(0);
+        let mut st = rt.snmp_state.lock().expect("snmp mutex poisoned");
+        st.enabled = enabled;
+        st.communities = communities;
+        st.sys_name = snap.identity.clone();
+        st.sys_contact = contact;
+        st.sys_location = location;
+        st.uptime_ticks = uptime_ticks;
+        st.ifaces = ifaces;
+    }
+
+    // 3c. Sync live NTP Server flag
+    {
+        let ntp_srv_on = snap
+            .generic_tables
+            .get("system/ntp/server")
+            .and_then(|v| v.first())
+            .and_then(|r| r.get("enabled"))
+            .map(String::as_str)
+            == Some("yes");
+        rt.ntp_server_enabled
+            .store(ntp_srv_on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // 3d. Sync /user/ssh-keys -> /root/.ssh/authorized_keys
+    if let Some(keys) = snap.generic_tables.get("user/ssh-keys")
+        && !keys.is_empty()
+    {
+        let lines: Vec<String> = keys
+            .iter()
+            .filter_map(|r| r.get("key").cloned())
+            .filter(|k| !k.trim().is_empty())
+            .collect();
+        if !lines.is_empty() {
+            let _ = std::fs::create_dir_all("/root/.ssh");
+            let _ = std::fs::write("/root/.ssh/authorized_keys", format!("{}\n", lines.join("\n")));
+        }
     }
 
     // 4. Sync live native DHCPv4 server
@@ -427,6 +572,8 @@ pub fn run_unified_daemon(
         dns_resolver: Arc::new(Mutex::new(DnsResolver::default())),
         dhcp_state: Arc::new(Mutex::new(DhcpServerState::default())),
         dhcpv6_state: Arc::new(Mutex::new(Dhcpv6ServerState::with_default_duid())),
+        snmp_state: Arc::new(Mutex::new(openros_daemons::snmp::SnmpState::default())),
+        ntp_server_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
     sync_runtime_services(&shared);
@@ -585,6 +732,187 @@ pub fn run_unified_daemon(
                 let bind: SocketAddr = "0.0.0.0:67".parse().unwrap();
                 if let Err(e) = openros_daemons::dhcp_server::serve_udp(bind, dhcp, None).await {
                     eprintln!("warning: dhcp-server on {bind} unavailable: {e}");
+                }
+            });
+        }
+
+        // 7a-1. Live Native SNMPv2c Agent (UDP 161)
+        {
+            let snmp = Arc::clone(&shared.snmp_state);
+            tokio::spawn(async move {
+                let bind: SocketAddr = "0.0.0.0:161".parse().unwrap();
+                if let Err(e) = openros_daemons::snmp::serve_udp(bind, snmp, None).await {
+                    eprintln!("warning: snmp-agent on {bind} unavailable: {e}");
+                }
+            });
+        }
+
+        // 7a-2. Live Native RFC 4330 NTP Server (UDP 123)
+        {
+            let ntp_on = Arc::clone(&shared.ntp_server_enabled);
+            tokio::spawn(async move {
+                let bind: SocketAddr = "0.0.0.0:123".parse().unwrap();
+                if let Err(e) = openros_daemons::sntp::serve_ntp_udp(bind, ntp_on, None).await {
+                    eprintln!("warning: ntp-server on {bind} unavailable: {e}");
+                }
+            });
+        }
+
+        // 7a-3. Live `/tool/netwatch` asynchronous probe worker
+        {
+            let eng = Arc::clone(&shared.engine);
+            tokio::spawn(async move {
+                let mut last_probe: BTreeMap<String, std::time::Instant> = BTreeMap::new();
+                let mut vm = openros_script::ScriptVm::new();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let rows = {
+                        let g = eng.lock().expect("engine mutex poisoned");
+                        g.backend().list_generic("tool/netwatch")
+                    };
+                    let now = std::time::Instant::now();
+                    for row in rows {
+                        if row.get("disabled").map(String::as_str) == Some("yes") {
+                            continue;
+                        }
+                        let Some(id) = row.get(".id").cloned() else {
+                            continue;
+                        };
+                        let Some(host) = row.get("host").filter(|s| !s.is_empty()).cloned() else {
+                            continue;
+                        };
+                        let interval_s = row
+                            .get("interval")
+                            .and_then(|s| openros_daemons::scheduler::parse_interval_secs(s).ok())
+                            .filter(|&s| s > 0)
+                            .unwrap_or(10);
+                        let due = match last_probe.get(&id) {
+                            None => true,
+                            Some(prev) => now.duration_since(*prev) >= Duration::from_secs(interval_s),
+                        };
+                        if !due {
+                            continue;
+                        }
+                        last_probe.insert(id.clone(), now);
+                        let kind = row
+                            .get("type")
+                            .map(String::as_str)
+                            .unwrap_or("icmp")
+                            .to_string();
+                        let port = row.get("port").and_then(|p| p.parse::<u16>().ok());
+                        let timeout_ms = row
+                            .get("timeout")
+                            .and_then(|s| openros_daemons::scheduler::parse_interval_secs(s).ok())
+                            .map(|s| s.clamp(1, 30) * 1000)
+                            .unwrap_or(2000);
+                        let res = openros_daemons::netwatch::run_netwatch_probe(
+                            &kind,
+                            &host,
+                            port,
+                            Duration::from_millis(timeout_ms),
+                        )
+                        .await;
+                        let new_status = if res.up { "up" } else { "down" };
+                        let old_status = row
+                            .get("status")
+                            .map(String::as_str)
+                            .unwrap_or("unknown");
+                        let done_tests = row
+                            .get("done-tests")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0)
+                            + 1;
+                        let failed_tests = row
+                            .get("failed-tests")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0)
+                            + if res.up { 0 } else { 1 };
+                        let now_epoch = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let mut upd = BTreeMap::new();
+                        upd.insert("status".into(), new_status.into());
+                        upd.insert("done-tests".into(), done_tests.to_string());
+                        upd.insert("failed-tests".into(), failed_tests.to_string());
+                        upd.insert("rtt-avg".into(), format!("{}ms", res.rtt_ms));
+                        if old_status != new_status {
+                            upd.insert("since".into(), now_epoch.to_string());
+                        }
+                        let mut g = eng.lock().expect("engine mutex poisoned");
+                        let _ = g.backend_mut().set_generic("tool/netwatch", &id, upd);
+                        if old_status != new_status {
+                            g.record_log(
+                                "netwatch,info",
+                                format!("netwatch host {host} ({kind}) changed state to {new_status}"),
+                            );
+                            let script_key = if res.up { "up-script" } else { "down-script" };
+                            if let Some(script) = row.get(script_key).filter(|s| !s.is_empty()) {
+                                let mut ctx = Vec::new();
+                                let _ = openros_script::execute_cli_line(
+                                    &mut vm,
+                                    &mut g,
+                                    &mut ctx,
+                                    script,
+                                    "netwatch",
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 7a-4. Live `/system/watchdog` ping monitor
+        {
+            let eng = Arc::clone(&shared.engine);
+            tokio::spawn(async move {
+                let mut consecutive_failures = 0u32;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    let cfg = {
+                        let g = eng.lock().expect("engine mutex poisoned");
+                        g.backend()
+                            .list_generic("system/watchdog")
+                            .into_iter()
+                            .next()
+                    };
+                    let Some(row) = cfg else {
+                        consecutive_failures = 0;
+                        continue;
+                    };
+                    if row.get("watchdog-timer").map(String::as_str) != Some("yes") {
+                        consecutive_failures = 0;
+                        continue;
+                    }
+                    let Some(addr) = row
+                        .get("watch-address")
+                        .filter(|s| !s.is_empty() && *s != "0.0.0.0" && *s != "none")
+                        .cloned()
+                    else {
+                        consecutive_failures = 0;
+                        continue;
+                    };
+                    let res = openros_daemons::netwatch::run_netwatch_probe(
+                        "icmp",
+                        &addr,
+                        None,
+                        Duration::from_secs(3),
+                    )
+                    .await;
+                    if res.up {
+                        consecutive_failures = 0;
+                    } else {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= 6 {
+                            let mut g = eng.lock().expect("engine mutex poisoned");
+                            g.record_log(
+                                "watchdog,error",
+                                format!("watchdog ping to {addr} failed 6 times; rebooting"),
+                            );
+                            let _ = g.execute("/system reboot", "watchdog");
+                        }
+                    }
                 }
             });
         }

@@ -141,14 +141,33 @@ impl<B: SystemBackend> Engine<B> {
     }
 
     pub fn record_log(&mut self, topics: &str, message: impl Into<String>) {
+        let msg_str = message.into();
         if self.logs.len() >= 500 {
             self.logs.pop_front();
         }
         self.logs.push_back(LogEntry {
             time: utc_hms(),
             topics: topics.to_string(),
-            message: message.into(),
+            message: msg_str.clone(),
         });
+        // Forward to any configured remote syslog logging actions
+        if self.backend.backend_name() != "mock" {
+            let actions = self.backend.list_generic("system/logging/action");
+            let identity = self.backend.identity();
+            for a in actions {
+                if a.get("target").map(String::as_str) == Some("remote")
+                    && let Some(host) = a.get("remote").filter(|s| !s.is_empty())
+                {
+                    let port: u16 = a
+                        .get("remote-port")
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(514);
+                    openros_daemons::netwatch::send_remote_syslog(
+                        host, port, &identity, topics, &msg_str,
+                    );
+                }
+            }
+        }
     }
 
     pub fn context(&self) -> &[String] {
@@ -332,6 +351,12 @@ impl<B: SystemBackend> Engine<B> {
                     || menu_path == "system/shutdown"
                     || menu_path == "system/reset-configuration"
                     || menu_path == "system/install"
+                    || menu_path == "system/sup-output"
+                    || menu_path == "tool/fetch"
+                    || menu_path == "tool/wol"
+                    || menu_path == "tool/ip-scan"
+                    || menu_path == "tool/profile"
+                    || menu_path == "tool/bandwidth-test"
                 {
                     if let ResolvedMenu::Core(menu) = resolved_menu {
                         return self.dispatch(menu, "run", &args, actor);
@@ -1089,21 +1114,1089 @@ impl<B: SystemBackend> Engine<B> {
                 })
             }
             ("system/clock", "print") => {
+                let saved = self
+                    .backend
+                    .list_generic("system/clock")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let tz_name = saved
+                    .get("time-zone-name")
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "UTC".into());
+                let offset_secs = if tz_name.eq_ignore_ascii_case("manual") {
+                    saved
+                        .get("gmt-offset")
+                        .and_then(|s| openros_sys::parse_utc_offset(s))
+                        .unwrap_or(0)
+                } else {
+                    openros_sys::timezone_offset_secs(&tz_name).unwrap_or(0)
+                };
+                let gmt_offset = openros_sys::format_utc_offset(offset_secs);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
+                    .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
-                let secs_day = now % 86400;
-                let hh = secs_day / 3600;
-                let mm = (secs_day % 3600) / 60;
-                let ss = secs_day % 60;
-                let time_str = format!("{hh:02}:{mm:02}:{ss:02} UTC");
+                let (date_str, time_str) = openros_sys::format_epoch_civil(now, offset_secs);
                 let mut row = BTreeMap::new();
                 row.insert("time".into(), time_str.clone());
+                row.insert("date".into(), date_str.clone());
+                row.insert("time-zone-autodetect".into(), "no".into());
+                row.insert("time-zone-name".into(), tz_name.clone());
+                row.insert("gmt-offset".into(), gmt_offset.clone());
+                row.insert("dst-active".into(), "no".into());
                 Ok(CommandOutput {
-                    text: format!("  time: {time_str}\n"),
+                    text: format!(
+                        "                  time: {time_str}\n                  date: {date_str}\n  time-zone-autodetect: no\n        time-zone-name: {tz_name}\n            gmt-offset: {gmt_offset}\n            dst-active: no\n"
+                    ),
                     rows: vec![row],
                 })
+            }
+            ("system/clock", "set") => {
+                let mut row = self
+                    .backend
+                    .list_generic("system/clock")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                if let Some(tz) = kv.get("time-zone-name") {
+                    let off = openros_sys::timezone_offset_secs(tz)
+                        .ok_or_else(|| format!("unknown timezone '{tz}'"))?;
+                    row.insert("time-zone-name".into(), tz.clone());
+                    row.insert("gmt-offset".into(), openros_sys::format_utc_offset(off));
+                }
+                if let Some(off_s) = kv.get("gmt-offset").or_else(|| kv.get("time-zone")) {
+                    let off = openros_sys::parse_utc_offset(off_s)
+                        .ok_or_else(|| format!("invalid timezone offset '{off_s}' (expected +HH:MM)"))?;
+                    row.insert("gmt-offset".into(), openros_sys::format_utc_offset(off));
+                    if !kv.contains_key("time-zone-name") {
+                        row.insert("time-zone-name".into(), "manual".into());
+                    }
+                }
+                if self.backend.backend_name() != "mock"
+                    && (kv.contains_key("time") || kv.contains_key("date"))
+                {
+                    let tz_name = row
+                        .get("time-zone-name")
+                        .map(String::as_str)
+                        .unwrap_or("UTC");
+                    let off = if tz_name.eq_ignore_ascii_case("manual") {
+                        row.get("gmt-offset")
+                            .and_then(|s| openros_sys::parse_utc_offset(s))
+                            .unwrap_or(0)
+                    } else {
+                        openros_sys::timezone_offset_secs(tz_name).unwrap_or(0)
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let (cur_d, cur_t) = openros_sys::format_epoch_civil(now, off);
+                    let d = kv.get("date").cloned().unwrap_or(cur_d);
+                    let t = kv.get("time").cloned().unwrap_or(cur_t);
+                    if let Some(epoch) = parse_civil_to_utc_epoch(&d, &t, off) {
+                        let _ = openros_daemons::sntp::apply_system_time(epoch as u64);
+                    }
+                }
+                if let Some(id) = row.get(".id").cloned() {
+                    row.remove(".id");
+                    self.backend.set_generic("system/clock", &id, row)?;
+                } else {
+                    self.backend.add_generic("system/clock", row)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("system/clock/time-zone", "print") => {
+                let mut rows = Vec::new();
+                let mut lines = vec![" #  NAME                     GMT-OFFSET".to_string()];
+                for (i, (name, off)) in openros_sys::IANA_TIMEZONES.iter().enumerate() {
+                    let gmt = openros_sys::format_utc_offset(*off);
+                    lines.push(format!(" {:<2} {:<24} {}", i, name, gmt));
+                    let mut r = BTreeMap::new();
+                    r.insert(".id".into(), format!("*{:X}", i + 1));
+                    r.insert("name".into(), (*name).to_string());
+                    r.insert("gmt-offset".into(), gmt);
+                    rows.push(r);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("system/ntp/server", "print") => {
+                let saved = self
+                    .backend
+                    .list_generic("system/ntp/server")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let enabled = saved
+                    .get("enabled")
+                    .cloned()
+                    .unwrap_or_else(|| "no".into());
+                let broadcast = saved
+                    .get("broadcast")
+                    .cloned()
+                    .unwrap_or_else(|| "no".into());
+                let multicast = saved
+                    .get("multicast")
+                    .cloned()
+                    .unwrap_or_else(|| "no".into());
+                let manycast = saved
+                    .get("manycast")
+                    .cloned()
+                    .unwrap_or_else(|| "no".into());
+                let vrf = saved.get("vrf").cloned().unwrap_or_else(|| "main".into());
+                let mut row = BTreeMap::new();
+                row.insert("enabled".into(), enabled.clone());
+                row.insert("broadcast".into(), broadcast.clone());
+                row.insert("multicast".into(), multicast.clone());
+                row.insert("manycast".into(), manycast.clone());
+                row.insert("vrf".into(), vrf.clone());
+                Ok(CommandOutput {
+                    text: format!(
+                        "    enabled: {enabled}\n  broadcast: {broadcast}\n  multicast: {multicast}\n   manycast: {manycast}\n        vrf: {vrf}\n"
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("system/ntp/server", "set") => {
+                let mut row = self
+                    .backend
+                    .list_generic("system/ntp/server")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                for (k, v) in &kv {
+                    row.insert(k.clone(), v.clone());
+                }
+                if let Some(id) = row.get(".id").cloned() {
+                    row.remove(".id");
+                    self.backend.set_generic("system/ntp/server", &id, row)?;
+                } else {
+                    self.backend.add_generic("system/ntp/server", row)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("system/note", "print") => {
+                let saved = self
+                    .backend
+                    .list_generic("system/note")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let show_login = saved
+                    .get("show-at-login")
+                    .cloned()
+                    .unwrap_or_else(|| "yes".into());
+                let show_cli = saved
+                    .get("show-at-cli-login")
+                    .cloned()
+                    .unwrap_or_else(|| "yes".into());
+                let note = saved
+                    .get("note")
+                    .cloned()
+                    .unwrap_or_else(|| "OpenROS-Rust https://www.dionipe.id".into());
+                let mut row = BTreeMap::new();
+                row.insert("show-at-login".into(), show_login.clone());
+                row.insert("show-at-cli-login".into(), show_cli.clone());
+                row.insert("note".into(), note.clone());
+                Ok(CommandOutput {
+                    text: format!(
+                        "      show-at-login: {show_login}\n  show-at-cli-login: {show_cli}\n               note: {note}\n"
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("system/note", "set") => {
+                let mut row = self
+                    .backend
+                    .list_generic("system/note")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                for (k, v) in &kv {
+                    row.insert(k.clone(), v.clone());
+                }
+                if let Some(id) = row.get(".id").cloned() {
+                    row.remove(".id");
+                    self.backend.set_generic("system/note", &id, row)?;
+                } else {
+                    self.backend.add_generic("system/note", row)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("system/watchdog", "print") => {
+                let saved = self
+                    .backend
+                    .list_generic("system/watchdog")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let timer = saved
+                    .get("watchdog-timer")
+                    .cloned()
+                    .unwrap_or_else(|| "no".into());
+                let watch = saved.get("watch-address").cloned().unwrap_or_default();
+                let start = saved
+                    .get("ping-start-after-boot")
+                    .cloned()
+                    .unwrap_or_else(|| "5m".into());
+                let timeout = saved
+                    .get("ping-timeout")
+                    .cloned()
+                    .unwrap_or_else(|| "60s".into());
+                let supout = saved
+                    .get("automatic-supout")
+                    .cloned()
+                    .unwrap_or_else(|| "yes".into());
+                let mut row = BTreeMap::new();
+                row.insert("watchdog-timer".into(), timer.clone());
+                row.insert("watch-address".into(), watch.clone());
+                row.insert("ping-start-after-boot".into(), start.clone());
+                row.insert("ping-timeout".into(), timeout.clone());
+                row.insert("automatic-supout".into(), supout.clone());
+                Ok(CommandOutput {
+                    text: format!(
+                        "         watchdog-timer: {timer}\n          watch-address: {watch}\n  ping-start-after-boot: {start}\n           ping-timeout: {timeout}\n       automatic-supout: {supout}\n"
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("system/watchdog", "set") => {
+                let mut row = self
+                    .backend
+                    .list_generic("system/watchdog")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                for (k, v) in &kv {
+                    row.insert(k.clone(), v.clone());
+                }
+                if let Some(id) = row.get(".id").cloned() {
+                    row.remove(".id");
+                    self.backend.set_generic("system/watchdog", &id, row)?;
+                } else {
+                    self.backend.add_generic("system/watchdog", row)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("system/health", "print") => {
+                let sensors = read_system_health_sensors();
+                let mut lines = vec![" #  NAME                     VALUE    TYPE".to_string()];
+                for (i, r) in sensors.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<24} {:<8} {}",
+                        i,
+                        r.get("name").map(String::as_str).unwrap_or(""),
+                        r.get("value").map(String::as_str).unwrap_or(""),
+                        r.get("type").map(String::as_str).unwrap_or("")
+                    ));
+                }
+                if sensors.is_empty() {
+                    lines.push(" (no hardware hwmon/thermal sensors exposed by platform)".into());
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows: sensors,
+                })
+            }
+            ("system/resource/cpu", "print") => {
+                let rows = read_resource_cpu_rows();
+                let mut lines = vec![" #  CPU   LOAD   IRQ   DISK".to_string()];
+                for (i, r) in rows.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<5} {:<6} {:<5} {}",
+                        i,
+                        r.get("cpu").map(String::as_str).unwrap_or(""),
+                        r.get("load").map(String::as_str).unwrap_or("0%"),
+                        r.get("irq").map(String::as_str).unwrap_or("0%"),
+                        r.get("disk").map(String::as_str).unwrap_or("0%"),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("system/resource/pci", "print") => {
+                let rows = read_resource_pci_rows();
+                let mut lines = vec![" #  DEVICE        VENDOR  IRQ  NAME".to_string()];
+                for (i, r) in rows.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<13} {:<7} {:<4} {}",
+                        i,
+                        r.get("device").map(String::as_str).unwrap_or(""),
+                        r.get("vendor").map(String::as_str).unwrap_or(""),
+                        r.get("irq").map(String::as_str).unwrap_or("0"),
+                        r.get("name").map(String::as_str).unwrap_or(""),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("system/resource/usb", "print") => {
+                let rows = read_resource_usb_rows();
+                let mut lines = vec![" #  DEVICE   VENDOR  SPEED  NAME".to_string()];
+                for (i, r) in rows.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<8} {:<7} {:<6} {}",
+                        i,
+                        r.get("device").map(String::as_str).unwrap_or(""),
+                        r.get("vendor").map(String::as_str).unwrap_or(""),
+                        r.get("speed").map(String::as_str).unwrap_or(""),
+                        r.get("name").map(String::as_str).unwrap_or(""),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("system/resource/irq", "print") => {
+                let rows = read_resource_irq_rows();
+                let mut lines = vec![" #  IRQ  CPU  COUNT       USERS".to_string()];
+                for (i, r) in rows.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<4} {:<4} {:<11} {}",
+                        i,
+                        r.get("irq").map(String::as_str).unwrap_or(""),
+                        r.get("cpu").map(String::as_str).unwrap_or("auto"),
+                        r.get("count").map(String::as_str).unwrap_or("0"),
+                        r.get("users").map(String::as_str).unwrap_or(""),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("system/sup-output", "run") => {
+                let name = kv
+                    .get("name")
+                    .or_else(|| positional.first())
+                    .cloned()
+                    .unwrap_or_else(|| "supout.rif".into());
+                let path = self.resolve_file_path(&name);
+                if let Some(p) = path.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let snap = self.backend.snapshot();
+                let bundle = serde_json::json!({
+                    "product": "OpenROS-Rust",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "identity": snap.identity,
+                    "resources": self.backend.resources(),
+                    "interfaces": snap.interfaces,
+                    "addresses": snap.addresses,
+                    "routes": snap.routes,
+                    "bridges": snap.bridges,
+                    "vlans": snap.vlans,
+                    "disks": openros_sys::discover_block_disks(),
+                    "health": read_system_health_sensors(),
+                    "export": self.export_all(),
+                });
+                let data = serde_json::to_string_pretty(&bundle)
+                    .map_err(|e| format!("failed to serialize supout: {e}"))?;
+                std::fs::write(&path, data)
+                    .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+                self.record_log("system,info", format!("created support output '{name}'"));
+                Ok(CommandOutput::message(format!(
+                    "Support output saved to {}\n",
+                    path.display()
+                )))
+            }
+            ("snmp", "print") => {
+                let saved = self
+                    .backend
+                    .list_generic("snmp")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let enabled = saved.get("enabled").cloned().unwrap_or_else(|| "no".into());
+                let contact = saved.get("contact").cloned().unwrap_or_default();
+                let location = saved.get("location").cloned().unwrap_or_default();
+                let engine_id = saved
+                    .get("engine-id")
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "80003a8c044f524f53".into());
+                let trap_target = saved.get("trap-target").cloned().unwrap_or_default();
+                let trap_comm = saved
+                    .get("trap-community")
+                    .cloned()
+                    .unwrap_or_else(|| "public".into());
+                let trap_ver = saved
+                    .get("trap-version")
+                    .cloned()
+                    .unwrap_or_else(|| "2".into());
+                let mut row = BTreeMap::new();
+                row.insert("enabled".into(), enabled.clone());
+                row.insert("contact".into(), contact.clone());
+                row.insert("location".into(), location.clone());
+                row.insert("engine-id".into(), engine_id.clone());
+                row.insert("trap-target".into(), trap_target.clone());
+                row.insert("trap-community".into(), trap_comm.clone());
+                row.insert("trap-version".into(), trap_ver.clone());
+                Ok(CommandOutput {
+                    text: format!(
+                        "         enabled: {enabled}\n         contact: {contact}\n        location: {location}\n       engine-id: {engine_id}\n     trap-target: {trap_target}\n  trap-community: {trap_comm}\n    trap-version: {trap_ver}\n"
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("snmp", "set") => {
+                let mut row = self
+                    .backend
+                    .list_generic("snmp")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                for (k, v) in &kv {
+                    row.insert(k.clone(), v.clone());
+                }
+                if let Some(id) = row.get(".id").cloned() {
+                    row.remove(".id");
+                    self.backend.set_generic("snmp", &id, row)?;
+                } else {
+                    self.backend.add_generic("snmp", row)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("certificate", "sign") => {
+                let rows = self.backend.list_generic("certificate");
+                let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                let ca_name = kv.get("ca").cloned();
+                let certs_dir = self.files_dir.join("certs");
+                let _ = std::fs::create_dir_all(&certs_dir);
+                let openssl = if std::path::Path::new("/usr/bin/openssl").exists() {
+                    "/usr/bin/openssl"
+                } else {
+                    "openssl"
+                };
+                for t in targets {
+                    let Some(row) = rows.iter().find(|r| {
+                        r.get(".id").map(String::as_str) == Some(t.as_str())
+                            || r.get("name").map(String::as_str) == Some(t.as_str())
+                    }) else {
+                        return Err(format!("certificate '{t}' not found"));
+                    };
+                    let id = row.get(".id").cloned().unwrap_or(t.clone());
+                    let name = row.get("name").cloned().unwrap_or_else(|| "cert".into());
+                    let cn = row
+                        .get("common-name")
+                        .cloned()
+                        .unwrap_or_else(|| name.clone());
+                    let bits = row
+                        .get("key-size")
+                        .cloned()
+                        .unwrap_or_else(|| "2048".into());
+                    let days = row
+                        .get("days-valid")
+                        .cloned()
+                        .unwrap_or_else(|| "365".into());
+                    let key_path = certs_dir.join(format!("{name}.key"));
+                    let crt_path = certs_dir.join(format!("{name}.crt"));
+                    let csr_path = certs_dir.join(format!("{name}.csr"));
+                    let subj = format!("/CN={cn}");
+                    let mut fp = String::new();
+                    if self.backend.backend_name() != "mock" {
+                        if let Some(ref ca) = ca_name {
+                            let ca_crt = certs_dir.join(format!("{ca}.crt"));
+                            let ca_key = certs_dir.join(format!("{ca}.key"));
+                            if !ca_crt.exists() || !ca_key.exists() {
+                                return Err(format!("CA certificate '{ca}' not signed yet"));
+                            }
+                            let _ = std::process::Command::new(openssl)
+                                .args([
+                                    "req",
+                                    "-new",
+                                    "-newkey",
+                                    &format!("rsa:{bits}"),
+                                    "-nodes",
+                                    "-keyout",
+                                    &key_path.to_string_lossy(),
+                                    "-out",
+                                    &csr_path.to_string_lossy(),
+                                    "-subj",
+                                    &subj,
+                                ])
+                                .output();
+                            let out = std::process::Command::new(openssl)
+                                .args([
+                                    "x509",
+                                    "-req",
+                                    "-in",
+                                    &csr_path.to_string_lossy(),
+                                    "-CA",
+                                    &ca_crt.to_string_lossy(),
+                                    "-CAkey",
+                                    &ca_key.to_string_lossy(),
+                                    "-CAcreateserial",
+                                    "-out",
+                                    &crt_path.to_string_lossy(),
+                                    "-days",
+                                    &days,
+                                ])
+                                .output()
+                                .map_err(|e| format!("openssl sign failed: {e}"))?;
+                            if !out.status.success() {
+                                return Err(format!(
+                                    "openssl sign failed: {}",
+                                    String::from_utf8_lossy(&out.stderr).trim()
+                                ));
+                            }
+                        } else {
+                            let out = std::process::Command::new(openssl)
+                                .args([
+                                    "req",
+                                    "-x509",
+                                    "-newkey",
+                                    &format!("rsa:{bits}"),
+                                    "-nodes",
+                                    "-keyout",
+                                    &key_path.to_string_lossy(),
+                                    "-out",
+                                    &crt_path.to_string_lossy(),
+                                    "-days",
+                                    &days,
+                                    "-subj",
+                                    &subj,
+                                ])
+                                .output()
+                                .map_err(|e| format!("openssl self-sign failed: {e}"))?;
+                            if !out.status.success() {
+                                return Err(format!(
+                                    "openssl self-sign failed: {}",
+                                    String::from_utf8_lossy(&out.stderr).trim()
+                                ));
+                            }
+                        }
+                        if let Ok(fp_out) = std::process::Command::new(openssl)
+                            .args([
+                                "x509",
+                                "-in",
+                                &crt_path.to_string_lossy(),
+                                "-noout",
+                                "-fingerprint",
+                                "-sha256",
+                            ])
+                            .output()
+                        {
+                            let s = String::from_utf8_lossy(&fp_out.stdout);
+                            if let Some((_, hex)) = s.split_once('=') {
+                                fp = hex.trim().replace(':', "").to_ascii_lowercase();
+                            }
+                        }
+                    } else {
+                        fp = format!("mock-sha256-{name}");
+                    }
+                    let mut upd = BTreeMap::new();
+                    upd.insert("ca".into(), if ca_name.is_none() { "yes" } else { "no" }.into());
+                    upd.insert("trusted".into(), "yes".into());
+                    upd.insert("signed".into(), "yes".into());
+                    upd.insert("fingerprint".into(), fp);
+                    self.backend.set_generic("certificate", &id, upd)?;
+                }
+                Ok(CommandOutput::message("Certificate signed successfully.\n"))
+            }
+            ("certificate", "export-certificate") => {
+                let rows = self.backend.list_generic("certificate");
+                let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                let certs_dir = self.files_dir.join("certs");
+                for t in targets {
+                    let Some(row) = rows.iter().find(|r| {
+                        r.get(".id").map(String::as_str) == Some(t.as_str())
+                            || r.get("name").map(String::as_str) == Some(t.as_str())
+                    }) else {
+                        continue;
+                    };
+                    let name = row.get("name").cloned().unwrap_or_else(|| "cert".into());
+                    let src = certs_dir.join(format!("{name}.crt"));
+                    let dst = self.files_dir.join(format!("cert_export_{name}.crt"));
+                    if src.exists() {
+                        let _ = std::fs::copy(&src, &dst);
+                    }
+                }
+                Ok(CommandOutput::message("Certificate exported to /rw/files.\n"))
+            }
+            ("user/active", "print") => {
+                let mut rows = Vec::new();
+                let mut r = BTreeMap::new();
+                r.insert(".id".into(), "*1".into());
+                r.insert("name".into(), actor.to_string());
+                r.insert("via".into(), "console".into());
+                r.insert("address".into(), "127.0.0.1".into());
+                r.insert("when".into(), "active".into());
+                rows.push(r);
+                Ok(CommandOutput {
+                    text: format!(
+                        " #  NAME     VIA      ADDRESS     WHEN\n 0  {:<8} console  127.0.0.1   active\n",
+                        actor
+                    ),
+                    rows,
+                })
+            }
+            ("ip/dns/cache", "print") => {
+                let rows = read_dns_cache_rows(self.backend.list_dns_static());
+                let mut lines = vec![
+                    "Flags: S - STATIC, N - NEGATIVE".to_string(),
+                    " #   NAME                       TYPE  DATA                TTL".to_string(),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    let flag = if r.get("static").map(String::as_str) == Some("yes") {
+                        "S"
+                    } else if r.get("negative").map(String::as_str) == Some("yes") {
+                        "N"
+                    } else {
+                        " "
+                    };
+                    lines.push(format!(
+                        " {:<2} {} {:<26} {:<5} {:<19} {}s",
+                        i,
+                        flag,
+                        r.get("name").map(String::as_str).unwrap_or(""),
+                        r.get("type").map(String::as_str).unwrap_or("A"),
+                        r.get("data").map(String::as_str).unwrap_or(""),
+                        r.get("ttl").map(String::as_str).unwrap_or("0"),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("ip/dns/cache", "flush") => {
+                let _ = std::fs::write("/run/openros-dns-flush", "1\n");
+                let _ = std::fs::write("/run/openros-dns-cache.tsv", "");
+                self.bump_revision();
+                Ok(CommandOutput::message("DNS cache flushed.\n"))
+            }
+            ("ip/dns/adlist", "reload") => {
+                let rows = self.backend.list_generic("ip/dns/adlist");
+                let stats = reload_adlists(&rows, &self.files_dir, self.backend.backend_name() == "mock")?;
+                for (id, name_count) in stats {
+                    let mut upd = BTreeMap::new();
+                    upd.insert("name-count".into(), name_count.to_string());
+                    let _ = self.backend.set_generic("ip/dns/adlist", &id, upd);
+                }
+                self.bump_revision();
+                Ok(CommandOutput::message("DNS adlists reloaded.\n"))
+            }
+            ("ip/dns/adlist", "print") => {
+                let mut rows = self.backend.list_generic("ip/dns/adlist");
+                let live_stats = read_adlist_stats_map();
+                let mut lines = vec![
+                    "Flags: X - DISABLED".to_string(),
+                    " #   URL/FILE                             NAMES    MATCHES".to_string(),
+                ];
+                for (i, r) in rows.iter_mut().enumerate() {
+                    let id = r.get(".id").cloned().unwrap_or_default();
+                    if let Some((nc, mc)) = live_stats.get(&id) {
+                        r.insert("name-count".into(), nc.to_string());
+                        r.insert("match-count".into(), mc.to_string());
+                    }
+                    let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
+                        "X"
+                    } else {
+                        " "
+                    };
+                    let src = r
+                        .get("url")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| r.get("file").filter(|s| !s.is_empty()))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    lines.push(format!(
+                        " {:<2} {} {:<36} {:<8} {}",
+                        i,
+                        flag,
+                        src,
+                        r.get("name-count").map(String::as_str).unwrap_or("0"),
+                        r.get("match-count").map(String::as_str).unwrap_or("0"),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("tool/wol", "run") => {
+                let mac = kv
+                    .get("mac")
+                    .or_else(|| positional.first())
+                    .ok_or("missing parameter 'mac'")?;
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(format!(
+                        "Sent Wake-on-LAN magic packet to {mac} (mock)\n"
+                    )));
+                }
+                let n = openros_daemons::netwatch::send_wol_magic_packet(mac)?;
+                Ok(CommandOutput::message(format!(
+                    "Sent {n}-byte Wake-on-LAN magic packet to {mac}\n"
+                )))
+            }
+            ("tool/fetch", "run") => {
+                let url = kv
+                    .get("url")
+                    .or_else(|| positional.first())
+                    .ok_or("missing parameter 'url'")?;
+                let default_name = url
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("fetched.dat");
+                let dst_name = kv
+                    .get("dst-path")
+                    .map(String::as_str)
+                    .unwrap_or(default_name);
+                let dst = self.resolve_file_path(dst_name);
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(format!(
+                        "Simulated fetch of {url} -> {}\n",
+                        dst.display()
+                    )));
+                }
+                if let Some(p) = dst.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let curl = if std::path::Path::new("/usr/bin/curl").exists() {
+                    "/usr/bin/curl"
+                } else {
+                    "curl"
+                };
+                let mut cmd = std::process::Command::new(curl);
+                cmd.args(["-fsSL", "-o", &dst.to_string_lossy(), url]);
+                if kv.get("check-certificate").map(String::as_str) == Some("no") {
+                    cmd.arg("-k");
+                }
+                let out = cmd
+                    .output()
+                    .map_err(|e| format!("failed to run {curl}: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "fetch failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+                Ok(CommandOutput::message(format!(
+                    "  status: finished\n  downloaded: {size} bytes\n  file: {dst_name}\n"
+                )))
+            }
+            ("tool/ip-scan", "run") => {
+                let range = kv
+                    .get("address-range")
+                    .or_else(|| positional.first())
+                    .ok_or("usage: /tool ip-scan address-range=192.168.1.0/24")?;
+                let targets = expand_ipv4_scan_targets(range, 32)?;
+                let mut rows = Vec::new();
+                let mut lines = vec![" ADDRESS          MAC-ADDRESS        STATUS".to_string()];
+                let arps = self.backend.list_arp();
+                let ping_bin = if std::path::Path::new("/bin/ping").exists() {
+                    "/bin/ping"
+                } else {
+                    "ping"
+                };
+                for ip in targets {
+                    let alive = if self.backend.backend_name() == "mock" {
+                        false
+                    } else {
+                        std::process::Command::new(ping_bin)
+                            .args(["-c", "1", "-W", "1", &ip])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    };
+                    if alive {
+                        let mac = arps
+                            .iter()
+                            .find(|a| a.address == ip)
+                            .map(|a| a.mac_address.clone())
+                            .unwrap_or_default();
+                        lines.push(format!(" {:<16} {:<18} reachable", ip, mac));
+                        let mut r = BTreeMap::new();
+                        r.insert("address".into(), ip);
+                        r.insert("mac-address".into(), mac);
+                        r.insert("status".into(), "reachable".into());
+                        rows.push(r);
+                    }
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("tool/profile", "run" | "print") => {
+                let rows = read_proc_profile_rows();
+                let mut lines = vec![" NAME                     PID     CPU-TICKS".to_string()];
+                for r in &rows {
+                    lines.push(format!(
+                        " {:<24} {:<7} {}",
+                        r.get("name").map(String::as_str).unwrap_or(""),
+                        r.get("pid").map(String::as_str).unwrap_or(""),
+                        r.get("cpu").map(String::as_str).unwrap_or("0"),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("tool/sniffer", "print") => {
+                let saved = self
+                    .backend
+                    .list_generic("tool/sniffer")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let running = std::path::Path::new("/run/openros-sniffer.pid").exists();
+                let iface = saved
+                    .get("interface")
+                    .cloned()
+                    .unwrap_or_else(|| "any".into());
+                let file = saved
+                    .get("file-name")
+                    .cloned()
+                    .unwrap_or_else(|| "capture.pcap".into());
+                let f_ip = saved.get("filter-ip-address").cloned().unwrap_or_default();
+                let f_port = saved.get("filter-port").cloned().unwrap_or_default();
+                let mut row = BTreeMap::new();
+                row.insert("interface".into(), iface.clone());
+                row.insert("file-name".into(), file.clone());
+                row.insert("filter-ip-address".into(), f_ip.clone());
+                row.insert("filter-port".into(), f_port.clone());
+                row.insert("running".into(), if running { "yes" } else { "no" }.into());
+                Ok(CommandOutput {
+                    text: format!(
+                        "          interface: {iface}\n          file-name: {file}\n  filter-ip-address: {f_ip}\n        filter-port: {f_port}\n            running: {}\n",
+                        if running { "yes" } else { "no" }
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("tool/sniffer", "set") => {
+                let mut row = self
+                    .backend
+                    .list_generic("tool/sniffer")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                for (k, v) in &kv {
+                    row.insert(k.clone(), v.clone());
+                }
+                if let Some(id) = row.get(".id").cloned() {
+                    row.remove(".id");
+                    self.backend.set_generic("tool/sniffer", &id, row)?;
+                } else {
+                    self.backend.add_generic("tool/sniffer", row)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("tool/sniffer", "start") => {
+                let saved = self
+                    .backend
+                    .list_generic("tool/sniffer")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let iface = kv
+                    .get("interface")
+                    .or_else(|| saved.get("interface"))
+                    .cloned()
+                    .unwrap_or_else(|| "any".into());
+                let fname = kv
+                    .get("file-name")
+                    .or_else(|| saved.get("file-name"))
+                    .cloned()
+                    .unwrap_or_else(|| "capture.pcap".into());
+                let dst = self.resolve_file_path(&fname);
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(format!(
+                        "Sniffer started on {iface} -> {fname} (mock)\n"
+                    )));
+                }
+                if let Some(p) = dst.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let tcpdump = if std::path::Path::new("/usr/bin/tcpdump").exists() {
+                    "/usr/bin/tcpdump"
+                } else {
+                    "tcpdump"
+                };
+                let mut args = vec![
+                    "-i".to_string(),
+                    iface.clone(),
+                    "-w".to_string(),
+                    dst.to_string_lossy().to_string(),
+                ];
+                let mut expr_parts = Vec::new();
+                if let Some(ip) = saved.get("filter-ip-address").filter(|s| !s.is_empty()) {
+                    expr_parts.push(format!("host {ip}"));
+                }
+                if let Some(p) = saved.get("filter-port").filter(|s| !s.is_empty()) {
+                    expr_parts.push(format!("port {p}"));
+                }
+                if !expr_parts.is_empty() {
+                    args.push(expr_parts.join(" and "));
+                }
+                let child = std::process::Command::new(tcpdump)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("failed to start tcpdump: {e}"))?;
+                let _ = std::fs::write("/run/openros-sniffer.pid", child.id().to_string());
+                Ok(CommandOutput::message(format!(
+                    "Packet sniffer started on {iface} -> {fname} (pid={})\n",
+                    child.id()
+                )))
+            }
+            ("tool/sniffer", "stop") => {
+                if let Ok(pid) = std::fs::read_to_string("/run/openros-sniffer.pid") {
+                    let pid = pid.trim();
+                    if !pid.is_empty() {
+                        let _ = std::process::Command::new("kill").arg(pid).status();
+                    }
+                    let _ = std::fs::remove_file("/run/openros-sniffer.pid");
+                }
+                Ok(CommandOutput::message("Packet sniffer stopped.\n"))
+            }
+            ("tool/e-mail", "print") => {
+                let saved = self
+                    .backend
+                    .list_generic("tool/e-mail")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let mut lines = Vec::new();
+                for k in ["server", "port", "from", "user", "tls"] {
+                    let v = saved.get(k).map(String::as_str).unwrap_or("");
+                    lines.push(format!("  {k:>8}: {v}"));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows: vec![saved],
+                })
+            }
+            ("tool/e-mail", "set") => {
+                let mut row = self
+                    .backend
+                    .list_generic("tool/e-mail")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                for (k, v) in &kv {
+                    row.insert(k.clone(), v.clone());
+                }
+                if let Some(id) = row.get(".id").cloned() {
+                    row.remove(".id");
+                    self.backend.set_generic("tool/e-mail", &id, row)?;
+                } else {
+                    self.backend.add_generic("tool/e-mail", row)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("tool/e-mail", "send") => {
+                let to = kv.get("to").ok_or("missing parameter 'to'")?;
+                let subject = kv.get("subject").map(String::as_str).unwrap_or("OpenROS-Rust");
+                let body = kv.get("body").map(String::as_str).unwrap_or("");
+                let saved = self
+                    .backend
+                    .list_generic("tool/e-mail")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let server = kv
+                    .get("server")
+                    .or_else(|| saved.get("server"))
+                    .filter(|s| !s.is_empty())
+                    .ok_or("missing SMTP server (set via /tool e-mail set server=...)")?;
+                let port = saved.get("port").map(String::as_str).unwrap_or("25");
+                let from = saved
+                    .get("from")
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str)
+                    .unwrap_or("openros@localhost");
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(format!(
+                        "Simulated e-mail to {to} via {server}:{port}\n"
+                    )));
+                }
+                let mail_payload = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{body}\r\n");
+                let tmp = "/run/openros-mail.eml";
+                let _ = std::fs::write(tmp, mail_payload);
+                let out = std::process::Command::new("curl")
+                    .args([
+                        "-sS",
+                        "--url",
+                        &format!("smtp://{server}:{port}"),
+                        "--mail-from",
+                        from,
+                        "--mail-rcpt",
+                        to,
+                        "--upload-file",
+                        tmp,
+                    ])
+                    .output()
+                    .map_err(|e| format!("failed to send email: {e}"))?;
+                let _ = std::fs::remove_file(tmp);
+                if !out.status.success() {
+                    return Err(format!(
+                        "SMTP send failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Ok(CommandOutput::message(format!("E-mail sent to {to}.\n")))
+            }
+            ("tool/bandwidth-test", "run") => {
+                let addr = kv
+                    .get("address")
+                    .or_else(|| positional.first())
+                    .ok_or("usage: /tool bandwidth-test address=<ip> [port=5201] [duration=3]")?;
+                let port: u16 = kv
+                    .get("port")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(80);
+                let duration_s: u64 = kv
+                    .get("duration")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(2)
+                    .clamp(1, 10);
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(format!(
+                        "  status: done\n  address: {addr}:{port}\n  tx-current: 100.0 Mbps\n"
+                    )));
+                }
+                let start = std::time::Instant::now();
+                let mut stream = std::net::TcpStream::connect_timeout(
+                    &format!("{addr}:{port}")
+                        .parse()
+                        .map_err(|_| format!("invalid target '{addr}:{port}'"))?,
+                    std::time::Duration::from_secs(3),
+                )
+                .map_err(|e| format!("bandwidth-test connect to {addr}:{port} failed: {e}"))?;
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+                let chunk = vec![0x55u8; 32_768];
+                let mut total_bytes = 0u64;
+                while start.elapsed().as_secs() < duration_s {
+                    use std::io::Write;
+                    match stream.write(&chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => total_bytes += n as u64,
+                    }
+                }
+                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                let mbps = (total_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
+                Ok(CommandOutput::message(format!(
+                    "      status: done\n     address: {addr}:{port}\n    duration: {:.2}s\n    tx-bytes: {total_bytes}\n  tx-current: {:.2} Mbps\n",
+                    elapsed, mbps
+                )))
             }
             ("system/reboot" | "system/restart", "run") => {
                 if self.backend.backend_name() == "mock" {
@@ -2349,20 +3442,35 @@ impl<B: SystemBackend> Engine<B> {
                 let entries = self.backend.list_arp();
                 let mut rows = Vec::new();
                 let mut lines = vec![
-                    "Flags: D - DYNAMIC".to_string(),
-                    " #   ADDRESS          MAC-ADDRESS        INTERFACE  COMMENT".to_string(),
+                    "Flags: D - DYNAMIC, C - COMPLETE".to_string(),
+                    " #    ADDRESS          MAC-ADDRESS        INTERFACE  VRF     STATUS     COMMENT"
+                        .to_string(),
                 ];
                 for (i, a) in entries.iter().enumerate() {
-                    let flag = if a.dynamic { "D" } else { " " };
+                    let mut flags = String::new();
+                    if a.dynamic {
+                        flags.push('D');
+                    }
+                    if !a.mac_address.is_empty() && a.mac_address != "00:00:00:00:00:00" {
+                        flags.push('C');
+                    }
+                    let vrf = if a.vrf.is_empty() { "main" } else { &a.vrf };
+                    let status = if a.status.is_empty() {
+                        "reachable"
+                    } else {
+                        &a.status
+                    };
                     lines.push(format!(
-                        " {:<2} {} {:<16} {:<18} {:<10} {}",
-                        i, flag, a.address, a.mac_address, a.interface, a.comment
+                        " {:<2} {:<2} {:<16} {:<18} {:<10} {:<7} {:<10} {}",
+                        i, flags, a.address, a.mac_address, a.interface, vrf, status, a.comment
                     ));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), a.id.clone());
                     row.insert("address".into(), a.address.clone());
                     row.insert("mac-address".into(), a.mac_address.clone());
                     row.insert("interface".into(), a.interface.clone());
+                    row.insert("vrf".into(), vrf.into());
+                    row.insert("status".into(), status.into());
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -5057,6 +6165,405 @@ fn trigger_linux_power(reboot: bool) {
             let _ = std::fs::write("/proc/sysrq-trigger", if reboot { "b\n" } else { "o\n" });
         }
     });
+}
+
+fn parse_civil_to_utc_epoch(date: &str, time: &str, offset_secs: i32) -> Option<i64> {
+    let mut dp = date.trim().split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: i64 = dp.next()?.parse().ok()?;
+    let d: i64 = dp.next()?.parse().ok()?;
+    let mut tp = time.trim().split(':');
+    let hh: i64 = tp.next()?.parse().ok()?;
+    let mm: i64 = tp.next()?.parse().ok()?;
+    let ss: i64 = tp.next().unwrap_or("0").parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh >= 24 || mm >= 60 || ss >= 60 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let local_secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    Some(local_secs - i64::from(offset_secs))
+}
+
+fn read_system_health_sensors() -> Vec<BTreeMap<String, String>> {
+    let mut out = Vec::new();
+    let mut idx = 1usize;
+    if let Ok(rd) = std::fs::read_dir("/sys/class/thermal") {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if !fname.starts_with("thermal_zone") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(ent.path().join("temp"))
+                && let Ok(milli) = raw.trim().parse::<i64>()
+            {
+                let label = std::fs::read_to_string(ent.path().join("type"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(fname);
+                let mut r = BTreeMap::new();
+                r.insert(".id".into(), format!("*H{idx:X}"));
+                r.insert("name".into(), format!("{label}-temperature"));
+                r.insert("value".into(), format!("{}", milli / 1000));
+                r.insert("type".into(), "C".into());
+                out.push(r);
+                idx += 1;
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir("/sys/class/hwmon") {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let chip = std::fs::read_to_string(ent.path().join("name"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| ent.file_name().to_string_lossy().to_string());
+            if let Ok(files) = std::fs::read_dir(ent.path()) {
+                for f in files.flatten() {
+                    let fnm = f.file_name().to_string_lossy().to_string();
+                    let Some(val) = std::fs::read_to_string(f.path())
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                    else {
+                        continue;
+                    };
+                    if fnm.starts_with("temp") && fnm.ends_with("_input") {
+                        let mut r = BTreeMap::new();
+                        r.insert(".id".into(), format!("*H{idx:X}"));
+                        r.insert("name".into(), format!("{chip}-{}", fnm.trim_end_matches("_input")));
+                        r.insert("value".into(), format!("{}", val / 1000));
+                        r.insert("type".into(), "C".into());
+                        out.push(r);
+                        idx += 1;
+                    } else if fnm.starts_with("fan") && fnm.ends_with("_input") {
+                        let mut r = BTreeMap::new();
+                        r.insert(".id".into(), format!("*H{idx:X}"));
+                        r.insert("name".into(), format!("{chip}-{}", fnm.trim_end_matches("_input")));
+                        r.insert("value".into(), val.to_string());
+                        r.insert("type".into(), "RPM".into());
+                        out.push(r);
+                        idx += 1;
+                    } else if fnm.starts_with("in") && fnm.ends_with("_input") {
+                        let mut r = BTreeMap::new();
+                        r.insert(".id".into(), format!("*H{idx:X}"));
+                        r.insert("name".into(), format!("{chip}-{}", fnm.trim_end_matches("_input")));
+                        r.insert("value".into(), format!("{:.2}", (val as f64) / 1000.0));
+                        r.insert("type".into(), "V".into());
+                        out.push(r);
+                        idx += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_resource_cpu_rows() -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
+    let Ok(stat) = std::fs::read_to_string("/proc/stat") else {
+        return rows;
+    };
+    for line in stat.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if !name.starts_with("cpu") || name == "cpu" {
+            continue;
+        }
+        let nums: Vec<u64> = parts.filter_map(|p| p.parse().ok()).collect();
+        let total: u64 = nums.iter().sum::<u64>().max(1);
+        let idle = nums.get(3).copied().unwrap_or(0);
+        let iowait = nums.get(4).copied().unwrap_or(0);
+        let irq = nums.get(5).copied().unwrap_or(0) + nums.get(6).copied().unwrap_or(0);
+        let busy = total.saturating_sub(idle + iowait);
+        let mut r = BTreeMap::new();
+        r.insert("cpu".into(), name.into());
+        r.insert("load".into(), format!("{}%", (busy * 100) / total));
+        r.insert("irq".into(), format!("{}%", (irq * 100) / total));
+        r.insert("disk".into(), format!("{}%", (iowait * 100) / total));
+        rows.push(r);
+    }
+    rows
+}
+
+fn read_resource_pci_rows() -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return rows;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for ent in entries {
+        let slot = ent.file_name().to_string_lossy().to_string();
+        let p = ent.path();
+        let vendor = std::fs::read_to_string(p.join("vendor"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let dev = std::fs::read_to_string(p.join("device"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let irq = std::fs::read_to_string(p.join("irq"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "0".into());
+        let driver = std::fs::read_link(p.join("driver"))
+            .ok()
+            .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_else(|| format!("{vendor}:{dev}"));
+        let mut r = BTreeMap::new();
+        r.insert("device".into(), slot);
+        r.insert("vendor".into(), vendor);
+        r.insert("irq".into(), irq);
+        r.insert("name".into(), driver);
+        rows.push(r);
+    }
+    rows
+}
+
+fn read_resource_usb_rows() -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/sys/bus/usb/devices") else {
+        return rows;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for ent in entries {
+        let p = ent.path();
+        if !p.join("idVendor").exists() {
+            continue;
+        }
+        let vendor = std::fs::read_to_string(p.join("idVendor"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let speed = std::fs::read_to_string(p.join("speed"))
+            .ok()
+            .map(|s| format!("{}M", s.trim()))
+            .unwrap_or_default();
+        let name = std::fs::read_to_string(p.join("product"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| ent.file_name().to_string_lossy().to_string());
+        let mut r = BTreeMap::new();
+        r.insert("device".into(), ent.file_name().to_string_lossy().to_string());
+        r.insert("vendor".into(), vendor);
+        r.insert("speed".into(), speed);
+        r.insert("name".into(), name);
+        rows.push(r);
+    }
+    rows
+}
+
+fn read_resource_irq_rows() -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
+    let Ok(raw) = std::fs::read_to_string("/proc/interrupts") else {
+        return rows;
+    };
+    let mut lines = raw.lines();
+    let cpu_count = lines
+        .next()
+        .map(|h| h.split_whitespace().count())
+        .unwrap_or(1)
+        .max(1);
+    for line in lines {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() <= cpu_count + 1 {
+            continue;
+        }
+        let irq_num = toks[0].trim_end_matches(':');
+        if !irq_num.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let sum: u64 = toks[1..=cpu_count]
+            .iter()
+            .filter_map(|t| t.parse::<u64>().ok())
+            .sum();
+        let users = toks[cpu_count + 1..].join(" ");
+        let mut r = BTreeMap::new();
+        r.insert("irq".into(), irq_num.into());
+        r.insert("cpu".into(), "auto".into());
+        r.insert("count".into(), sum.to_string());
+        r.insert("users".into(), users);
+        rows.push(r);
+    }
+    rows
+}
+
+fn read_dns_cache_rows(static_recs: Vec<openros_sys::DnsStaticRecord>) -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    if let Ok(text) = std::fs::read_to_string("/run/openros-dns-cache.tsv") {
+        for (i, line) in text.lines().enumerate() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 6 {
+                continue;
+            }
+            seen.insert((cols[0].to_string(), cols[1].to_string()));
+            let mut r = BTreeMap::new();
+            r.insert(".id".into(), format!("*C{:X}", i + 1));
+            r.insert("name".into(), cols[0].into());
+            r.insert("type".into(), cols[1].into());
+            r.insert("data".into(), cols[2].into());
+            r.insert("ttl".into(), cols[3].into());
+            r.insert("static".into(), if cols[4] == "1" { "yes" } else { "no" }.into());
+            r.insert("negative".into(), if cols[5] == "1" { "yes" } else { "no" }.into());
+            rows.push(r);
+        }
+    }
+    for s in static_recs {
+        if s.disabled {
+            continue;
+        }
+        let rtype = if s.address.contains(':') { "AAAA" } else { "A" };
+        if seen.contains(&(s.name.clone(), rtype.to_string())) {
+            continue;
+        }
+        let mut r = BTreeMap::new();
+        r.insert(".id".into(), format!("*S{:X}", rows.len() + 1));
+        r.insert("name".into(), s.name);
+        r.insert("type".into(), rtype.into());
+        r.insert("data".into(), s.address);
+        r.insert("ttl".into(), "86400".into());
+        r.insert("static".into(), "yes".into());
+        r.insert("negative".into(), "no".into());
+        rows.push(r);
+    }
+    rows
+}
+
+fn read_adlist_stats_map() -> BTreeMap<String, (usize, u64)> {
+    let mut map = BTreeMap::new();
+    if let Ok(text) = std::fs::read_to_string("/run/openros-dns-adlist-stats.tsv") {
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 4
+                && let (Ok(nc), Ok(mc)) = (cols[2].parse::<usize>(), cols[3].parse::<u64>())
+            {
+                map.insert(cols[0].to_string(), (nc, mc));
+            }
+        }
+    }
+    map
+}
+
+fn reload_adlists(
+    rows: &[BTreeMap<String, String>],
+    files_dir: &std::path::Path,
+    is_mock: bool,
+) -> Result<Vec<(String, usize)>, String> {
+    let mut results = Vec::new();
+    for r in rows {
+        if r.get("disabled").map(String::as_str) == Some("yes") {
+            continue;
+        }
+        let Some(id) = r.get(".id").cloned() else {
+            continue;
+        };
+        let mut text = String::new();
+        if let Some(fname) = r.get("file").filter(|s| !s.is_empty()) {
+            let p = if fname.starts_with('/') {
+                PathBuf::from(fname)
+            } else {
+                files_dir.join(fname)
+            };
+            if let Ok(s) = std::fs::read_to_string(&p) {
+                text.push_str(&s);
+            }
+        } else if let Some(url) = r.get("url").filter(|s| !s.is_empty())
+            && !is_mock
+        {
+            let curl = if std::path::Path::new("/usr/bin/curl").exists() {
+                "/usr/bin/curl"
+            } else {
+                "curl"
+            };
+            let mut cmd = std::process::Command::new(curl);
+            cmd.args(["-fsSL", "--max-time", "15", url]);
+            if r.get("ssl-verify").map(String::as_str) == Some("no") {
+                cmd.arg("-k");
+            }
+            if let Ok(out) = cmd.output()
+                && out.status.success()
+            {
+                text = String::from_utf8_lossy(&out.stdout).to_string();
+                let cache_path = format!("/run/openros-adlist-{}.txt", id.trim_start_matches('*'));
+                let _ = std::fs::write(&cache_path, &text);
+            }
+        }
+        let domains = openros_daemons::dns_proxy::parse_adlist_text(&text);
+        results.push((id, domains.len()));
+    }
+    Ok(results)
+}
+
+fn expand_ipv4_scan_targets(range: &str, max_hosts: usize) -> Result<Vec<String>, String> {
+    if let Some((std::net::IpAddr::V4(ip), pfx)) = Value::parse_cidr(range) {
+        let base = u32::from(ip);
+        let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx) };
+        let net = base & mask;
+        let host_count = (1u64 << (32 - pfx)).saturating_sub(2).min(max_hosts as u64);
+        let mut out = Vec::new();
+        for i in 1..=host_count {
+            out.push(std::net::Ipv4Addr::from(net + i as u32).to_string());
+        }
+        return Ok(out);
+    }
+    if let Ok(ip) = range.trim().parse::<std::net::Ipv4Addr>() {
+        return Ok(vec![ip.to_string()]);
+    }
+    Err(format!("invalid IPv4 address or CIDR range '{range}'"))
+}
+
+fn read_proc_profile_rows() -> Vec<BTreeMap<String, String>> {
+    let mut entries: Vec<(u64, String, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for ent in rd.flatten() {
+            let pid = ent.file_name().to_string_lossy().to_string();
+            if !pid.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(ent.path().join("stat")) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let name = stat
+                .find('(')
+                .map(|lp| stat[lp + 1..rparen].to_string())
+                .unwrap_or_else(|| pid.clone());
+            let rest: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+            let utime: u64 = rest.get(11).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let stime: u64 = rest.get(12).and_then(|s| s.parse().ok()).unwrap_or(0);
+            entries.push((utime + stime, pid, name));
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.truncate(15);
+    entries
+        .into_iter()
+        .map(|(ticks, pid, name)| {
+            let mut r = BTreeMap::new();
+            r.insert("name".into(), name);
+            r.insert("pid".into(), pid);
+            r.insert("cpu".into(), ticks.to_string());
+            r
+        })
+        .collect()
 }
 
 fn read_mndp_neighbors() -> Vec<BTreeMap<String, String>> {

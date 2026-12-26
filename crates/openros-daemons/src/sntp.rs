@@ -109,6 +109,64 @@ pub fn apply_system_time(unix_secs: u64) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Build an RFC 4330 SNTPv4 server response (Mode 4, Stratum 2) echoing client transmit timestamp.
+pub fn build_server_response(req: &[u8], now_unix_secs: u64, now_nanos: u32) -> Option<[u8; 48]> {
+    if req.len() < 48 {
+        return None;
+    }
+    let vn = (req[0] >> 3) & 0x07;
+    let mode = req[0] & 0x07;
+    if mode != 3 {
+        return None;
+    }
+    let mut rep = [0u8; 48];
+    rep[0] = ((if vn == 0 { 4 } else { vn }) << 3) | 4; // LI=0, VN, Mode=4 (Server)
+    rep[1] = 2; // Stratum 2
+    rep[2] = req[2].clamp(4, 10); // Poll
+    rep[3] = 0xEC; // Precision (-20, ~1us)
+    rep[12..16].copy_from_slice(b"OROS"); // Reference ID
+    // Copy client Transmit Timestamp -> Originate Timestamp
+    rep[24..32].copy_from_slice(&req[40..48]);
+
+    let ntp_secs = (now_unix_secs.saturating_add(NTP_UNIX_EPOCH_OFFSET)) as u32;
+    let ntp_frac = ((u64::from(now_nanos) << 32) / 1_000_000_000) as u32;
+    // Reference, Receive, Transmit timestamps
+    for off in [16usize, 32, 40] {
+        rep[off..off + 4].copy_from_slice(&ntp_secs.to_be_bytes());
+        rep[off + 4..off + 8].copy_from_slice(&ntp_frac.to_be_bytes());
+    }
+    Some(rep)
+}
+
+/// Run an async RFC 4330 SNTPv4 server on `bind_addr` (typically `0.0.0.0:123`).
+pub async fn serve_ntp_udp(
+    bind_addr: SocketAddr,
+    enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    max_requests: Option<u32>,
+) -> std::io::Result<()> {
+    let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
+    let mut buf = [0u8; 64];
+    let mut handled = 0u32;
+    loop {
+        let (n, peer) = sock.recv_from(&mut buf).await?;
+        if enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            if let Some(rep) = build_server_response(&buf[..n], now.as_secs(), now.subsec_nanos()) {
+                let _ = sock.send_to(&rep, peer).await;
+            }
+        }
+        handled += 1;
+        if let Some(limit) = max_requests
+            && handled >= limit
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

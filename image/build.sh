@@ -269,6 +269,29 @@ if [ -x /usr/sbin/pppd ]; then
         cp -a /usr/lib/pppd "$ROOTFS_DIR/usr/lib/pppd"
     fi
 fi
+if [ -x /usr/bin/openssl ]; then
+    log "Bundling openssl for X.509 /certificate PKI signing & export..."
+    mkdir -p "$ROOTFS_DIR/usr/bin" "$ROOTFS_DIR/etc/ssl" "$ROOTFS_DIR/usr/lib/ssl"
+    bundle_bin_with_libs /usr/bin/openssl "$ROOTFS_DIR/usr/bin/openssl"
+    if [ -f /etc/ssl/openssl.cnf ]; then
+        cp -L /etc/ssl/openssl.cnf "$ROOTFS_DIR/etc/ssl/openssl.cnf"
+        ln -sf /etc/ssl/openssl.cnf "$ROOTFS_DIR/usr/lib/ssl/openssl.cnf"
+    fi
+fi
+if [ -x /usr/bin/curl ]; then
+    log "Bundling curl for /tool/fetch and /ip/dns/adlist downloads..."
+    mkdir -p "$ROOTFS_DIR/usr/bin"
+    bundle_bin_with_libs /usr/bin/curl "$ROOTFS_DIR/usr/bin/curl"
+    if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+        mkdir -p "$ROOTFS_DIR/etc/ssl/certs"
+        cp -L /etc/ssl/certs/ca-certificates.crt "$ROOTFS_DIR/etc/ssl/certs/ca-certificates.crt"
+    fi
+fi
+if [ -x /usr/bin/tcpdump ]; then
+    log "Bundling tcpdump for /tool/sniffer live .pcap capture..."
+    mkdir -p "$ROOTFS_DIR/usr/bin"
+    bundle_bin_with_libs /usr/bin/tcpdump "$ROOTFS_DIR/usr/bin/tcpdump"
+fi
 
 # Generate self-signed TLS certificate for WebFig HTTPS (port 443)
 if command -v openssl >/dev/null 2>&1; then

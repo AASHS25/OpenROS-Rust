@@ -17,8 +17,10 @@ pub mod dns_proxy;
 pub mod eoip;
 pub mod mndp;
 pub mod mvrpd;
+pub mod netwatch;
 pub mod rstpd;
 pub mod scheduler;
+pub mod snmp;
 pub mod sntp;
 pub mod vrrp;
 
