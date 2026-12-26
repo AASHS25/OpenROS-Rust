@@ -26,6 +26,33 @@ pub fn address_list_set_name(list_name: &str) -> Result<String, String> {
     Ok(format!("addr_{hex}"))
 }
 
+/// Deterministic non-zero 32-bit mark value for RouterOS string marks (`packet-mark`, `connection-mark`, `routing-mark`).
+pub fn mark_hash_u32(name: &str) -> u32 {
+    if let Ok(n) = name.parse::<u32>()
+        && n > 0
+    {
+        return n;
+    }
+    let mut h: u32 = 2166136261;
+    for b in name.as_bytes() {
+        h ^= u32::from(*b);
+        h = h.wrapping_mul(16777619);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn custom_chain_id(table: &str, chain: &str) -> Result<String, String> {
+    if chain.is_empty() || chain.len() > 64 {
+        return Err(format!("invalid firewall chain name '{chain}'"));
+    }
+    let hex: String = chain
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!("usr_{table}_{hex}"))
+}
+
 fn split_negation(raw: &str) -> (bool, &str) {
     if let Some(rest) = raw.strip_prefix('!') {
         (true, rest)
@@ -313,8 +340,20 @@ fn compile_rule_expr(
         }
     }
 
+    if let Some(cm) = rule.params.get("connection-mark") {
+        let (neg, val) = split_negation(cm);
+        let op = if neg { "!= " } else { "" };
+        terms.push(format!("ct mark {op}0x{:08x}", mark_hash_u32(val)));
+    }
+    if let Some(pm) = rule.params.get("packet-mark").or_else(|| rule.params.get("routing-mark")) {
+        let (neg, val) = split_negation(pm);
+        let op = if neg { "!= " } else { "" };
+        terms.push(format!("meta mark {op}0x{:08x}", mark_hash_u32(val)));
+    }
+
     terms.push("counter".into());
 
+    let has_flowtable = has_flowtable_devices(state);
     let action_expr = match (rule.table.as_str(), rule.action.as_str()) {
         (_, "accept") => "accept".to_string(),
         ("filter" | "mangle" | "raw", "drop") => "drop".to_string(),
@@ -325,7 +364,65 @@ fn compile_rule_expr(
             Some("icmp-network-unreachable") => "reject with icmp type net-unreachable".to_string(),
             _ => "reject with icmp type port-unreachable".to_string(),
         },
-        ("filter", "fasttrack-connection") => "accept".to_string(),
+        ("filter", "fasttrack-connection") => {
+            if has_flowtable {
+                "flow offload @f".to_string()
+            } else {
+                "accept".to_string()
+            }
+        }
+        (_, "jump") => {
+            let tgt = rule
+                .params
+                .get("jump-target")
+                .ok_or("jump action requires jump-target")?;
+            format!("jump {}", custom_chain_id(&rule.table, tgt)?)
+        }
+        ("mangle", "mark-connection") => {
+            let m = rule
+                .params
+                .get("new-connection-mark")
+                .ok_or("mark-connection requires new-connection-mark")?;
+            format!("ct mark set 0x{:08x}", mark_hash_u32(m))
+        }
+        ("mangle", "mark-packet") => {
+            let m = rule
+                .params
+                .get("new-packet-mark")
+                .ok_or("mark-packet requires new-packet-mark")?;
+            format!("meta mark set 0x{:08x}", mark_hash_u32(m))
+        }
+        ("mangle", "mark-routing") => {
+            let m = rule
+                .params
+                .get("new-routing-mark")
+                .ok_or("mark-routing requires new-routing-mark")?;
+            format!("meta mark set 0x{:08x}", mark_hash_u32(m))
+        }
+        ("mangle", "change-dscp") => {
+            let dscp: u8 = rule
+                .params
+                .get("new-dscp")
+                .ok_or("change-dscp requires new-dscp")?
+                .parse()
+                .map_err(|_| "invalid new-dscp (expected 0..=63)".to_string())?;
+            if dscp > 63 {
+                return Err("new-dscp must be in 0..=63".into());
+            }
+            format!("ip dscp set {dscp}")
+        }
+        ("mangle", "change-ttl") => {
+            let ttl: u8 = rule
+                .params
+                .get("new-ttl")
+                .ok_or("change-ttl requires new-ttl")?
+                .parse()
+                .map_err(|_| "invalid new-ttl (expected 1..=255)".to_string())?;
+            if ttl == 0 {
+                return Err("new-ttl must be in 1..=255".into());
+            }
+            format!("ip ttl set {ttl}")
+        }
         ("nat", "masquerade") => "masquerade".to_string(),
         ("nat", "src-nat") => {
             let to = rule
@@ -401,6 +498,23 @@ fn compile_rule_expr(
     Ok(terms.join(" "))
 }
 
+fn flowtable_devices(state: &StateSnapshot) -> Vec<String> {
+    state
+        .interfaces
+        .iter()
+        .filter(|i| {
+            !i.disabled
+                && matches!(i.kind.as_str(), "ether" | "bridge" | "vlan")
+                && !matches!(i.name.as_str(), "lo" | "sit0")
+        })
+        .map(|i| i.name.clone())
+        .collect()
+}
+
+fn has_flowtable_devices(state: &StateSnapshot) -> bool {
+    !flowtable_devices(state).is_empty()
+}
+
 /// Render a complete atomic `nftables` script managing only `inet openros` and `ip openros_nat`.
 pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
     let mut sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -413,6 +527,11 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         sets.entry(set_id).or_default().push(elem);
     }
     let defined_sets: BTreeSet<String> = sets.keys().cloned().collect();
+    let wants_fasttrack = state
+        .firewall_rules
+        .iter()
+        .any(|r| !r.disabled && r.table == "filter" && r.action == "fasttrack-connection");
+    let ft_devs = flowtable_devices(state);
 
     let mut out = String::new();
     out.push_str("# Generated atomically by OpenROS-Rust\n");
@@ -421,7 +540,7 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
     out.push_str("table ip openros_nat\n");
     out.push_str("delete table ip openros_nat\n\n");
 
-    // 1. inet openros (sets, raw, mangle, filter)
+    // 1. inet openros (sets, flowtable, user chains, raw, mangle, filter)
     out.push_str("table inet openros {\n");
     for (set_id, elems) in &sets {
         out.push_str(&format!("  set {set_id} {{\n"));
@@ -431,6 +550,13 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             out.push_str(&format!("    elements = {{ {} }}\n", elems.join(", ")));
         }
         out.push_str("  }\n");
+    }
+    if wants_fasttrack && !ft_devs.is_empty() {
+        let quoted: Vec<String> = ft_devs.iter().map(|d| format!("\"{d}\"")).collect();
+        out.push_str(&format!(
+            "  flowtable f {{\n    hook ingress priority 0;\n    devices = {{ {} }};\n  }}\n",
+            quoted.join(", ")
+        ));
     }
 
     let inet_chains: &[(&str, &str, &str, &str, i32)] = &[
@@ -452,6 +578,37 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         ("filter", "output", "output", "filter", 0),
     ];
 
+    // Collect user-defined custom chains for inet tables (filter, mangle, raw)
+    let mut inet_custom: BTreeSet<(String, String)> = BTreeSet::new();
+    for rule in state.firewall_rules.iter().filter(|r| !r.disabled) {
+        if matches!(rule.table.as_str(), "filter" | "mangle" | "raw") {
+            let builtin = inet_chains
+                .iter()
+                .any(|&(t, c, _, _, _)| t == rule.table && c == rule.chain);
+            if !builtin {
+                inet_custom.insert((rule.table.clone(), rule.chain.clone()));
+            }
+            if rule.action == "jump"
+                && let Some(tgt) = rule.params.get("jump-target")
+            {
+                inet_custom.insert((rule.table.clone(), tgt.clone()));
+            }
+        }
+    }
+    for (tbl, ch) in &inet_custom {
+        let cid = custom_chain_id(tbl, ch)?;
+        out.push_str(&format!("  chain {cid} {{\n"));
+        for rule in state
+            .firewall_rules
+            .iter()
+            .filter(|r| !r.disabled && r.table == *tbl && r.chain == *ch)
+        {
+            let expr = compile_rule_expr(rule, state, &defined_sets)?;
+            out.push_str(&format!("    {expr}\n"));
+        }
+        out.push_str("  }\n");
+    }
+
     for &(table, ros_chain, nft_chain, kind, prio) in inet_chains {
         out.push_str(&format!("  chain {nft_chain} {{\n"));
         out.push_str(&format!(
@@ -469,7 +626,7 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
     }
     out.push_str("}\n\n");
 
-    // 2. ip openros_nat (dstnat, srcnat, input, output)
+    // 2. ip openros_nat (user chains + dstnat, srcnat, input, output)
     out.push_str("table ip openros_nat {\n");
     let nat_chains: &[(&str, &str, i32)] = &[
         ("dstnat", "prerouting", -100),
@@ -477,6 +634,34 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         ("input", "input", 100),
         ("output", "output", -100),
     ];
+    let mut nat_custom: BTreeSet<String> = BTreeSet::new();
+    for rule in state
+        .firewall_rules
+        .iter()
+        .filter(|r| !r.disabled && r.table == "nat")
+    {
+        if !nat_chains.iter().any(|&(c, _, _)| c == rule.chain) {
+            nat_custom.insert(rule.chain.clone());
+        }
+        if rule.action == "jump"
+            && let Some(tgt) = rule.params.get("jump-target")
+        {
+            nat_custom.insert(tgt.clone());
+        }
+    }
+    for ch in &nat_custom {
+        let cid = custom_chain_id("nat", ch)?;
+        out.push_str(&format!("  chain {cid} {{\n"));
+        for rule in state
+            .firewall_rules
+            .iter()
+            .filter(|r| !r.disabled && r.table == "nat" && r.chain == *ch)
+        {
+            let expr = compile_rule_expr(rule, state, &defined_sets)?;
+            out.push_str(&format!("    {expr}\n"));
+        }
+        out.push_str("  }\n");
+    }
     for &(ros_chain, hook, prio) in nat_chains {
         out.push_str(&format!("  chain {ros_chain} {{\n"));
         out.push_str(&format!(
@@ -495,6 +680,56 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
     out.push_str("}\n");
 
     Ok(out)
+}
+
+/// Parse `nft -j list ruleset` JSON output into `rule_id -> (packets, bytes)`.
+pub fn parse_nft_counters_json(raw_json: &str) -> BTreeMap<String, (u64, u64)> {
+    let mut out = BTreeMap::new();
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return out;
+    };
+    let Some(items) = root.get("nftables").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for item in items {
+        let Some(rule) = item.get("rule") else {
+            continue;
+        };
+        let table = rule.get("table").and_then(|v| v.as_str()).unwrap_or("");
+        if table != "openros" && table != "openros_nat" {
+            continue;
+        }
+        let Some(comment) = rule.get("comment").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(exprs) = rule.get("expr").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for expr in exprs {
+            if let Some(cnt) = expr.get("counter") {
+                let packets = cnt.get("packets").and_then(|v| v.as_u64()).unwrap_or(0);
+                let bytes = cnt.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                out.insert(comment.to_string(), (packets, bytes));
+            }
+        }
+    }
+    out
+}
+
+/// Query live per-rule packet & byte counters from kernel `nftables` (`nft -j list ruleset`).
+pub fn read_nft_rule_counters() -> BTreeMap<String, (u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(output) = std::process::Command::new("nft")
+            .args(["-j", "list", "ruleset"])
+            .output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            return parse_nft_counters_json(&text);
+        }
+    }
+    BTreeMap::new()
 }
 
 /// Atomically apply the rendered `nftables` script via `nft -f -` on Linux.
@@ -640,5 +875,57 @@ mod tests {
             )
             .unwrap();
         assert!(render_nftables(&backend2.snapshot()).is_err());
+    }
+
+    #[test]
+    fn renders_fasttrack_flowtable_custom_jump_mangle_and_parses_counters() {
+        let mut backend = MockBackend::new();
+        let mut ft = BTreeMap::new();
+        ft.insert("connection-state".into(), "established,related".into());
+        backend
+            .add_firewall_rule(
+                "filter",
+                "forward".into(),
+                "fasttrack-connection".into(),
+                ft,
+                String::new(),
+            )
+            .unwrap();
+        let mut jmp = BTreeMap::new();
+        jmp.insert("jump-target".into(), "custom-in".into());
+        backend
+            .add_firewall_rule("filter", "input".into(), "jump".into(), jmp, String::new())
+            .unwrap();
+        backend
+            .add_firewall_rule(
+                "filter",
+                "custom-in".into(),
+                "accept".into(),
+                BTreeMap::new(),
+                String::new(),
+            )
+            .unwrap();
+        let mut mgl = BTreeMap::new();
+        mgl.insert("new-packet-mark".into(), "voip".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "prerouting".into(),
+                "mark-packet".into(),
+                mgl,
+                String::new(),
+            )
+            .unwrap();
+
+        let script = render_nftables(&backend.snapshot()).unwrap();
+        assert!(script.contains("flowtable f {"));
+        assert!(script.contains("flow offload @f"));
+        assert!(script.contains("jump usr_filter_"));
+        assert!(script.contains("chain usr_filter_"));
+        assert!(script.contains("meta mark set 0x"));
+
+        let sample_json = r#"{"nftables":[{"rule":{"table":"openros","comment":"*1","expr":[{"counter":{"packets":42,"bytes":4096}}]}}]}"#;
+        let cnt = parse_nft_counters_json(sample_json);
+        assert_eq!(cnt.get("*1"), Some(&(42, 4096)));
     }
 }

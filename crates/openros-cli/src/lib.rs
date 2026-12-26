@@ -448,6 +448,16 @@ fn parameters_for(menu: &MenuSpec, verb: &str) -> Vec<&'static str> {
             vec!["interfaces", "min-tx", "min-rx", "multiplier", "disabled"]
         }
         ("routing/table", "add" | "set") => vec!["name", "fib", "disabled", "comment"],
+        ("routing/rule", "add" | "set") => vec![
+            "src-address",
+            "dst-address",
+            "interface",
+            "action",
+            "table",
+            "disabled",
+            "comment",
+        ],
+        ("system/install", _) => vec!["disk"],
         ("mpls/ldp", "add" | "set") => {
             vec!["lsr-id", "transport-addresses", "interfaces", "disabled"]
         }

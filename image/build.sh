@@ -81,7 +81,7 @@ BUSYBOX="$(command -v busybox)"
 mkdir -p "$INITRD_DIR"/{bin,sbin,proc,sys,dev,mnt,run}
 cp "$BUSYBOX" "$INITRD_DIR/bin/busybox"
 chmod +x "$INITRD_DIR/bin/busybox"
-for cmd in sh mount umount mkdir cat switch_root blkid sleep; do
+for cmd in sh mount umount mkdir cat switch_root blkid sleep grep cut head; do
     ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp "$HERE/initramfs-init" "$INITRD_DIR/init"
@@ -93,7 +93,7 @@ mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tm
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
-for cmd in sh setsid cttyhack sleep stty clear hostname date ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk chmod rm cp mv tail head grep mkpasswd netstat reboot poweroff halt; do
+for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt; do
     ln -sf busybox "$ROOTFS_DIR/bin/$cmd"
 done
 
@@ -189,11 +189,44 @@ EOF
     fi
 fi
 
-# Bundle strongSwan swanctl & pppd for IPsec / PPPoE
+# Bundle strongSwan swanctl, charon daemon & plugins, pppd, and mkfs.ext4
 if [ -x /usr/sbin/swanctl ]; then
-    log "Bundling strongSwan swanctl into SquashFS rootfs..."
-    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/etc/swanctl/conf.d"
+    log "Bundling strongSwan swanctl + charon daemon into SquashFS rootfs..."
+    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/etc/swanctl/conf.d" "$ROOTFS_DIR/usr/lib/ipsec/plugins" "$ROOTFS_DIR/etc/strongswan.d"
     bundle_bin_with_libs /usr/sbin/swanctl "$ROOTFS_DIR/usr/sbin/swanctl"
+    if [ -f /lib/x86_64-linux-gnu/libgcc_s.so.1 ]; then
+        mkdir -p "$ROOTFS_DIR/lib/x86_64-linux-gnu"
+        cp -L /lib/x86_64-linux-gnu/libgcc_s.so.1 "$ROOTFS_DIR/lib/x86_64-linux-gnu/libgcc_s.so.1"
+    fi
+    if [ -x /usr/lib/ipsec/charon ]; then
+        bundle_bin_with_libs /usr/lib/ipsec/charon "$ROOTFS_DIR/usr/lib/ipsec/charon"
+        for p in /usr/lib/ipsec/plugins/libstrongswan-*.so; do
+            [ -f "$p" ] && bundle_bin_with_libs "$p" "$ROOTFS_DIR$p"
+        done
+        cat > "$ROOTFS_DIR/etc/strongswan.conf" <<'EOF'
+charon {
+  load_modular = no
+  load = random nonce openssl pem pkcs1 pkcs8 x509 revocation constraints pubkey socket-default kernel-netlink vici updown counters
+  filelog {
+    ipsec {
+      path = /run/openros-ipsec.log
+      default = 1
+      flush_line = yes
+    }
+  }
+}
+swanctl {
+  load = random nonce openssl pem pkcs1 pkcs8 x509 pubkey
+}
+EOF
+        cat > "$ROOTFS_DIR/etc/swanctl/swanctl.conf" <<'EOF'
+include conf.d/*.conf
+EOF
+    fi
+fi
+if [ -x /usr/sbin/mkfs.ext4 ]; then
+    log "Bundling mkfs.ext4 for persistent /system/install disk setup..."
+    bundle_bin_with_libs /usr/sbin/mkfs.ext4 "$ROOTFS_DIR/sbin/mkfs.ext4"
 fi
 if [ -x /usr/sbin/pppd ]; then
     log "Bundling pppd + rp-pppoe plugin into SquashFS rootfs..."
@@ -308,6 +341,16 @@ if [ -x /usr/lib/frr/zebra ]; then
     [ -x /usr/lib/frr/bgpd ] && /usr/lib/frr/bgpd -d -u root -g root -f /etc/frr/frr.conf >>/run/openros-frr.log 2>&1 || true
     [ -x /usr/lib/frr/ospfd ] && /usr/lib/frr/ospfd -d -u root -g root -f /etc/frr/frr.conf >>/run/openros-frr.log 2>&1 || true
     [ -x /usr/lib/frr/bfdd ] && /usr/lib/frr/bfdd -d -u root -g root -f /etc/frr/frr.conf >>/run/openros-frr.log 2>&1 || true
+fi
+
+# Start strongSwan charon IPsec IKEv2 daemon if bundled
+if [ -x /usr/lib/ipsec/charon ]; then
+    (
+        while true; do
+            /usr/lib/ipsec/charon --use-syslog >/run/openros-charon.log 2>&1 || true
+            sleep 3
+        done
+    ) &
 fi
 
 # Start Dropbear SSH server (TCP 22)

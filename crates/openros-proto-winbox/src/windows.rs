@@ -178,12 +178,17 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
     table: &str,
 ) -> M2Message {
+    let counters = openros_firewall::read_nft_rule_counters();
     let encode_rule = |r: &openros_sys::FirewallRuleRecord,
                        ifaces: &[openros_sys::InterfaceRecord]| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, stable_obj_id(&r.id));
         o.add_string(0x27, &r.chain);
         o.add_u32(0x28, action_to_code(&r.action));
+        if let Some(&(pkts, bytes)) = counters.get(&r.id) {
+            o.add_u64(0x40, pkts);
+            o.add_u64(0x41, bytes);
+        }
         if let Some(p) = r.params.get("protocol")
             && let Some(num) = proto_to_num(p)
         {
@@ -1929,6 +1934,130 @@ pub(crate) fn handle_torch<B: SystemBackend>(
             0x0F,
             r.get("rx").and_then(|s| s.parse().ok()).unwrap_or(0),
         );
+        objs.push(o);
+    }
+    list_reply(msg, objs)
+}
+
+// ---- Tier 5: Firewall Connections ([20, 6]), Routing Rules ([44, 18]), IPsec Active Peers ([85, 9]) ----
+
+pub(crate) fn handle_firewall_connections<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    if cmd != STD_LIST {
+        return base_reply(msg);
+    }
+    let rows = {
+        let mut g = engine.lock().expect("engine mutex poisoned");
+        g.execute("/ip firewall connection print", &session.username)
+            .map(|o| o.rows)
+            .unwrap_or_default()
+    };
+    let mut objs = Vec::new();
+    for (idx, r) in rows.iter().enumerate() {
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, (idx + 1) as u32);
+        let proto_num = match r.get("protocol").map(String::as_str) {
+            Some("tcp") => 6,
+            Some("udp") => 17,
+            Some("icmp") => 1,
+            _ => 0,
+        };
+        o.add_u32(0x01, proto_num);
+        if let Some(src) = r.get("src-address") {
+            o.add_string(0x02, src);
+        }
+        if let Some(dst) = r.get("dst-address") {
+            o.add_string(0x03, dst);
+        }
+        if let Some(st) = r.get("state") {
+            o.add_string(0x09, st);
+        }
+        objs.push(o);
+    }
+    list_reply(msg, objs)
+}
+
+pub(crate) fn handle_routing_rules<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic("routing/rule")
+            };
+            let mut objs = Vec::new();
+            for (idx, r) in rows.iter().enumerate() {
+                let mut o = M2Message::new();
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 1) as u32);
+                o.add_u32(STD_ID, id);
+                let act_code = match r.get("action").map(String::as_str) {
+                    Some("drop") => 1,
+                    Some("unreachable") => 2,
+                    _ => 0,
+                };
+                o.add_u32(0x07, act_code);
+                if let Some(tbl) = r.get("table") {
+                    o.add_string(STD_NAME, tbl);
+                }
+                o.add_bool(
+                    STD_DISABLED,
+                    r.get("disabled").map(String::as_str) == Some("yes"),
+                );
+                objs.push(o);
+            }
+            list_reply(msg, objs)
+        }
+        STD_REMOVE => {
+            if let Some(id) = msg.get_u32(STD_ID) {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let rows = g.backend().list_generic("routing/rule");
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
+                    && let Some(rid) = row.get(".id").cloned()
+                {
+                    let _ = g.execute(&format!("/routing rule remove {rid}"), &session.username);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_ipsec_active_peers<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    if cmd != STD_LIST {
+        return base_reply(msg);
+    }
+    let rows = {
+        let mut g = engine.lock().expect("engine mutex poisoned");
+        g.execute("/ip ipsec active-peers print", &session.username)
+            .map(|o| o.rows)
+            .unwrap_or_default()
+    };
+    let mut objs = Vec::new();
+    for (idx, r) in rows.iter().enumerate() {
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, (idx + 1) as u32);
+        if let Some(id_s) = r.get("id") {
+            o.add_string(STD_NAME, id_s);
+        }
         objs.push(o);
     }
     list_reply(msg, objs)

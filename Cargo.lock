@@ -572,6 +572,7 @@ name = "openros-firewall"
 version = "0.1.0"
 dependencies = [
  "openros-sys",
+ "serde_json",
 ]
 
 [[package]]
@@ -620,6 +621,7 @@ dependencies = [
  "openros-auth",
  "openros-cli",
  "openros-engine",
+ "openros-firewall",
  "openros-model",
  "openros-script",
  "openros-sys",

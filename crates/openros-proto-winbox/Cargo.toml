@@ -12,6 +12,7 @@ num-bigint = { workspace = true }
 openros-auth = { path = "../openros-auth" }
 openros-cli = { path = "../openros-cli" }
 openros-engine = { path = "../openros-engine" }
+openros-firewall = { path = "../openros-firewall" }
 openros-model = { path = "../openros-model" }
 openros-script = { path = "../openros-script" }
 openros-sys = { path = "../openros-sys" }

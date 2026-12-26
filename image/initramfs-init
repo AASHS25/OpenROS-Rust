@@ -47,14 +47,25 @@ mount -t tmpfs -o size=64M tmpfs /mnt/overlay
 mkdir -p /mnt/overlay/upper /mnt/overlay/work
 mount -t overlay overlay -o lowerdir=/mnt/ro,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work /mnt/newroot
 
-# Discover optional persistent ext4 volume labelled OPENROS-DATA
+# Discover optional persistent ext4 volume initialized by OpenROS (/system install)
 mkdir -p /mnt/newroot/rw
-DATA_DEV="$(blkid -L OPENROS-DATA 2>/dev/null || true)"
-if [ -n "$DATA_DEV" ] && mount -t ext4 -o noatime "$DATA_DEV" /mnt/newroot/rw 2>/dev/null; then
-    mkdir -p /mnt/newroot/rw/etc/openros
+DATA_DEV=""
+for dev in /dev/vda /dev/vda1 /dev/sda /dev/sda1 /dev/vdb /dev/vdb1 /dev/sdb /dev/sdb1 /dev/nvme0n1 /dev/nvme0n1p1; do
+    [ -b "$dev" ] || continue
+    if mount -t ext4 -o noatime "$dev" /mnt/newroot/rw 2>/dev/null; then
+        if [ -f /mnt/newroot/rw/.openros-data ] || [ -f /mnt/newroot/rw/etc/openros/config.json ]; then
+            DATA_DEV="$dev"
+            break
+        fi
+        umount /mnt/newroot/rw 2>/dev/null || true
+    fi
+done
+if [ -n "$DATA_DEV" ]; then
+    mkdir -p /mnt/newroot/rw/etc/openros /mnt/newroot/rw/files
+    echo "$DATA_DEV" > /run/openros-persistent
 else
     mount -t tmpfs -o size=32M tmpfs /mnt/newroot/rw
-    mkdir -p /mnt/newroot/rw/etc/openros
+    mkdir -p /mnt/newroot/rw/etc/openros /mnt/newroot/rw/files
 fi
 
 mkdir -p /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev /mnt/newroot/run

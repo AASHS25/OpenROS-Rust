@@ -182,6 +182,13 @@ pub const MENUS: &[MenuSpec] = &[
         description: "Reset router configuration to factory defaults",
     },
     MenuSpec {
+        path: "system/install",
+        singleton: true,
+        columns: &["disk", "status"],
+        verbs: &["run", "print"],
+        description: "Initialize persistent storage disk (OPENROS-DATA ext4) and sync config",
+    },
+    MenuSpec {
         path: "log",
         singleton: false,
         columns: &["time", "topics", "message"],
@@ -457,6 +464,23 @@ pub const MENUS: &[MenuSpec] = &[
         description: "Policy routing tables",
     },
     MenuSpec {
+        path: "routing/rule",
+        singleton: false,
+        columns: &[
+            "src-address",
+            "dst-address",
+            "interface",
+            "action",
+            "table",
+            "disabled",
+            "comment",
+        ],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "Policy-based routing rules (ip rule)",
+    },
+    MenuSpec {
         path: "mpls/ldp",
         singleton: false,
         columns: &["lsr-id", "transport-addresses", "interfaces", "disabled"],
@@ -538,6 +562,20 @@ pub const MENUS: &[MenuSpec] = &[
         description: "IPsec ESP phase-2 proposals",
     },
     MenuSpec {
+        path: "ip/ipsec/active-peers",
+        singleton: false,
+        columns: &["id", "state", "local-address", "remote-address"],
+        verbs: &["print"],
+        description: "Active IPsec IKEv2 peer sessions (swanctl)",
+    },
+    MenuSpec {
+        path: "ip/ipsec/installed-sa",
+        singleton: false,
+        columns: &["spi", "state", "src-address", "dst-address", "enc-algorithm"],
+        verbs: &["print"],
+        description: "Installed kernel IPsec XFRM security associations",
+    },
+    MenuSpec {
         path: "interface/pppoe-client",
         singleton: false,
         columns: &[
@@ -552,6 +590,13 @@ pub const MENUS: &[MenuSpec] = &[
             "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
         ],
         description: "PPPoE WAN client interfaces (pppd + rp-pppoe)",
+    },
+    MenuSpec {
+        path: "ppp/active",
+        singleton: false,
+        columns: &["name", "service", "interface", "address", "uptime"],
+        verbs: &["print"],
+        description: "Active PPP / PPPoE sessions",
     },
     MenuSpec {
         path: "ppp/secret",
@@ -755,6 +800,19 @@ pub const MENUS: &[MenuSpec] = &[
             "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
         ],
         description: "IPv4 firewall address lists (nftables sets)",
+    },
+    MenuSpec {
+        path: "ip/firewall/connection",
+        singleton: false,
+        columns: &[
+            "protocol",
+            "src-address",
+            "dst-address",
+            "state",
+            "timeout",
+        ],
+        verbs: &["print"],
+        description: "Live kernel Netfilter connection tracking table",
     },
     MenuSpec {
         path: "ip/pool",

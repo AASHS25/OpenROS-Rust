@@ -324,9 +324,10 @@ impl<B: SystemBackend> Engine<B> {
                 if menu_path == "system/reboot"
                     || menu_path == "system/shutdown"
                     || menu_path == "system/reset-configuration"
+                    || menu_path == "system/install"
                 {
                     if let ResolvedMenu::Core(menu) = resolved_menu {
-                        return self.dispatch(menu, "run", &[], actor);
+                        return self.dispatch(menu, "run", &args, actor);
                     }
                 }
                 if menu_path == "tool/ping" {
@@ -432,6 +433,11 @@ impl<B: SystemBackend> Engine<B> {
                             let _ = self.backend.restore(snap);
                         }
                         return Err(rt_err);
+                    }
+                    if matches!(menu_path.as_str(), "routing/table" | "routing/rule") {
+                        let _ = apply_policy_routing_from_tables(
+                            &self.backend.snapshot().generic_tables,
+                        );
                     }
                     if is_ipsec_related
                         && let Err(ipsec_err) =
@@ -542,6 +548,13 @@ impl<B: SystemBackend> Engine<B> {
         if let Some(menu) = openros_model::find_menu(&resolved_path) {
             if idx >= stream.len() {
                 return Ok((ResolvedMenu::Core(menu), None, Vec::new()));
+            }
+            if stream[idx].contains('=') && menu.verbs.contains(&"run") {
+                return Ok((
+                    ResolvedMenu::Core(menu),
+                    Some("run".to_string()),
+                    stream[idx..].to_vec(),
+                ));
             }
             let verb = resolve_prefix(&stream[idx], menu.verbs)?;
             let args = stream[idx + 1..].to_vec();
@@ -1286,7 +1299,7 @@ impl<B: SystemBackend> Engine<B> {
                 let mut rows = Vec::new();
                 let mut lines = vec![
                     "Flags: R - RUNNING; X - DISABLED".to_string(),
-                    " #    NAME      TYPE   MTU   MAC-ADDRESS".to_string(),
+                    " #    NAME      TYPE   MTU   MAC-ADDRESS        RX-BYTE     TX-BYTE     LINK".to_string(),
                 ];
                 for (i, iface) in ifaces.iter().enumerate() {
                     let mut flags = String::new();
@@ -1296,15 +1309,19 @@ impl<B: SystemBackend> Engine<B> {
                     if iface.disabled {
                         flags.push('X');
                     }
+                    let (rx_b, tx_b, link_info) = read_iface_runtime_stats(&iface.name);
                     lines.push(format!(
-                        " {:<2} {:<2} {:<9} {:<6} {:<5} {}",
-                        i, flags, iface.name, iface.kind, iface.mtu, iface.mac
+                        " {:<2} {:<2} {:<9} {:<6} {:<5} {:<18} {:<11} {:<11} {}",
+                        i, flags, iface.name, iface.kind, iface.mtu, iface.mac, rx_b, tx_b, link_info
                     ));
                     let mut row = BTreeMap::new();
                     row.insert("name".into(), iface.name.clone());
                     row.insert("type".into(), iface.kind.clone());
                     row.insert("mtu".into(), iface.mtu.to_string());
                     row.insert("mac-address".into(), iface.mac.clone());
+                    row.insert("rx-byte".into(), rx_b.to_string());
+                    row.insert("tx-byte".into(), tx_b.to_string());
+                    row.insert("link".into(), link_info);
                     row.insert(
                         "disabled".into(),
                         if iface.disabled { "yes" } else { "no" }.into(),
@@ -2121,6 +2138,7 @@ impl<B: SystemBackend> Engine<B> {
             ) => {
                 let table = menu.path.rsplit('/').next().unwrap_or("filter");
                 let rules = self.backend.list_firewall_rules(table);
+                let counters = openros_firewall::read_nft_rule_counters();
                 let mut rows = Vec::new();
                 let mut lines = vec![format!("Flags: X - DISABLED ({table})")];
                 for (i, r) in rules.iter().enumerate() {
@@ -2132,18 +2150,42 @@ impl<B: SystemBackend> Engine<B> {
                     } else {
                         format!(" {}", extra.join(" "))
                     };
+                    let (pkts, bytes) = counters.get(&r.id).copied().unwrap_or((0, 0));
                     lines.push(format!(
-                        " {:<2} {} chain={} action={}{}",
-                        i, flag, r.chain, r.action, extra_str
+                        " {:<2} {} chain={} action={}{} packets={} bytes={}",
+                        i, flag, r.chain, r.action, extra_str, pkts, bytes
                     ));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), r.id.clone());
                     row.insert("chain".into(), r.chain.clone());
                     row.insert("action".into(), r.action.clone());
+                    row.insert("packets".into(), pkts.to_string());
+                    row.insert("bytes".into(), bytes.to_string());
                     for (k, v) in &r.params {
                         row.insert(k.clone(), v.clone());
                     }
                     rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("ip/firewall/connection", "print") => {
+                let rows = read_kernel_conntrack();
+                let mut lines = vec![
+                    " #  PROTO  SRC-ADDRESS              DST-ADDRESS              STATE        TIMEOUT".to_string(),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<6} {:<24} {:<24} {:<12} {}",
+                        i,
+                        r.get("protocol").map(String::as_str).unwrap_or(""),
+                        r.get("src-address").map(String::as_str).unwrap_or(""),
+                        r.get("dst-address").map(String::as_str).unwrap_or(""),
+                        r.get("state").map(String::as_str).unwrap_or(""),
+                        r.get("timeout").map(String::as_str).unwrap_or(""),
+                    ));
                 }
                 Ok(CommandOutput {
                     text: format!("{}\n", lines.join("\n")),
@@ -3323,6 +3365,201 @@ impl<B: SystemBackend> Engine<B> {
             }
 
             ("tool/torch", "print") => self.exec_torch(args),
+            ("interface/wireguard/peers", "print") => {
+                let raw_rows = self.backend.list_generic("interface/wireguard/peers");
+                let live_wg = read_wg_peer_dump();
+                let mut rows = Vec::new();
+                let mut lines = vec![
+                    "Flags: X - DISABLED".to_string(),
+                    " #   IFACE  PUBLIC-KEY                                    ALLOWED            RX      TX      HANDSHAKE".to_string(),
+                ];
+                for (i, r) in raw_rows.iter().enumerate() {
+                    let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
+                        "X"
+                    } else {
+                        " "
+                    };
+                    let iface = r.get("interface").map(String::as_str).unwrap_or("");
+                    let pubk = r.get("public-key").map(String::as_str).unwrap_or("");
+                    let allowed = r.get("allowed-address").map(String::as_str).unwrap_or("");
+                    let (ep, hs, rx, tx) = live_wg
+                        .get(&(iface.to_string(), pubk.to_string()))
+                        .cloned()
+                        .unwrap_or_else(|| (String::new(), 0, 0, 0));
+                    let hs_str = if hs == 0 {
+                        "never".to_string()
+                    } else {
+                        format!("{hs}")
+                    };
+                    lines.push(format!(
+                        " {:<2} {} {:<6} {:<44} {:<18} {:<7} {:<7} {}",
+                        i, flag, iface, pubk, allowed, rx, tx, hs_str
+                    ));
+                    let mut row = r.clone();
+                    row.insert("rx".into(), rx.to_string());
+                    row.insert("tx".into(), tx.to_string());
+                    row.insert("last-handshake".into(), hs_str);
+                    if !ep.is_empty() {
+                        row.insert("current-endpoint-address".into(), ep);
+                    }
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("ip/ipsec/active-peers", "print") => {
+                let rows = read_swanctl_active_peers();
+                let mut lines = vec![
+                    " #  ID              STATE         LOCAL-ADDRESS        REMOTE-ADDRESS".to_string(),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<15} {:<13} {:<20} {}",
+                        i,
+                        r.get("id").map(String::as_str).unwrap_or(""),
+                        r.get("state").map(String::as_str).unwrap_or(""),
+                        r.get("local-address").map(String::as_str).unwrap_or(""),
+                        r.get("remote-address").map(String::as_str).unwrap_or(""),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("ip/ipsec/installed-sa", "print") => {
+                let rows = read_xfrm_installed_sa();
+                let mut lines = vec![
+                    " #  SPI         STATE   SRC-ADDRESS      DST-ADDRESS      ENC-ALGORITHM".to_string(),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<11} {:<7} {:<16} {:<16} {}",
+                        i,
+                        r.get("spi").map(String::as_str).unwrap_or(""),
+                        r.get("state").map(String::as_str).unwrap_or(""),
+                        r.get("src-address").map(String::as_str).unwrap_or(""),
+                        r.get("dst-address").map(String::as_str).unwrap_or(""),
+                        r.get("enc-algorithm").map(String::as_str).unwrap_or(""),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("ppp/active", "print") => {
+                let rows = read_active_ppp_sessions();
+                let mut lines = vec![
+                    " #  NAME            SERVICE   INTERFACE  ADDRESS          UPTIME".to_string(),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<15} {:<9} {:<10} {:<16} {}",
+                        i,
+                        r.get("name").map(String::as_str).unwrap_or(""),
+                        r.get("service").map(String::as_str).unwrap_or("pppoe"),
+                        r.get("interface").map(String::as_str).unwrap_or(""),
+                        r.get("address").map(String::as_str).unwrap_or(""),
+                        r.get("uptime").map(String::as_str).unwrap_or(""),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("system/install", "print") => {
+                let persistent = std::fs::read_to_string("/run/openros-persistent")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let status = if let Some(ref dev) = persistent {
+                    format!("persistent ({dev} mounted on /rw)")
+                } else {
+                    "volatile (tmpfs on /rw; run '/system install disk=/dev/vda' to persist)".into()
+                };
+                let mut row = BTreeMap::new();
+                row.insert("disk".into(), persistent.unwrap_or_else(|| "none".into()));
+                row.insert("status".into(), status.clone());
+                Ok(CommandOutput {
+                    text: format!("  status: {status}\n"),
+                    rows: vec![row],
+                })
+            }
+            ("system/install", "run") => {
+                let disk = kv
+                    .get("disk")
+                    .or_else(|| positional.first())
+                    .ok_or("usage: /system install disk=/dev/vda")?
+                    .clone();
+                if !disk.starts_with("/dev/") || disk.contains("..") {
+                    return Err(format!("invalid target block device '{disk}'"));
+                }
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(format!(
+                        "Simulated persistent install on {disk} (OPENROS-DATA)\n"
+                    )));
+                }
+                if !std::path::Path::new(&disk).exists() {
+                    return Err(format!("block device '{disk}' not found"));
+                }
+                let mkfs = if std::path::Path::new("/sbin/mkfs.ext4").exists() {
+                    "/sbin/mkfs.ext4"
+                } else {
+                    "mkfs.ext4"
+                };
+                let out = std::process::Command::new(mkfs)
+                    .args(["-F", "-q", "-L", "OPENROS-DATA", &disk])
+                    .output()
+                    .map_err(|e| format!("failed to run {mkfs}: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "mkfs.ext4 failed on {disk}: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                let _ = std::fs::create_dir_all("/mnt/persist");
+                let mnt = std::process::Command::new("mount")
+                    .args(["-t", "ext4", &disk, "/mnt/persist"])
+                    .output()
+                    .map_err(|e| format!("mount failed: {e}"))?;
+                if !mnt.status.success() {
+                    return Err(format!(
+                        "mount {disk} failed: {}",
+                        String::from_utf8_lossy(&mnt.stderr).trim()
+                    ));
+                }
+                let _ = std::fs::create_dir_all("/mnt/persist/etc/openros");
+                let _ = std::fs::create_dir_all("/mnt/persist/files");
+                let _ = std::fs::write("/mnt/persist/.openros-data", "OPENROS-DATA\n");
+                // Persist current live config directly onto the newly formatted disk
+                let snap = self.backend.snapshot();
+                let store = openros_store::ConfigStore::new(
+                    std::path::PathBuf::from("/mnt/persist/etc/openros/config.json"),
+                );
+                store.save(&snap)?;
+                // Also copy any existing files in /rw/files
+                if let Ok(rd) = std::fs::read_dir(&self.files_dir) {
+                    for ent in rd.flatten() {
+                        if ent.path().is_file() {
+                            let _ = std::fs::copy(
+                                ent.path(),
+                                std::path::Path::new("/mnt/persist/files").join(ent.file_name()),
+                            );
+                        }
+                    }
+                }
+                let _ = std::process::Command::new("sync").status();
+                let _ = std::process::Command::new("umount")
+                    .arg("/mnt/persist")
+                    .status();
+                Ok(CommandOutput::message(format!(
+                    "Installed OPENROS-DATA persistent ext4 volume on {disk} and saved current configuration.\nReboot to mount {disk} automatically on /rw.\n"
+                )))
+            }
             ("interface/pppoe-client", "add") => {
                 let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
                 let interface = kv
@@ -3749,6 +3986,15 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "src-address-list",
             "dst-address-list",
             "connection-state",
+            "connection-mark",
+            "packet-mark",
+            "routing-mark",
+            "jump-target",
+            "new-connection-mark",
+            "new-packet-mark",
+            "new-routing-mark",
+            "new-dscp",
+            "new-ttl",
             "to-addresses",
             "to-ports",
             "reject-with",
@@ -3907,6 +4153,347 @@ fn apply_pppoe_from_tables(
     let _ = std::fs::write("/run/openros-chap-secrets", &chap);
     if std::path::Path::new("/etc/ppp").exists() {
         let _ = std::fs::write("/etc/ppp/chap-secrets", &chap);
+    }
+    // Live spawn/stop pppd daemons for configured PPPoE clients
+    let pppd_bin = std::path::Path::new("/usr/sbin/pppd");
+    if pppd_bin.exists() {
+        for c in &clients {
+            let name = c.get("name").map(String::as_str).unwrap_or("pppoe-out1");
+            let disabled = c.get("disabled").map(String::as_str) == Some("yes");
+            let pid_file = format!("/run/openros-pppoe-{name}.pid");
+            if let Ok(old_pid) = std::fs::read_to_string(&pid_file) {
+                let p = old_pid.trim();
+                if !p.is_empty() {
+                    let _ = std::process::Command::new("kill").args(["-TERM", p]).status();
+                }
+                let _ = std::fs::remove_file(&pid_file);
+            }
+            if !disabled {
+                if let Ok(child) = std::process::Command::new(pppd_bin)
+                    .args(["call", &format!("openros-{name}"), "nodetach"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    let _ = std::fs::write(&pid_file, format!("{}\n", child.id()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_iface_runtime_stats(iface: &str) -> (u64, u64, String) {
+    let read_u64 = |p: &str| -> u64 {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let rx = read_u64(&format!("/sys/class/net/{iface}/statistics/rx_bytes"));
+    let tx = read_u64(&format!("/sys/class/net/{iface}/statistics/tx_bytes"));
+    let speed = std::fs::read_to_string(format!("/sys/class/net/{iface}/speed"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|&v| v > 0);
+    let duplex = std::fs::read_to_string(format!("/sys/class/net/{iface}/duplex"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "unknown");
+    let carrier = std::fs::read_to_string(format!("/sys/class/net/{iface}/carrier"))
+        .ok()
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    let link = match (speed, duplex, carrier) {
+        (Some(sp), Some(dp), _) => format!("{sp}Mbps-{dp}"),
+        (Some(sp), None, _) => format!("{sp}Mbps"),
+        (None, _, true) => "link-ok".into(),
+        _ => "no-link".into(),
+    };
+    (rx, tx, link)
+}
+
+fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
+    let Ok(text) = std::fs::read_to_string("/proc/net/nf_conntrack") else {
+        return rows;
+    };
+    for line in text.lines().take(200) {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 6 {
+            continue;
+        }
+        let proto = toks[2];
+        let timeout = toks[4];
+        let mut src_ip = "";
+        let mut dst_ip = "";
+        let mut sport = "";
+        let mut dport = "";
+        let mut state = "";
+        for &t in &toks[5..] {
+            if let Some(v) = t.strip_prefix("src=")
+                && src_ip.is_empty()
+            {
+                src_ip = v;
+            } else if let Some(v) = t.strip_prefix("dst=")
+                && dst_ip.is_empty()
+            {
+                dst_ip = v;
+            } else if let Some(v) = t.strip_prefix("sport=")
+                && sport.is_empty()
+            {
+                sport = v;
+            } else if let Some(v) = t.strip_prefix("dport=")
+                && dport.is_empty()
+            {
+                dport = v;
+            } else if matches!(
+                t,
+                "ESTABLISHED" | "SYN_SENT" | "SYN_RECV" | "TIME_WAIT" | "CLOSE_WAIT" | "FIN_WAIT" | "UNREPLIED" | "ASSURED"
+            ) && state.is_empty()
+            {
+                state = t;
+            }
+        }
+        let mut row = BTreeMap::new();
+        row.insert("protocol".into(), proto.into());
+        row.insert(
+            "src-address".into(),
+            if sport.is_empty() {
+                src_ip.into()
+            } else {
+                format!("{src_ip}:{sport}")
+            },
+        );
+        row.insert(
+            "dst-address".into(),
+            if dport.is_empty() {
+                dst_ip.into()
+            } else {
+                format!("{dst_ip}:{dport}")
+            },
+        );
+        row.insert(
+            "state".into(),
+            if state.is_empty() { "active" } else { state }.into(),
+        );
+        row.insert("timeout".into(), format!("{timeout}s"));
+        rows.push(row);
+    }
+    rows
+}
+
+fn read_wg_peer_dump() -> BTreeMap<(String, String), (String, u64, u64, u64)> {
+    let mut map = BTreeMap::new();
+    let wg = if std::path::Path::new("/bin/wg").exists() {
+        "/bin/wg"
+    } else {
+        "wg"
+    };
+    let Ok(out) = std::process::Command::new(wg)
+        .args(["show", "all", "dump"])
+        .output()
+    else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        // Peer rows have 9 columns: iface, pubkey, psk, endpoint, allowed-ips, latest-hs, rx, tx, keepalive
+        if cols.len() >= 8 {
+            let iface = cols[0].to_string();
+            let pubk = cols[1].to_string();
+            let ep = if cols[3] == "(none)" {
+                String::new()
+            } else {
+                cols[3].to_string()
+            };
+            let hs: u64 = cols[5].parse().unwrap_or(0);
+            let rx: u64 = cols[6].parse().unwrap_or(0);
+            let tx: u64 = cols[7].parse().unwrap_or(0);
+            map.insert((iface, pubk), (ep, hs, rx, tx));
+        }
+    }
+    map
+}
+
+fn read_swanctl_active_peers() -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
+    let Ok(out) = std::process::Command::new("/usr/sbin/swanctl")
+        .arg("--list-sas")
+        .output()
+    else {
+        return rows;
+    };
+    if !out.status.success() {
+        return rows;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if !line.starts_with(' ') && line.contains(':') {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                let mut row = BTreeMap::new();
+                row.insert("id".into(), parts[0].trim_end_matches(':').into());
+                row.insert("state".into(), parts[2].trim_end_matches(',').into());
+                row.insert("local-address".into(), parts.get(4).copied().unwrap_or("").into());
+                row.insert("remote-address".into(), parts.get(6).copied().unwrap_or("").into());
+                rows.push(row);
+            }
+        }
+    }
+    rows
+}
+
+fn read_xfrm_installed_sa() -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
+    let ip = if std::path::Path::new("/sbin/ip").exists() {
+        "/sbin/ip"
+    } else {
+        "ip"
+    };
+    let Ok(out) = std::process::Command::new(ip)
+        .args(["xfrm", "state", "show"])
+        .output()
+    else {
+        return rows;
+    };
+    if !out.status.success() {
+        return rows;
+    }
+    let mut cur: Option<BTreeMap<String, String>> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let t = line.trim();
+        if t.starts_with("src ") {
+            if let Some(r) = cur.take() {
+                rows.push(r);
+            }
+            let toks: Vec<&str> = t.split_whitespace().collect();
+            let mut r = BTreeMap::new();
+            r.insert("src-address".into(), toks.get(1).copied().unwrap_or("").into());
+            r.insert("dst-address".into(), toks.get(3).copied().unwrap_or("").into());
+            r.insert("state".into(), "mature".into());
+            cur = Some(r);
+        } else if let Some(ref mut r) = cur {
+            if let Some(pos) = t.find("spi ") {
+                let spi = t[pos + 4..].split_whitespace().next().unwrap_or("");
+                r.insert("spi".into(), spi.into());
+            }
+            if t.starts_with("aead ") || t.starts_with("enc ") {
+                let alg = t.split_whitespace().nth(1).unwrap_or("");
+                r.insert("enc-algorithm".into(), alg.into());
+            }
+        }
+    }
+    if let Some(r) = cur {
+        rows.push(r);
+    }
+    rows
+}
+
+fn read_active_ppp_sessions() -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.starts_with("ppp") {
+                let mut row = BTreeMap::new();
+                row.insert("name".into(), name.clone());
+                row.insert("service".into(), "pppoe".into());
+                row.insert("interface".into(), name);
+                row.insert("address".into(), "dynamic".into());
+                row.insert("uptime".into(), "active".into());
+                rows.push(row);
+            }
+        }
+    }
+    rows
+}
+
+fn apply_policy_routing_from_tables(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+) -> Result<(), String> {
+    let rt_rows = tables.get("routing/table").cloned().unwrap_or_default();
+    let rule_rows = tables.get("routing/rule").cloned().unwrap_or_default();
+
+    // Assign deterministic Linux table IDs (100+) and write /etc/iproute2/rt_tables
+    let mut table_ids: BTreeMap<String, u32> = BTreeMap::new();
+    table_ids.insert("main".into(), 254);
+    table_ids.insert("local".into(), 255);
+    table_ids.insert("default".into(), 253);
+    let mut rt_conf = String::from("255\tlocal\n254\tmain\n253\tdefault\n");
+    for (idx, r) in rt_rows.iter().enumerate() {
+        if r.get("disabled").map(String::as_str) == Some("yes") {
+            continue;
+        }
+        if let Some(name) = r.get("name").filter(|n| !n.is_empty()) {
+            let tid = 100 + idx as u32;
+            table_ids.insert(name.clone(), tid);
+            rt_conf.push_str(&format!("{tid}\t{name}\n"));
+        }
+    }
+    let _ = std::fs::create_dir_all("/etc/iproute2");
+    let _ = std::fs::write("/etc/iproute2/rt_tables", &rt_conf);
+
+    let ip = if std::path::Path::new("/sbin/ip").exists() {
+        "/sbin/ip"
+    } else {
+        return Ok(());
+    };
+    // Clear previous OpenROS policy rules (pref 1000..1199) and re-apply cleanly
+    for pref in 1000..1050 {
+        let status = std::process::Command::new(ip)
+            .args(["rule", "del", "pref", &pref.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if !status.is_ok_and(|s| s.success()) {
+            break;
+        }
+    }
+    for (idx, r) in rule_rows.iter().enumerate() {
+        if r.get("disabled").map(String::as_str) == Some("yes") {
+            continue;
+        }
+        let pref = (1000 + idx).to_string();
+        let mut args: Vec<String> = vec!["rule".into(), "add".into(), "pref".into(), pref];
+        if let Some(src) = r.get("src-address").filter(|s| !s.is_empty()) {
+            args.push("from".into());
+            args.push(src.clone());
+        }
+        if let Some(dst) = r.get("dst-address").filter(|s| !s.is_empty()) {
+            args.push("to".into());
+            args.push(dst.clone());
+        }
+        if let Some(iface) = r.get("interface").filter(|s| !s.is_empty()) {
+            args.push("iif".into());
+            args.push(iface.clone());
+        }
+        let action = r.get("action").map(String::as_str).unwrap_or("lookup");
+        match action {
+            "drop" => args.push("blackhole".into()),
+            "unreachable" => args.push("unreachable".into()),
+            _ => {
+                let tbl = r.get("table").map(String::as_str).unwrap_or("main");
+                let tid = table_ids
+                    .get(tbl)
+                    .copied()
+                    .or_else(|| tbl.parse::<u32>().ok())
+                    .unwrap_or(254);
+                args.push("lookup".into());
+                args.push(tid.to_string());
+            }
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = std::process::Command::new(ip)
+            .args(&refs)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     Ok(())
 }
