@@ -1,0 +1,861 @@
+//! RouterOS-compatible scripting engine, `/import` runner, and event hooks.
+//!
+//! Supports:
+//! - Variables: `:local`, `:global`, `:set`, `$var` expansion
+//! - Output: `:put`
+//! - Control flow: `:if (...) do={...} else={...}`, `:for i from=A to=B do={...}`,
+//!   `:foreach x in=list do={...}`, `:while (...) do={...}`, `:do {...} on-error={...}`
+//! - Expressions: arithmetic (`+`, `-`, `*`, `/`, `%`), string concat (`.`),
+//!   comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`), logical (`&&`, `||`, `!`)
+//! - Command substitution: `[find ...]` and `[/system identity get name]`
+//! - Bounded execution (`MAX_STEPS = 100_000`) so scripts cannot hang the router
+//! - `/import` declarative `.rsc` replay with `dry_run` mode
+//! - Event hooks (`DhcpLease`, `PppUp`, `PppDown`, `NetwatchUp`, `NetwatchDown`)
+
+use std::collections::BTreeMap;
+
+use openros_engine::Engine;
+use openros_sys::SystemBackend;
+
+const MAX_STEPS: usize = 100_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptVal {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    Array(Vec<ScriptVal>),
+    Nothing,
+}
+
+impl ScriptVal {
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Str(s) => s.clone(),
+            Self::Int(n) => n.to_string(),
+            Self::Bool(b) => if *b { "true" } else { "false" }.into(),
+            Self::Array(items) => items.iter().map(Self::as_str).collect::<Vec<_>>().join(";"),
+            Self::Nothing => String::new(),
+        }
+    }
+
+    pub fn as_i64(&self) -> Result<i64, String> {
+        match self {
+            Self::Int(n) => Ok(*n),
+            Self::Str(s) => s
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("cannot convert '{s}' to integer")),
+            Self::Bool(b) => Ok(i64::from(*b)),
+            _ => Err("value is not numeric".into()),
+        }
+    }
+
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Int(n) => *n != 0,
+            Self::Str(s) => !s.is_empty() && s != "false" && s != "no" && s != "0",
+            Self::Array(a) => !a.is_empty(),
+            Self::Nothing => false,
+        }
+    }
+}
+
+/// Persistent + local script execution environment.
+#[derive(Debug, Default)]
+pub struct ScriptVm {
+    pub globals: BTreeMap<String, ScriptVal>,
+    pub output: Vec<String>,
+    steps: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum HookEvent {
+    DhcpLease {
+        ip: String,
+        mac: String,
+        server: String,
+        bound: bool,
+    },
+    PppUp {
+        interface: String,
+        remote_address: String,
+    },
+    PppDown {
+        interface: String,
+    },
+    NetwatchUp {
+        host: String,
+    },
+    NetwatchDown {
+        host: String,
+    },
+}
+
+impl ScriptVm {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Execute a RouterOS script against `engine`, returning all `:put` output lines.
+    pub fn eval<B: SystemBackend>(
+        &mut self,
+        source: &str,
+        engine: &mut Engine<B>,
+        actor: &str,
+    ) -> Result<Vec<String>, String> {
+        self.steps = 0;
+        let mut locals = BTreeMap::new();
+        self.eval_block(source, &mut locals, engine, actor)?;
+        Ok(self.output.clone())
+    }
+
+    /// Run a RouterOS event hook script with pre-bound hook variables (`$leaseActIP`, etc.).
+    pub fn run_hook<B: SystemBackend>(
+        &mut self,
+        event: &HookEvent,
+        source: &str,
+        engine: &mut Engine<B>,
+        actor: &str,
+    ) -> Result<Vec<String>, String> {
+        self.steps = 0;
+        let mut locals = BTreeMap::new();
+        match event {
+            HookEvent::DhcpLease {
+                ip,
+                mac,
+                server,
+                bound,
+            } => {
+                locals.insert("leaseActIP".into(), ScriptVal::Str(ip.clone()));
+                locals.insert("leaseActMAC".into(), ScriptVal::Str(mac.clone()));
+                locals.insert("leaseServerName".into(), ScriptVal::Str(server.clone()));
+                locals.insert("leaseBound".into(), ScriptVal::Int(i64::from(*bound)));
+            }
+            HookEvent::PppUp {
+                interface,
+                remote_address,
+            } => {
+                locals.insert("interface".into(), ScriptVal::Str(interface.clone()));
+                locals.insert(
+                    "remoteAddress".into(),
+                    ScriptVal::Str(remote_address.clone()),
+                );
+            }
+            HookEvent::PppDown { interface } => {
+                locals.insert("interface".into(), ScriptVal::Str(interface.clone()));
+            }
+            HookEvent::NetwatchUp { host } | HookEvent::NetwatchDown { host } => {
+                locals.insert("host".into(), ScriptVal::Str(host.clone()));
+            }
+        }
+        self.eval_block(source, &mut locals, engine, actor)?;
+        Ok(self.output.clone())
+    }
+
+    fn tick(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err("script exceeded maximum execution step limit".into());
+        }
+        Ok(())
+    }
+
+    fn eval_block<B: SystemBackend>(
+        &mut self,
+        source: &str,
+        locals: &mut BTreeMap<String, ScriptVal>,
+        engine: &mut Engine<B>,
+        actor: &str,
+    ) -> Result<(), String> {
+        for stmt in split_statements(source) {
+            self.tick()?;
+            let trimmed = stmt.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            self.eval_statement(trimmed, locals, engine, actor)?;
+        }
+        Ok(())
+    }
+
+    fn eval_statement<B: SystemBackend>(
+        &mut self,
+        stmt: &str,
+        locals: &mut BTreeMap<String, ScriptVal>,
+        engine: &mut Engine<B>,
+        actor: &str,
+    ) -> Result<(), String> {
+        if let Some(rest) = stmt.strip_prefix(":local ") {
+            let (name, expr) = split_first_word(rest.trim());
+            let val = if expr.is_empty() {
+                ScriptVal::Nothing
+            } else {
+                self.eval_expr(expr, locals, engine, actor)?
+            };
+            locals.insert(name.to_string(), val);
+            return Ok(());
+        }
+        if let Some(rest) = stmt.strip_prefix(":global ") {
+            let (name, expr) = split_first_word(rest.trim());
+            if !expr.is_empty() {
+                let val = self.eval_expr(expr, locals, engine, actor)?;
+                self.globals.insert(name.to_string(), val);
+            } else {
+                self.globals
+                    .entry(name.to_string())
+                    .or_insert(ScriptVal::Nothing);
+            }
+            return Ok(());
+        }
+        if let Some(rest) = stmt.strip_prefix(":set ") {
+            let (raw_name, expr) = split_first_word(rest.trim());
+            let name = raw_name.trim_start_matches('$');
+            let val = self.eval_expr(expr, locals, engine, actor)?;
+            if locals.contains_key(name) {
+                locals.insert(name.to_string(), val);
+            } else if self.globals.contains_key(name) {
+                self.globals.insert(name.to_string(), val);
+            } else {
+                locals.insert(name.to_string(), val);
+            }
+            return Ok(());
+        }
+        if let Some(rest) = stmt.strip_prefix(":put ") {
+            let val = self.eval_expr(rest.trim(), locals, engine, actor)?;
+            self.output.push(val.as_str());
+            return Ok(());
+        }
+        if let Some(rest) = stmt.strip_prefix(":if ") {
+            let (cond_src, after_cond) = extract_paren_group(rest.trim())?;
+            let cond = self.eval_expr(cond_src, locals, engine, actor)?;
+            let do_body = extract_named_block(after_cond, "do=")?;
+            let else_body = extract_named_block(after_cond, "else=").ok();
+            if cond.is_truthy() {
+                self.eval_block(do_body, locals, engine, actor)?;
+            } else if let Some(eb) = else_body {
+                self.eval_block(eb, locals, engine, actor)?;
+            }
+            return Ok(());
+        }
+        if let Some(rest) = stmt.strip_prefix(":for ") {
+            let (var, after_var) = split_first_word(rest.trim());
+            let from_v = extract_kv_value(after_var, "from=")?;
+            let to_v = extract_kv_value(after_var, "to=")?;
+            let body = extract_named_block(after_var, "do=")?;
+            let start = self.eval_expr(from_v, locals, engine, actor)?.as_i64()?;
+            let end = self.eval_expr(to_v, locals, engine, actor)?.as_i64()?;
+            for i in start..=end {
+                self.tick()?;
+                locals.insert(var.to_string(), ScriptVal::Int(i));
+                self.eval_block(body, locals, engine, actor)?;
+            }
+            return Ok(());
+        }
+        if let Some(rest) = stmt.strip_prefix(":foreach ") {
+            let (var, after_var) = split_first_word(rest.trim());
+            let in_v = extract_kv_value(after_var, "in=")?;
+            let body = extract_named_block(after_var, "do=")?;
+            let list_val = self.eval_expr(in_v, locals, engine, actor)?;
+            let items: Vec<ScriptVal> = match list_val {
+                ScriptVal::Array(arr) => arr,
+                ScriptVal::Str(s) => s
+                    .split(';')
+                    .filter(|p| !p.is_empty())
+                    .map(|p| ScriptVal::Str(p.to_string()))
+                    .collect(),
+                other => vec![other],
+            };
+            for item in items {
+                self.tick()?;
+                locals.insert(var.to_string(), item);
+                self.eval_block(body, locals, engine, actor)?;
+            }
+            return Ok(());
+        }
+        if let Some(rest) = stmt.strip_prefix(":while ") {
+            let (cond_src, after_cond) = extract_paren_group(rest.trim())?;
+            let body = extract_named_block(after_cond, "do=")?;
+            while self.eval_expr(cond_src, locals, engine, actor)?.is_truthy() {
+                self.tick()?;
+                self.eval_block(body, locals, engine, actor)?;
+            }
+            return Ok(());
+        }
+        if let Some(rest) = stmt.strip_prefix(":do ") {
+            let trimmed = rest.trim();
+            let (try_body, after_try) = extract_brace_group(trimmed)?;
+            let on_err = extract_named_block(after_try, "on-error=").ok();
+            if let Err(err) = self.eval_block(try_body, locals, engine, actor) {
+                if let Some(handler) = on_err {
+                    self.eval_block(handler, locals, engine, actor)?;
+                } else {
+                    return Err(err);
+                }
+            }
+            return Ok(());
+        }
+        if let Some(rest) = stmt.strip_prefix(":error ") {
+            let msg = self.eval_expr(rest.trim(), locals, engine, actor)?;
+            return Err(msg.as_str());
+        }
+
+        // Regular RouterOS command line with `$var` and `[...]` interpolation
+        let expanded = self.interpolate_command(stmt, locals, engine, actor)?;
+        engine.execute(&expanded, actor)?;
+        Ok(())
+    }
+
+    fn lookup_var(&self, name: &str, locals: &BTreeMap<String, ScriptVal>) -> ScriptVal {
+        locals
+            .get(name)
+            .or_else(|| self.globals.get(name))
+            .cloned()
+            .unwrap_or(ScriptVal::Nothing)
+    }
+
+    fn eval_expr<B: SystemBackend>(
+        &mut self,
+        raw: &str,
+        locals: &mut BTreeMap<String, ScriptVal>,
+        engine: &mut Engine<B>,
+        actor: &str,
+    ) -> Result<ScriptVal, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Ok(ScriptVal::Nothing);
+        }
+        // Parenthesized expression
+        if s.starts_with('(') && s.ends_with(')') && matching_outer_delims(s, '(', ')') {
+            return self.eval_expr(&s[1..s.len() - 1], locals, engine, actor);
+        }
+        // Command substitution `[ ... ]`
+        if s.starts_with('[') && s.ends_with(']') && matching_outer_delims(s, '[', ']') {
+            return self.eval_command_sub(&s[1..s.len() - 1], locals, engine, actor);
+        }
+        // Array literal `{a;b;c}`
+        if s.starts_with('{') && s.ends_with('}') && matching_outer_delims(s, '{', '}') {
+            let inner = &s[1..s.len() - 1];
+            let mut arr = Vec::new();
+            for part in inner.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+                arr.push(self.eval_expr(part, locals, engine, actor)?);
+            }
+            return Ok(ScriptVal::Array(arr));
+        }
+
+        // Binary operators by ascending precedence
+        for op in [
+            "||", "&&", "!=", "<=", ">=", "=", "<", ">", ".", "+", "-", "*", "/", "%",
+        ] {
+            if let Some((lhs_s, rhs_s)) = split_binary_op(s, op) {
+                let lhs = self.eval_expr(lhs_s, locals, engine, actor)?;
+                let rhs = self.eval_expr(rhs_s, locals, engine, actor)?;
+                return apply_binary_op(op, lhs, rhs);
+            }
+        }
+
+        if let Some(rest) = s.strip_prefix('!') {
+            let v = self.eval_expr(rest, locals, engine, actor)?;
+            return Ok(ScriptVal::Bool(!v.is_truthy()));
+        }
+        if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+            let unquoted = &s[1..s.len() - 1];
+            return Ok(ScriptVal::Str(self.expand_vars_in_str(unquoted, locals)));
+        }
+        if let Some(var_name) = s.strip_prefix('$') {
+            return Ok(self.lookup_var(var_name, locals));
+        }
+        if s == "true" || s == "yes" {
+            return Ok(ScriptVal::Bool(true));
+        }
+        if s == "false" || s == "no" {
+            return Ok(ScriptVal::Bool(false));
+        }
+        if let Ok(n) = s.parse::<i64>() {
+            return Ok(ScriptVal::Int(n));
+        }
+        Ok(ScriptVal::Str(s.to_string()))
+    }
+
+    fn eval_command_sub<B: SystemBackend>(
+        &mut self,
+        inner: &str,
+        locals: &mut BTreeMap<String, ScriptVal>,
+        engine: &mut Engine<B>,
+        actor: &str,
+    ) -> Result<ScriptVal, String> {
+        let trimmed = inner.trim();
+        // Support `[/system identity get name]`
+        if let Some((menu_part, field)) = trimmed.split_once(" get ") {
+            let out = engine.execute(&format!("{} print", menu_part.trim()), actor)?;
+            let field_name = field.trim();
+            let val = out
+                .rows
+                .first()
+                .and_then(|r| r.get(field_name))
+                .cloned()
+                .unwrap_or_default();
+            return Ok(ScriptVal::Str(val));
+        }
+        // Support `[/ip address find interface=ether1]` or `[find ...]`
+        if let Some((menu_part, filter_part)) = trimmed.split_once(" find") {
+            let out = engine.execute(&format!("{} print", menu_part.trim()), actor)?;
+            let filter = filter_part.trim();
+            let kv: Option<(&str, &str)> = filter.split_once('=');
+            let ids: Vec<ScriptVal> = out
+                .rows
+                .iter()
+                .filter(|r| {
+                    if let Some((k, v)) = kv {
+                        let clean_v = v.trim_matches('"');
+                        r.get(k).is_some_and(|rv| rv == clean_v)
+                    } else {
+                        true
+                    }
+                })
+                .filter_map(|r| r.get(".id").cloned().map(ScriptVal::Str))
+                .collect();
+            return Ok(ScriptVal::Array(ids));
+        }
+
+        let expanded = self.interpolate_command(trimmed, locals, engine, actor)?;
+        let out = engine.execute(&expanded, actor)?;
+        Ok(ScriptVal::Str(out.text.trim().to_string()))
+    }
+
+    fn expand_vars_in_str(&self, s: &str, locals: &BTreeMap<String, ScriptVal>) -> String {
+        let mut out = String::new();
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '$'
+                && i + 1 < chars.len()
+                && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_')
+            {
+                i += 1;
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let name: String = chars[start..i].iter().collect();
+                out.push_str(&self.lookup_var(&name, locals).as_str());
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn interpolate_command<B: SystemBackend>(
+        &mut self,
+        cmd: &str,
+        locals: &mut BTreeMap<String, ScriptVal>,
+        engine: &mut Engine<B>,
+        actor: &str,
+    ) -> Result<String, String> {
+        let mut out = String::new();
+        let bytes = cmd.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                let mut depth = 1usize;
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'[' {
+                        depth += 1;
+                    } else if bytes[i] == b']' {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+                let sub = &cmd[start..i - 1];
+                let val = self.eval_command_sub(sub, locals, engine, actor)?;
+                out.push_str(&val.as_str());
+            } else {
+                let ch = cmd[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        Ok(self.expand_vars_in_str(&out, locals))
+    }
+}
+
+/// Replay a declarative `.rsc` export file against `engine`.
+pub fn import_rsc<B: SystemBackend>(
+    engine: &mut Engine<B>,
+    source: &str,
+    actor: &str,
+) -> Result<usize, String> {
+    let mut applied = 0usize;
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        engine
+            .execute(line, actor)
+            .map_err(|e| format!("import line {}: {e}", idx + 1))?;
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+/// Safe transactional `/import` wrapper supporting `dry_run` via Safe Mode rollback.
+pub fn import_rsc_transactional<B: SystemBackend>(
+    engine: &mut Engine<B>,
+    source: &str,
+    actor: &str,
+    dry_run: bool,
+) -> Result<usize, String> {
+    if dry_run {
+        engine.execute("safe-mode take", actor)?;
+    }
+    let result = import_rsc(engine, source, actor);
+    if dry_run {
+        let _ = engine.execute("/", actor);
+        engine.execute("safe-mode rollback", actor)?;
+    }
+    result
+}
+
+// ---- Parser helpers ----
+
+fn split_statements(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut brace = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut in_quotes = false;
+    let mut escape = false;
+
+    for ch in src.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            cur.push(ch);
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quotes = true;
+                cur.push(ch);
+            }
+            '{' => {
+                brace += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                brace = brace.saturating_sub(1);
+                cur.push(ch);
+            }
+            '(' => {
+                paren += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren = paren.saturating_sub(1);
+                cur.push(ch);
+            }
+            '[' => {
+                bracket += 1;
+                cur.push(ch);
+            }
+            ']' => {
+                bracket = bracket.saturating_sub(1);
+                cur.push(ch);
+            }
+            ';' | '\n' if brace == 0 && paren == 0 && bracket == 0 => {
+                if !cur.trim().is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn split_first_word(s: &str) -> (&str, &str) {
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+        None => (s, ""),
+    }
+}
+
+fn matching_outer_delims(s: &str, open: char, close: char) -> bool {
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    for (idx, ch) in s.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        }
+        if in_quotes {
+            continue;
+        }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 && idx + ch.len_utf8() < s.len() {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
+fn extract_paren_group(s: &str) -> Result<(&str, &str), String> {
+    if !s.starts_with('(') {
+        return Err(format!("expected '(' in '{s}'"));
+    }
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Ok((&s[1..i], s[i + 1..].trim_start()));
+            }
+        }
+    }
+    Err("unterminated '('".into())
+}
+
+fn extract_brace_group(s: &str) -> Result<(&str, &str), String> {
+    if !s.starts_with('{') {
+        return Err(format!("expected '{{' in '{s}'"));
+    }
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    for (i, ch) in s.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        }
+        if in_quotes {
+            continue;
+        }
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Ok((&s[1..i], s[i + 1..].trim_start()));
+            }
+        }
+    }
+    Err("unterminated '{'".into())
+}
+
+fn extract_named_block<'a>(s: &'a str, key: &str) -> Result<&'a str, String> {
+    let pos = s
+        .find(key)
+        .ok_or_else(|| format!("missing '{key}{{...}}' block"))?;
+    let after = s[pos + key.len()..].trim_start();
+    let (body, _) = extract_brace_group(after)?;
+    Ok(body)
+}
+
+fn extract_kv_value<'a>(s: &'a str, key: &str) -> Result<&'a str, String> {
+    let pos = s
+        .find(key)
+        .ok_or_else(|| format!("missing parameter '{key}'"))?;
+    let after = &s[pos + key.len()..];
+    if after.starts_with('{') {
+        let (body, _) = extract_brace_group(after)?;
+        return Ok(&after[..body.len() + 2]);
+    }
+    if after.starts_with('[') {
+        let mut depth = 0usize;
+        for (i, ch) in after.char_indices() {
+            if ch == '[' {
+                depth += 1;
+            } else if ch == ']' {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(&after[..=i]);
+                }
+            }
+        }
+    }
+    let end = after.find(char::is_whitespace).unwrap_or(after.len());
+    Ok(&after[..end])
+}
+
+fn split_binary_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = s.as_bytes();
+    let op_bytes = op.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_quotes = false;
+
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'"' => in_quotes = !in_quotes,
+            b'(' if !in_quotes => paren += 1,
+            b')' if !in_quotes => paren = paren.saturating_sub(1),
+            b'[' if !in_quotes => bracket += 1,
+            b']' if !in_quotes => bracket = bracket.saturating_sub(1),
+            b'{' if !in_quotes => brace += 1,
+            b'}' if !in_quotes => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        if !in_quotes
+            && paren == 0
+            && bracket == 0
+            && brace == 0
+            && i > 0
+            && bytes[i..].starts_with(op_bytes)
+        {
+            // Avoid splitting `!=`, `<=`, `>=` when searching for `=`, `<`, `>`
+            if op == "="
+                && (bytes[i - 1] == b'!'
+                    || bytes[i - 1] == b'<'
+                    || bytes[i - 1] == b'>'
+                    || bytes.get(i + 1) == Some(&b'='))
+            {
+                continue;
+            }
+            if (op == "<" || op == ">") && bytes.get(i + 1) == Some(&b'=') {
+                continue;
+            }
+            // Only treat `.` as string concat when surrounded by spaces or quotes/vars
+            if op == "."
+                && bytes[i - 1].is_ascii_digit()
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+            {
+                continue;
+            }
+            return Some((s[..i].trim(), s[i + op.len()..].trim()));
+        }
+    }
+    None
+}
+
+fn apply_binary_op(op: &str, lhs: ScriptVal, rhs: ScriptVal) -> Result<ScriptVal, String> {
+    match op {
+        "+" => Ok(ScriptVal::Int(lhs.as_i64()? + rhs.as_i64()?)),
+        "-" => Ok(ScriptVal::Int(lhs.as_i64()? - rhs.as_i64()?)),
+        "*" => Ok(ScriptVal::Int(lhs.as_i64()? * rhs.as_i64()?)),
+        "/" => {
+            let d = rhs.as_i64()?;
+            if d == 0 {
+                return Err("division by zero".into());
+            }
+            Ok(ScriptVal::Int(lhs.as_i64()? / d))
+        }
+        "%" => {
+            let d = rhs.as_i64()?;
+            if d == 0 {
+                return Err("modulo by zero".into());
+            }
+            Ok(ScriptVal::Int(lhs.as_i64()? % d))
+        }
+        "." => Ok(ScriptVal::Str(format!("{}{}", lhs.as_str(), rhs.as_str()))),
+        "=" => Ok(ScriptVal::Bool(lhs.as_str() == rhs.as_str())),
+        "!=" => Ok(ScriptVal::Bool(lhs.as_str() != rhs.as_str())),
+        "<" => Ok(ScriptVal::Bool(lhs.as_i64()? < rhs.as_i64()?)),
+        "<=" => Ok(ScriptVal::Bool(lhs.as_i64()? <= rhs.as_i64()?)),
+        ">" => Ok(ScriptVal::Bool(lhs.as_i64()? > rhs.as_i64()?)),
+        ">=" => Ok(ScriptVal::Bool(lhs.as_i64()? >= rhs.as_i64()?)),
+        "&&" => Ok(ScriptVal::Bool(lhs.is_truthy() && rhs.is_truthy())),
+        "||" => Ok(ScriptVal::Bool(lhs.is_truthy() || rhs.is_truthy())),
+        _ => Err(format!("unsupported operator '{op}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openros_sys::MockBackend;
+
+    #[test]
+    fn evaluates_loops_conditionals_on_error_and_command_substitution() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/system identity set name=core-rtr", "admin")
+            .unwrap();
+        engine
+            .execute(
+                "/ip address add interface=ether1 address=192.168.88.1/24",
+                "admin",
+            )
+            .unwrap();
+
+        let mut vm = ScriptVm::new();
+        let script = r#"
+            :local total 0
+            :for i from=1 to=4 do={ :set total ($total + $i) }
+            :put $total
+            :put [/system identity get name]
+            :local ids [/ip address find interface=ether1]
+            :foreach id in=$ids do={ :put ("found=" . $id) }
+            :do { :error "boom" } on-error={ :put "recovered" }
+        "#;
+        let out = vm.eval(script, &mut engine, "admin").unwrap();
+        assert_eq!(out, vec!["10", "core-rtr", "found=*1", "recovered"]);
+    }
+
+    #[test]
+    fn runs_dhcp_lease_hook_and_export_import_roundtrip() {
+        let mut engine1 = Engine::new(MockBackend::new());
+        engine1
+            .execute("/system identity set name=exported-gw", "admin")
+            .unwrap();
+        engine1
+            .execute(
+                "/ip address add interface=ether1 address=10.20.0.1/24",
+                "admin",
+            )
+            .unwrap();
+        let exported = engine1.export_all();
+
+        let mut engine2 = Engine::new(MockBackend::new());
+        // Dry-run must validate without mutating engine2
+        let count = import_rsc_transactional(&mut engine2, &exported, "admin", true).unwrap();
+        assert!(count >= 2);
+        assert_eq!(engine2.identity(), "OpenROS-Rust");
+        assert!(engine2.backend().list_addresses().is_empty());
+
+        // Real import produces identical state
+        import_rsc_transactional(&mut engine2, &exported, "admin", false).unwrap();
+        assert_eq!(engine2.identity(), "exported-gw");
+        assert_eq!(engine2.backend().list_addresses().len(), 1);
+
+        // DHCP lease hook
+        let mut vm = ScriptVm::new();
+        let hook_out = vm
+            .run_hook(
+                &HookEvent::DhcpLease {
+                    ip: "10.20.0.50".into(),
+                    mac: "02:00:00:00:00:50".into(),
+                    server: "lan".into(),
+                    bound: true,
+                },
+                ":if ($leaseBound = 1) do={ :put (\"lease:\" . $leaseActIP) }",
+                &mut engine2,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(hook_out, vec!["lease:10.20.0.50"]);
+    }
+}

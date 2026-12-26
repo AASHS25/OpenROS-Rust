@@ -1,4 +1,6 @@
-//! Typed RouterOS-compatible data model and menu registry.
+//! Typed RouterOS-compatible data model, menu registry, and 7.24.8 schema loader.
+
+pub mod schema;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -178,6 +180,20 @@ pub const MENUS: &[MenuSpec] = &[
         columns: &["name", "interval", "on-event", "disabled", "comment"],
         verbs: &["print", "add", "remove", "enable", "disable", "export"],
         description: "Scheduled task runner",
+    },
+    MenuSpec {
+        path: "system/script",
+        singleton: false,
+        columns: &["name", "source", "run-count", "comment"],
+        verbs: &["print", "add", "remove", "run", "export"],
+        description: "RouterOS automation scripts",
+    },
+    MenuSpec {
+        path: "system/backup",
+        singleton: true,
+        columns: &["name"],
+        verbs: &["save", "load", "verify"],
+        description: "Encrypted binary router configuration backups",
     },
     MenuSpec {
         path: "routing/bgp/connection",

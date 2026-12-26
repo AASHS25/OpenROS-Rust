@@ -11,6 +11,8 @@ members = [
     "crates/openros-vpn",
     "crates/openros-qos",
     "crates/openros-ebpf",
+    "crates/openros-script",
+    "crates/openros-backup",
     "crates/openros-engine",
     "crates/openros-proto-rosapi",
     "crates/openros-proto-rest",

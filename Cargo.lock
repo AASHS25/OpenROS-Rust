@@ -512,6 +512,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "openros-backup"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "cbc",
+ "hmac",
+ "openros-sys",
+ "pbkdf2",
+ "serde_json",
+ "sha2",
+ "subtle",
+]
+
+[[package]]
 name = "openros-cli"
 version = "0.1.0"
 dependencies = [
@@ -555,6 +569,10 @@ dependencies = [
 [[package]]
 name = "openros-model"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "openros-proto-rest"
@@ -615,6 +633,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "openros-script"
+version = "0.1.0"
+dependencies = [
+ "openros-engine",
+ "openros-sys",
+]
+
+[[package]]
 name = "openros-store"
 version = "0.1.0"
 dependencies = [
@@ -651,6 +677,7 @@ name = "openrosd"
 version = "0.1.0"
 dependencies = [
  "openros-auth",
+ "openros-backup",
  "openros-cli",
  "openros-daemons",
  "openros-engine",
@@ -658,6 +685,7 @@ dependencies = [
  "openros-proto-rest",
  "openros-proto-rosapi",
  "openros-proto-winbox",
+ "openros-script",
  "openros-store",
  "openros-sys",
  "tokio",

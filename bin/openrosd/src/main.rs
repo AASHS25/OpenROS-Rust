@@ -392,6 +392,153 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "script" => {
+            let source = args[1..].join(" ");
+            if source.trim().is_empty() {
+                eprintln!("usage: openrosd script <routeros-script-source>");
+                return ExitCode::FAILURE;
+            }
+            let mut engine = match make_engine(config_path, force_mock) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut vm = openros_script::ScriptVm::new();
+            match vm.eval(&source, &mut engine, "admin") {
+                Ok(lines) => {
+                    for l in lines {
+                        println!("{l}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("script error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "import" => {
+            let mut file_path = None;
+            let mut dry_run = false;
+            for a in &args[1..] {
+                if a == "--dry-run" {
+                    dry_run = true;
+                } else if file_path.is_none() {
+                    file_path = Some(a.clone());
+                }
+            }
+            let Some(path) = file_path else {
+                eprintln!("usage: openrosd import <file.rsc> [--dry-run]");
+                return ExitCode::FAILURE;
+            };
+            let source = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("failed to read '{path}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut engine = match make_engine(config_path, force_mock) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match openros_script::import_rsc_transactional(&mut engine, &source, "admin", dry_run) {
+                Ok(n) => {
+                    println!(
+                        "{} {n} configuration statements from {path}",
+                        if dry_run {
+                            "Validated (dry-run)"
+                        } else {
+                            "Imported"
+                        }
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("import error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "backup" => {
+            let action = args.get(1).map(String::as_str).unwrap_or("");
+            let file = args.get(2).map(String::as_str).unwrap_or("");
+            let mut passphrase = String::new();
+            let mut i = 3;
+            while i < args.len() {
+                if args[i] == "--passphrase" && i + 1 < args.len() {
+                    passphrase = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if file.is_empty() || passphrase.is_empty() {
+                eprintln!("usage: openrosd backup <save|verify|load> <file> --passphrase <pw>");
+                return ExitCode::FAILURE;
+            }
+            let path = std::path::Path::new(file);
+            match action {
+                "save" => {
+                    let engine = match make_engine(config_path, force_mock) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            eprintln!("startup error: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if let Err(e) = openros_backup::save_backup(
+                        path,
+                        &engine.backend().snapshot(),
+                        passphrase.as_bytes(),
+                        openros_backup::BackupMode::PortablePassphrase,
+                    ) {
+                        eprintln!("backup save error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    println!("Backup saved to {file}");
+                    ExitCode::SUCCESS
+                }
+                "verify" => match openros_backup::verify_backup(path, passphrase.as_bytes()) {
+                    Ok(meta) => {
+                        println!(
+                            "Backup OK: identity={}, mode={:?}, bytes={}",
+                            meta.identity, meta.mode, meta.payload_bytes
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("backup verify error: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                "load" => match openros_backup::load_backup(path, passphrase.as_bytes()) {
+                    Ok(snap) => {
+                        if let Some(cfg) = config_path
+                            && let Err(e) = ConfigStore::new(cfg).save(&snap)
+                        {
+                            eprintln!("failed to persist restored backup: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                        println!("Backup loaded (identity={})", snap.identity);
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("backup load error: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                _ => {
+                    eprintln!("usage: openrosd backup <save|verify|load> <file> --passphrase <pw>");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "version" | "--version" | "-V" => {
             println!(
                 "openrosd {} (target: Linux 7.3 LTS)",
@@ -417,6 +564,11 @@ fn main() -> ExitCode {
             eprintln!("  openrosd [--config <path>] [--mock] dns-proxy [--listen 127.0.0.1:5353]");
             eprintln!(
                 "  openrosd [--config <path>] [--mock] mndp [--listen 127.0.0.1:5678] [--interface ether1]"
+            );
+            eprintln!("  openrosd [--config <path>] [--mock] script <routeros-script>");
+            eprintln!("  openrosd [--config <path>] [--mock] import <file.rsc> [--dry-run]");
+            eprintln!(
+                "  openrosd [--config <path>] [--mock] backup <save|verify|load> <file> --passphrase <pw>"
             );
             eprintln!("  openrosd version");
             ExitCode::FAILURE
