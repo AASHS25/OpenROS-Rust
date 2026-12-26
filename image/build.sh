@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OpenROS-Rust hybrid BIOS/UEFI ISO image builder
-# Targets: Linux 7.3 LTS + static musl openrosd + BusyBox initramfs + SquashFS/OverlayFS (< 120 MB ISO).
-# Run on a Linux x86_64 host (or WSL2) as root.
+# Targets: Linux 7.3 LTS (or custom KERNEL_VERSION) + static musl openrosd + BusyBox initramfs + SquashFS/OverlayFS.
+# Run on a Linux x86_64 host (Ubuntu/Debian/WSL2) as root.
 
 set -euo pipefail
 
@@ -9,7 +9,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 
 KERNEL_VERSION="${KERNEL_VERSION:-7.3.1}"
-KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz"
+KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
+KERNEL_URL="${KERNEL_URL:-https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/linux-${KERNEL_VERSION}.tar.xz}"
 CACHE="${OPENROS_RUST_CACHE:-$HOME/.cache/openros-rust}"
 OUT="${ROOT}/build"
 NPROC="${NPROC:-$(nproc 2>/dev/null || echo 4)}"
@@ -21,7 +22,20 @@ die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = "Linux" ] || die "image/build.sh must be run on Linux (or WSL2)."
 
+missing=()
+for cmd in cargo rustup curl tar make gcc flex bison bc xz cpio mksquashfs xorriso busybox; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+done
+if [ "${#missing[@]}" -gt 0 ]; then
+    die "Missing host tools: ${missing[*]}. On Ubuntu/Debian run: sudo apt-get update && sudo apt-get install -y build-essential bc bison flex libelf-dev libssl-dev musl-tools busybox-static squashfs-tools xorriso isolinux syslinux-common grub-efi-amd64-bin mtools dosfstools curl xz-utils cpio"
+fi
+
 mkdir -p "$CACHE" "$OUT"
+
+if ! rustup target list --installed | grep -qx "$RUST_TARGET"; then
+    log "Adding Rust target ${RUST_TARGET}..."
+    rustup target add "$RUST_TARGET"
+fi
 
 log "Building static musl openrosd for ${RUST_TARGET}..."
 (cd "$ROOT" && cargo build --release --target "$RUST_TARGET" -p openrosd)
@@ -29,10 +43,11 @@ BIN="$ROOT/target/${RUST_TARGET}/release/openrosd"
 [ -x "$BIN" ] || die "Expected binary not found at $BIN"
 strip "$BIN" 2>/dev/null || true
 
-log "Fetching Linux ${KERNEL_VERSION} (7.3 LTS)..."
+log "Fetching Linux ${KERNEL_VERSION} from ${KERNEL_URL}..."
 TARBALL="$CACHE/linux-${KERNEL_VERSION}.tar.xz"
 if [ ! -f "$TARBALL" ]; then
-    curl -fL "$KERNEL_URL" -o "$TARBALL"
+    curl -fL "$KERNEL_URL" -o "$TARBALL" \
+        || die "Failed to download ${KERNEL_URL}. Override with e.g. KERNEL_VERSION=6.12.22 sudo -E bash image/build.sh"
 fi
 
 KSRC="$CACHE/linux-${KERNEL_VERSION}"
@@ -56,9 +71,7 @@ ROOTFS_DIR="$(mktemp -d)"
 ISO_DIR="$(mktemp -d)"
 trap 'rm -rf "$INITRD_DIR" "$ROOTFS_DIR" "$ISO_DIR"' EXIT
 
-BUSYBOX="$(command -v busybox || true)"
-[ -n "$BUSYBOX" ] || die "busybox not found (install busybox-static)"
-
+BUSYBOX="$(command -v busybox)"
 mkdir -p "$INITRD_DIR"/{bin,sbin,proc,sys,dev,mnt,run}
 cp "$BUSYBOX" "$INITRD_DIR/bin/busybox"
 chmod +x "$INITRD_DIR/bin/busybox"
@@ -93,28 +106,38 @@ cp "$OUT/initramfs.cpio.xz" "$ISO_DIR/boot/initramfs.cpio.xz"
 cp "$OUT/system.sqfs" "$ISO_DIR/boot/system.sqfs"
 cp "$HERE/isolinux.cfg" "$ISO_DIR/boot/isolinux/isolinux.cfg"
 
-# BIOS ISOLINUX files (if installed on build host)
-for f in /usr/lib/ISOLINUX/isolinux.bin /usr/lib/syslinux/modules/bios/ldlinux.c32; do
-    [ -f "$f" ] && cp "$f" "$ISO_DIR/boot/isolinux/"
-done
+ISOLINUX_BIN="/usr/lib/ISOLINUX/isolinux.bin"
+LDLINUX_C32="/usr/lib/syslinux/modules/bios/ldlinux.c32"
+[ -f "$ISOLINUX_BIN" ] || die "Missing $ISOLINUX_BIN (install isolinux)"
+[ -f "$LDLINUX_C32" ] || die "Missing $LDLINUX_C32 (install syslinux-common)"
+cp "$ISOLINUX_BIN" "$LDLINUX_C32" "$ISO_DIR/boot/isolinux/"
 
-# UEFI GRUB standalone EFI image (if grub-mkstandalone is installed)
-if command -v grub-mkstandalone >/dev/null 2>&1; then
+XORRISO_EFI_ARGS=()
+if command -v grub-mkstandalone >/dev/null 2>&1 && command -v mkfs.vfat >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1; then
     grub-mkstandalone -O x86_64-efi -o "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" \
         "boot/grub/grub.cfg=$HERE/grub.cfg"
+    truncate -s 4M "$ISO_DIR/boot/efiboot.img"
+    mkfs.vfat -F 12 -n OPENROSEFI "$ISO_DIR/boot/efiboot.img" >/dev/null
+    mmd -i "$ISO_DIR/boot/efiboot.img" ::/EFI ::/EFI/BOOT
+    mcopy -i "$ISO_DIR/boot/efiboot.img" "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+    XORRISO_EFI_ARGS=(-eltorito-alt-boot -e boot/efiboot.img -no-emul-boot -isohybrid-gpt-basdat)
 fi
 
-if command -v xorriso >/dev/null 2>&1 && [ -f "$ISO_DIR/boot/isolinux/isolinux.bin" ]; then
-    xorriso -as mkisofs \
-        -o "$OUT/$ISO_NAME" \
-        -b boot/isolinux/isolinux.bin \
-        -c boot/isolinux/boot.cat \
-        -no-emul-boot -boot-load-size 4 -boot-info-table \
-        -R -J -V "OPENROS-RUST" \
-        "$ISO_DIR"
-    (cd "$OUT" && sha256sum "$ISO_NAME" > SHA256SUMS)
-    ISO_MB="$(du -m "$OUT/$ISO_NAME" | awk '{print $1}')"
-    log "ISO built: $OUT/$ISO_NAME (${ISO_MB} MiB)"
-else
-    log "xorriso/isolinux not present; kernel, initramfs, and system.sqfs ready in $OUT/"
-fi
+ISOHDPFX="/usr/lib/ISOLINUX/isohdpfx.bin"
+XORRISO_MBR_ARGS=()
+[ -f "$ISOHDPFX" ] && XORRISO_MBR_ARGS=(-isohybrid-mbr "$ISOHDPFX")
+
+xorriso -as mkisofs \
+    -o "$OUT/$ISO_NAME" \
+    "${XORRISO_MBR_ARGS[@]}" \
+    -b boot/isolinux/isolinux.bin \
+    -c boot/isolinux/boot.cat \
+    -no-emul-boot -boot-load-size 4 -boot-info-table \
+    "${XORRISO_EFI_ARGS[@]}" \
+    -R -J -V "OPENROS-RUST" \
+    "$ISO_DIR"
+
+(cd "$OUT" && sha256sum "$ISO_NAME" > SHA256SUMS)
+ISO_MB="$(du -m "$OUT/$ISO_NAME" | awk '{print $1}')"
+log "ISO built: $OUT/$ISO_NAME (${ISO_MB} MiB)"
+ls -lh "$OUT/$ISO_NAME" "$OUT/SHA256SUMS"
