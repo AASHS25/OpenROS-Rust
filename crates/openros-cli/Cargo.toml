@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 openros-engine = { path = "../openros-engine" }
+openros-model = { path = "../openros-model" }
 openros-sys = { path = "../openros-sys" }
+rustyline = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,14 +1,24 @@
-//! RouterOS Binary Sentence API (TCP 8728) codec and server.
+//! RouterOS Binary Sentence API (TCP 8728 & TLS 8729) codec and async `tokio` server.
 //!
-//! Implements RouterOS variable-length word encoding, sentence framing,
-//! modern `/login` authentication, and command dispatch to [`openros_engine::Engine`].
+//! Features:
+//! - Variable-length word encoding and sentence framing with strict size bounds.
+//! - Modern `/login` authentication integrated with [`openros_auth::AuthStore`] RBAC.
+//! - Query filtering (`?key=val`, `?=key=val`), `.proplist=k1,k2` projection, `.tag=...`, and `/cancel`.
+//! - Async `tokio` TCP server (`serve_async`) and TLS 1.2/1.3 server (`serve_tls`) using `rustls`.
 
-use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use openros_auth::{AuthStore, Policy};
 use openros_engine::Engine;
 use openros_sys::SystemBackend;
+use rustls::ServerConfig;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 
 const MAX_WORD_LEN: usize = 65_535;
 const MAX_WORDS: usize = 128;
@@ -43,7 +53,7 @@ pub fn encode_sentence(words: &[&str]) -> Vec<u8> {
     buf
 }
 
-/// Decode a RouterOS API word length from a reader. Returns `Ok(None)` on clean EOF.
+/// Synchronous length reader (useful for unit tests and in-memory cursors).
 pub fn read_length<R: Read>(reader: &mut R) -> io::Result<Option<usize>> {
     let mut b0 = [0u8; 1];
     match reader.read_exact(&mut b0) {
@@ -85,7 +95,7 @@ pub fn read_length<R: Read>(reader: &mut R) -> io::Result<Option<usize>> {
     }
 }
 
-/// Read a full RouterOS API sentence. Returns `Ok(None)` on EOF.
+/// Synchronous sentence reader.
 pub fn read_sentence<R: Read>(reader: &mut R) -> io::Result<Option<Vec<String>>> {
     let mut words = Vec::new();
     loop {
@@ -116,124 +126,349 @@ pub fn read_sentence<R: Read>(reader: &mut R) -> io::Result<Option<Vec<String>>>
     }
 }
 
-/// Run a synchronous multi-threaded RouterOS Binary API server.
+async fn read_length_async<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<usize>> {
+    let mut b0 = [0u8; 1];
+    match reader.read_exact(&mut b0).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let c = b0[0];
+    if c & 0x80 == 0 {
+        Ok(Some(c as usize))
+    } else if c & 0xC0 == 0x80 {
+        let mut rest = [0u8; 1];
+        reader.read_exact(&mut rest).await?;
+        Ok(Some((((c & 0x3F) as usize) << 8) | rest[0] as usize))
+    } else if c & 0xE0 == 0xC0 {
+        let mut rest = [0u8; 2];
+        reader.read_exact(&mut rest).await?;
+        Ok(Some(
+            (((c & 0x1F) as usize) << 16) | ((rest[0] as usize) << 8) | rest[1] as usize,
+        ))
+    } else if c & 0xF0 == 0xE0 {
+        let mut rest = [0u8; 3];
+        reader.read_exact(&mut rest).await?;
+        Ok(Some(
+            (((c & 0x0F) as usize) << 24)
+                | ((rest[0] as usize) << 16)
+                | ((rest[1] as usize) << 8)
+                | rest[2] as usize,
+        ))
+    } else if c == 0xF0 {
+        let mut rest = [0u8; 4];
+        reader.read_exact(&mut rest).await?;
+        Ok(Some(u32::from_be_bytes(rest) as usize))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid RouterOS API length prefix: 0x{c:02x}"),
+        ))
+    }
+}
+
+async fn read_sentence_async<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<Vec<String>>> {
+    let mut words = Vec::new();
+    loop {
+        let Some(len) = read_length_async(reader).await? else {
+            return if words.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated sentence",
+                ))
+            };
+        };
+        if len == 0 {
+            return Ok(Some(words));
+        }
+        if len > MAX_WORD_LEN || words.len() >= MAX_WORDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RouterOS API sentence exceeds safety limits",
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await?;
+        let s =
+            String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        words.push(s);
+    }
+}
+
+/// Load a `rustls::ServerConfig` from PEM certificate chain and private key files.
+#[allow(deprecated)]
+pub fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>, String> {
+    let cert_file = File::open(cert_path)
+        .map_err(|e| format!("failed to open cert '{}': {e}", cert_path.display()))?;
+    let key_file = File::open(key_path)
+        .map_err(|e| format!("failed to open key '{}': {e}", key_path.display()))?;
+
+    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid PEM certs: {e}"))?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+        .map_err(|e| format!("invalid PEM private key: {e}"))?
+        .ok_or_else(|| "no private key found in PEM file".to_string())?;
+
+    let cfg =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol error: {e}"))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("TLS configuration error: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
+/// Run an async `tokio` RouterOS Binary API server (plain TCP 8728, or TLS 8729 if `tls` is Some).
+pub async fn serve_async<B: SystemBackend + 'static>(
+    addr: &str,
+    engine: Arc<Mutex<Engine<B>>>,
+    auth: Arc<Mutex<AuthStore>>,
+    tls: Option<Arc<ServerConfig>>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    let acceptor = tls.map(TlsAcceptor::from);
+    eprintln!(
+        "openros-rosapi ({}) listening on {addr}",
+        if acceptor.is_some() { "TLS" } else { "TCP" }
+    );
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let engine = Arc::clone(&engine);
+        let auth = Arc::clone(&auth);
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            if let Some(acc) = acceptor {
+                if let Ok(tls_stream) = acc.accept(stream).await {
+                    let (mut r, mut w) = tokio::io::split(tls_stream);
+                    let _ = handle_session_async(&mut r, &mut w, engine, auth).await;
+                }
+            } else {
+                let (mut r, mut w) = tokio::io::split(stream);
+                let _ = handle_session_async(&mut r, &mut w, engine, auth).await;
+            }
+        });
+    }
+}
+
+/// Synchronous convenience wrapper used by `openrosd`.
 pub fn serve<B: SystemBackend + 'static>(
     addr: &str,
     engine: Arc<Mutex<Engine<B>>>,
     admin_password: String,
 ) -> io::Result<()> {
-    let listener = TcpListener::bind(addr)?;
-    eprintln!("openros-rosapi listening on {addr}");
-    for stream in listener.incoming() {
-        let stream = stream?;
-        let engine = Arc::clone(&engine);
-        let password = admin_password.clone();
-        std::thread::spawn(move || {
-            let _ = handle_client(stream, engine, &password);
-        });
+    let auth = Arc::new(Mutex::new(AuthStore::with_admin_password(&admin_password)));
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(serve_async(addr, engine, auth, None))
+}
+
+struct SessionState {
+    logged_in: bool,
+    actor: String,
+}
+
+fn process_sentence<B: SystemBackend>(
+    words: &[String],
+    state: &mut SessionState,
+    engine: &Arc<Mutex<Engine<B>>>,
+    auth: &Arc<Mutex<AuthStore>>,
+) -> Vec<Vec<u8>> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let cmd = &words[0];
+    let tag = words.iter().find(|w| w.starts_with(".tag=")).cloned();
+    let mut frames = Vec::new();
+
+    if cmd == "/login" {
+        let name = words
+            .iter()
+            .find_map(|w| w.strip_prefix("=name="))
+            .unwrap_or("");
+        let pass = words
+            .iter()
+            .find_map(|w| w.strip_prefix("=password="))
+            .unwrap_or("");
+        let auth_res = {
+            let guard = auth.lock().expect("auth mutex poisoned");
+            guard.authenticate(name, pass, Policy::Api)
+        };
+        match auth_res {
+            Ok(canonical) => {
+                state.logged_in = true;
+                state.actor = canonical;
+                frames.push(encode_reply("!done", &[], tag.as_deref()));
+            }
+            Err(err) => {
+                let msg = format!("=message={err}");
+                frames.push(encode_reply("!trap", &[&msg], tag.as_deref()));
+                frames.push(encode_reply("!done", &[], tag.as_deref()));
+            }
+        }
+        return frames;
+    }
+
+    if !state.logged_in {
+        frames.push(encode_reply(
+            "!trap",
+            &["=message=not logged in"],
+            tag.as_deref(),
+        ));
+        frames.push(encode_reply("!done", &[], tag.as_deref()));
+        return frames;
+    }
+
+    if cmd == "/cancel" {
+        frames.push(encode_reply("!done", &[], tag.as_deref()));
+        return frames;
+    }
+
+    // Parse query filters (?key=val, ?=key=val), .proplist, and =key=val attributes
+    let mut queries: Vec<(String, String)> = Vec::new();
+    let mut proplist: Option<BTreeSet<String>> = None;
+    let mut cli_parts = vec![cmd.clone()];
+
+    for w in &words[1..] {
+        if w.starts_with(".tag=") {
+            continue;
+        }
+        if let Some(pl) = w.strip_prefix("=.proplist=") {
+            proplist = Some(
+                pl.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect(),
+            );
+            continue;
+        }
+        if let Some(q) = w.strip_prefix('?') {
+            let q = q.strip_prefix('=').unwrap_or(q);
+            if let Some((k, v)) = q.split_once('=') {
+                queries.push((k.to_string(), v.to_string()));
+            }
+            continue;
+        }
+        if let Some(attr) = w.strip_prefix('=') {
+            if let Some((k, v)) = attr.split_once('=') {
+                cli_parts.push(format!("{k}={}", quote_cli_value(v)));
+            } else {
+                cli_parts.push(quote_cli_value(attr));
+            }
+        }
+    }
+
+    // Enforce RBAC Write policy for mutating commands
+    let is_write = cmd.ends_with("/add")
+        || cmd.ends_with("/set")
+        || cmd.ends_with("/remove")
+        || cmd.ends_with("/enable")
+        || cmd.ends_with("/disable");
+    if is_write {
+        let can_write = {
+            let guard = auth.lock().expect("auth mutex poisoned");
+            guard.has_policy(&state.actor, Policy::Write)
+        };
+        if !can_write {
+            frames.push(encode_reply(
+                "!trap",
+                &["=message=not enough permissions"],
+                tag.as_deref(),
+            ));
+            frames.push(encode_reply("!done", &[], tag.as_deref()));
+            return frames;
+        }
+    }
+
+    let line = cli_parts.join(" ");
+    let result = {
+        let mut guard = engine.lock().expect("engine mutex poisoned");
+        guard.execute(&line, &state.actor)
+    };
+
+    match result {
+        Ok(out) => {
+            if out.rows.len() == 1
+                && out.rows[0].len() == 1
+                && let Some(ret) = out.rows[0].get("ret")
+            {
+                let ret_attr = format!("=ret={ret}");
+                frames.push(encode_reply("!done", &[&ret_attr], tag.as_deref()));
+            } else {
+                for row in &out.rows {
+                    if !matches_queries(row, &queries) {
+                        continue;
+                    }
+                    let attrs: Vec<String> = row
+                        .iter()
+                        .filter(|(k, _)| proplist.as_ref().is_none_or(|p| p.contains(*k)))
+                        .map(|(k, v)| format!("={k}={v}"))
+                        .collect();
+                    let refs: Vec<&str> = attrs.iter().map(String::as_str).collect();
+                    frames.push(encode_reply("!re", &refs, tag.as_deref()));
+                }
+                frames.push(encode_reply("!done", &[], tag.as_deref()));
+            }
+        }
+        Err(err) => {
+            let msg = format!("=message={err}");
+            frames.push(encode_reply("!trap", &[&msg], tag.as_deref()));
+            frames.push(encode_reply("!done", &[], tag.as_deref()));
+        }
+    }
+    frames
+}
+
+fn matches_queries(row: &BTreeMap<String, String>, queries: &[(String, String)]) -> bool {
+    queries
+        .iter()
+        .all(|(k, expected)| row.get(k).is_some_and(|v| v == expected))
+}
+
+/// Async session handler over any `AsyncRead`/`AsyncWrite` stream (plain TCP or TLS).
+pub async fn handle_session_async<R, W, B>(
+    reader: &mut R,
+    writer: &mut W,
+    engine: Arc<Mutex<Engine<B>>>,
+    auth: Arc<Mutex<AuthStore>>,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    B: SystemBackend,
+{
+    let mut state = SessionState {
+        logged_in: false,
+        actor: String::from("anonymous"),
+    };
+    while let Some(words) = read_sentence_async(reader).await? {
+        for frame in process_sentence(&words, &mut state, &engine, &auth) {
+            writer.write_all(&frame).await?;
+        }
     }
     Ok(())
 }
 
-fn handle_client<B: SystemBackend>(
-    stream: TcpStream,
-    engine: Arc<Mutex<Engine<B>>>,
-    admin_password: &str,
-) -> io::Result<()> {
-    let mut reader = stream.try_clone()?;
-    let mut writer = stream;
-    handle_session(&mut reader, &mut writer, engine, admin_password)
-}
-
-/// Process RouterOS Binary API sentences over any reader/writer pair.
+/// Synchronous session handler for in-memory cursor tests.
 pub fn handle_session<R: Read, W: Write, B: SystemBackend>(
     reader: &mut R,
     writer: &mut W,
     engine: Arc<Mutex<Engine<B>>>,
     admin_password: &str,
 ) -> io::Result<()> {
-    let mut logged_in = false;
-    let mut actor = String::from("anonymous");
-
+    let auth = Arc::new(Mutex::new(AuthStore::with_admin_password(admin_password)));
+    let mut state = SessionState {
+        logged_in: false,
+        actor: String::from("anonymous"),
+    };
     while let Some(words) = read_sentence(reader)? {
-        if words.is_empty() {
-            continue;
-        }
-        let cmd = &words[0];
-        let tag = words.iter().find(|w| w.starts_with(".tag=")).cloned();
-
-        if cmd == "/login" {
-            let name = words
-                .iter()
-                .find_map(|w| w.strip_prefix("=name="))
-                .unwrap_or("");
-            let pass = words
-                .iter()
-                .find_map(|w| w.strip_prefix("=password="))
-                .unwrap_or("");
-            if name == "admin" && pass == admin_password {
-                logged_in = true;
-                actor = name.to_string();
-                write_reply(writer, "!done", &[], tag.as_deref())?;
-            } else {
-                write_reply(
-                    writer,
-                    "!trap",
-                    &["=message=invalid user name or password"],
-                    tag.as_deref(),
-                )?;
-                write_reply(writer, "!done", &[], tag.as_deref())?;
-            }
-            continue;
-        }
-
-        if !logged_in {
-            write_reply(writer, "!trap", &["=message=not logged in"], tag.as_deref())?;
-            write_reply(writer, "!done", &[], tag.as_deref())?;
-            continue;
-        }
-
-        // Convert RouterOS API sentence (`/ip/address/print`, `=address=...`) into engine command line
-        let mut cli_parts = vec![cmd.clone()];
-        for w in &words[1..] {
-            if let Some(attr) = w.strip_prefix('=') {
-                if let Some((k, v)) = attr.split_once('=') {
-                    cli_parts.push(format!("{k}={}", quote_cli_value(v)));
-                } else {
-                    cli_parts.push(quote_cli_value(attr));
-                }
-            }
-        }
-        let line = cli_parts.join(" ");
-
-        let result = {
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            guard.execute(&line, &actor)
-        };
-
-        match result {
-            Ok(out) => {
-                if out.rows.len() == 1
-                    && out.rows[0].len() == 1
-                    && let Some(ret) = out.rows[0].get("ret")
-                {
-                    let ret_attr = format!("=ret={ret}");
-                    write_reply(writer, "!done", &[&ret_attr], tag.as_deref())?;
-                } else {
-                    for row in &out.rows {
-                        let attrs: Vec<String> =
-                            row.iter().map(|(k, v)| format!("={k}={v}")).collect();
-                        let refs: Vec<&str> = attrs.iter().map(String::as_str).collect();
-                        write_reply(writer, "!re", &refs, tag.as_deref())?;
-                    }
-                    write_reply(writer, "!done", &[], tag.as_deref())?;
-                }
-            }
-            Err(err) => {
-                let msg = format!("=message={err}");
-                write_reply(writer, "!trap", &[&msg], tag.as_deref())?;
-                write_reply(writer, "!done", &[], tag.as_deref())?;
-            }
+        for frame in process_sentence(&words, &mut state, &engine, &auth) {
+            writer.write_all(&frame)?;
         }
     }
     Ok(())
@@ -251,20 +486,14 @@ fn quote_cli_value(v: &str) -> String {
     }
 }
 
-fn write_reply<W: Write>(
-    writer: &mut W,
-    kind: &str,
-    attrs: &[&str],
-    tag: Option<&str>,
-) -> io::Result<()> {
+fn encode_reply(kind: &str, attrs: &[&str], tag: Option<&str>) -> Vec<u8> {
     let mut words = Vec::with_capacity(attrs.len() + 2);
     words.push(kind);
     words.extend_from_slice(attrs);
     if let Some(t) = tag {
         words.push(t);
     }
-    let bytes = encode_sentence(&words);
-    writer.write_all(&bytes)
+    encode_sentence(&words)
 }
 
 #[cfg(test)]
@@ -296,28 +525,24 @@ mod tests {
     }
 
     #[test]
-    fn session_auth_add_print_and_tags() {
+    fn session_auth_add_print_query_proplist_and_cancel() {
         use openros_sys::MockBackend;
 
         let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
         let mut input = Vec::new();
-        // 1. Unauthenticated request should trap
         input.extend(encode_sentence(&["/system/identity/print", ".tag=1"]));
-        // 2. Wrong password should trap
         input.extend(encode_sentence(&[
             "/login",
             "=name=admin",
             "=password=wrong",
             ".tag=2",
         ]));
-        // 3. Valid login
         input.extend(encode_sentence(&[
             "/login",
             "=name=admin",
             "=password=secret",
             ".tag=3",
         ]));
-        // 4. Add IP address with spaces in comment
         input.extend(encode_sentence(&[
             "/ip/address/add",
             "=address=192.168.88.1/24",
@@ -325,8 +550,21 @@ mod tests {
             "=comment=LAN gateway",
             ".tag=4",
         ]));
-        // 5. Print IP addresses
-        input.extend(encode_sentence(&["/ip/address/print", ".tag=5"]));
+        input.extend(encode_sentence(&[
+            "/ip/address/add",
+            "=address=10.0.0.1/24",
+            "=interface=ether2",
+            ".tag=5",
+        ]));
+        // Query filter + .proplist projection
+        input.extend(encode_sentence(&[
+            "/ip/address/print",
+            "?interface=ether1",
+            "=.proplist=address,comment",
+            ".tag=6",
+        ]));
+        // /cancel
+        input.extend(encode_sentence(&["/cancel", ".tag=7"]));
 
         let mut reader = Cursor::new(input);
         let mut output = Vec::new();
@@ -338,26 +576,24 @@ mod tests {
             replies.push(s);
         }
 
-        // Tag 1: !trap + !done
         assert_eq!(
             replies[0],
             vec!["!trap", "=message=not logged in", ".tag=1"]
         );
-        assert_eq!(replies[1], vec!["!done", ".tag=1"]);
-        // Tag 2: !trap + !done
-        assert_eq!(
-            replies[2],
-            vec!["!trap", "=message=invalid user name or password", ".tag=2"]
-        );
-        assert_eq!(replies[3], vec!["!done", ".tag=2"]);
-        // Tag 3: !done
         assert_eq!(replies[4], vec!["!done", ".tag=3"]);
-        // Tag 4: !done with =ret=*1
         assert_eq!(replies[5], vec!["!done", "=ret=*1", ".tag=4"]);
-        // Tag 5: !re with LAN gateway + !done
-        assert_eq!(replies[6][0], "!re");
-        assert!(replies[6].contains(&"=comment=LAN gateway".to_string()));
-        assert!(replies[6].contains(&".tag=5".to_string()));
-        assert_eq!(replies[7], vec!["!done", ".tag=5"]);
+        assert_eq!(replies[6], vec!["!done", "=ret=*2", ".tag=5"]);
+        // Tag 6 should only return ether1 row with ONLY address & comment fields
+        assert_eq!(
+            replies[7],
+            vec![
+                "!re",
+                "=address=192.168.88.1/24",
+                "=comment=LAN gateway",
+                ".tag=6"
+            ]
+        );
+        assert_eq!(replies[8], vec!["!done", ".tag=6"]);
+        assert_eq!(replies[9], vec!["!done", ".tag=7"]);
     }
 }

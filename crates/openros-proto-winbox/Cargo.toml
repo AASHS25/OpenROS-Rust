@@ -1,0 +1,21 @@
+[package]
+name = "openros-proto-winbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes = { workspace = true }
+cbc = { workspace = true }
+hmac = { workspace = true }
+num-bigint = { workspace = true }
+openros-auth = { path = "../openros-auth" }
+openros-engine = { path = "../openros-engine" }
+openros-sys = { path = "../openros-sys" }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

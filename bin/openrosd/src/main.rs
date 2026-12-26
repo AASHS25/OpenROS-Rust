@@ -135,6 +135,123 @@ fn main() -> ExitCode {
         "rosapi" => {
             let mut listen = "127.0.0.1:8728".to_string();
             let mut password = String::new();
+            let mut tls_cert: Option<String> = None;
+            let mut tls_key: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--password" if i + 1 < args.len() => {
+                        password = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--tls-cert" if i + 1 < args.len() => {
+                        tls_cert = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--tls-key" if i + 1 < args.len() => {
+                        tls_key = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let engine = match make_engine(config_path, force_mock) {
+                Ok(e) => Arc::new(Mutex::new(e)),
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let auth = Arc::new(Mutex::new(openros_auth::AuthStore::with_admin_password(
+                &password,
+            )));
+            let tls = match (tls_cert, tls_key) {
+                (Some(c), Some(k)) => match openros_proto_rosapi::load_tls_config(
+                    std::path::Path::new(&c),
+                    std::path::Path::new(&k),
+                ) {
+                    Ok(cfg) => Some(cfg),
+                    Err(e) => {
+                        eprintln!("tls error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                _ => None,
+            };
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            if let Err(e) = rt.block_on(openros_proto_rosapi::serve_async(
+                &listen, engine, auth, tls,
+            )) {
+                eprintln!("rosapi error: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        "rest" => {
+            let mut listen = "127.0.0.1:8080".to_string();
+            let mut password = String::new();
+            let mut tls_cert: Option<String> = None;
+            let mut tls_key: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--password" if i + 1 < args.len() => {
+                        password = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--tls-cert" if i + 1 < args.len() => {
+                        tls_cert = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--tls-key" if i + 1 < args.len() => {
+                        tls_key = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let engine = match make_engine(config_path, force_mock) {
+                Ok(e) => Arc::new(Mutex::new(e)),
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let auth = Arc::new(Mutex::new(openros_auth::AuthStore::with_admin_password(
+                &password,
+            )));
+            let tls = match (tls_cert, tls_key) {
+                (Some(c), Some(k)) => match openros_proto_rosapi::load_tls_config(
+                    std::path::Path::new(&c),
+                    std::path::Path::new(&k),
+                ) {
+                    Ok(cfg) => Some(cfg),
+                    Err(e) => {
+                        eprintln!("tls error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                _ => None,
+            };
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            if let Err(e) = rt.block_on(openros_proto_rest::serve_async(&listen, engine, auth, tls))
+            {
+                eprintln!("rest error: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        "winbox" => {
+            let mut listen = "127.0.0.1:8291".to_string();
+            let mut password = String::new();
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -156,8 +273,12 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if let Err(e) = openros_proto_rosapi::serve(&listen, engine, password) {
-                eprintln!("rosapi error: {e}");
+            let auth = Arc::new(Mutex::new(openros_auth::AuthStore::with_admin_password(
+                &password,
+            )));
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            if let Err(e) = rt.block_on(openros_proto_winbox::serve_async(&listen, engine, auth)) {
+                eprintln!("winbox error: {e}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
@@ -285,7 +406,13 @@ fn main() -> ExitCode {
             eprintln!("  openrosd [--config <path>] [--mock] exec <routeros-command>");
             eprintln!("  openrosd [--config <path>] [--mock] nft");
             eprintln!(
-                "  openrosd [--config <path>] [--mock] rosapi [--listen 127.0.0.1:8728] [--password <pw>]"
+                "  openrosd [--config <path>] [--mock] rosapi [--listen 127.0.0.1:8728] [--password <pw>] [--tls-cert <c> --tls-key <k>]"
+            );
+            eprintln!(
+                "  openrosd [--config <path>] [--mock] rest [--listen 127.0.0.1:8080] [--password <pw>] [--tls-cert <c> --tls-key <k>]"
+            );
+            eprintln!(
+                "  openrosd [--config <path>] [--mock] winbox [--listen 127.0.0.1:8291] [--password <pw>]"
             );
             eprintln!("  openrosd [--config <path>] [--mock] dns-proxy [--listen 127.0.0.1:5353]");
             eprintln!(

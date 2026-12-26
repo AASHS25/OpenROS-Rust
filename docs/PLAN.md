@@ -22,8 +22,8 @@ flowchart LR
 | **Fase 0** | Fondasi Workspace & MVP Core | **Selesai** | Workspace Cargo, `openros-model`, `openros-sys` (Mock), `openros-engine`, `openros-proto-rosapi`, `openros-cli`, `openrosd`, `image/kernel.config` |
 | **Fase 1** | Linux 7.3 LTS Native Backend & Firewall | **Selesai** | `LinuxBackend` via Netlink (`rtnetlink`), `nftables` translator, persistensi config `/rw/config`, DHCP client/server |
 | **Fase 2** | Data-Plane & Daemon L2/L3 | **Selesai** | `openros-daemons`: EoIP/EoIPv6 (TAP), RSTP/MSTP, MVRP, MNDP, Scheduler, DNS proxy |
-| **Fase 3** | Protokol Manajemen & UI | Berikutnya | WinBox 4 (`EC-SRP5` + `M2 TLV`), HTTPS REST API, WebFig UI, Auth/RBAC `/user` & TLS (`rustls`) |
-| **Fase 4** | Routing, VPN & eBPF/XDP FastTrack | Terencana | WireGuard native, FRR (BGP/OSPF/BFD), strongSwan IPsec, VRF/VXLAN/MPLS, **eBPF FastTrack (`aya`)** |
+| **Fase 3** | Protokol Manajemen & UI | **Selesai** | WinBox 4 (`EC-SRP5` + `M2 TLV`), HTTPS REST API, WebFig UI, Auth/RBAC `/user` & TLS (`rustls`) |
+| **Fase 4** | Routing, VPN & eBPF/XDP FastTrack | Berikutnya | WireGuard native, FRR (BGP/OSPF/BFD), strongSwan IPsec, VRF/VXLAN/MPLS, **eBPF FastTrack (`aya`)** |
 | **Fase 5** | Scripting Engine & Parity 7.24.8 | Terencana | `openros-script` (lexer/parser/VM), impor skema `openros_model.json`, `/import` & `/export` penuh, backup terenkripsi |
 | **Fase 6** | Bootable ISO, QA & Hardening | Terencana | Hybrid BIOS/UEFI ISO (Linux 7.3 LTS + musl + SquashFS/OverlayFS), QEMU automated test suite, target RAM ≤ 128 MB |
 

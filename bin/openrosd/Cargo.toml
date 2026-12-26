@@ -5,14 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+openros-auth = { path = "../../crates/openros-auth" }
 openros-cli = { path = "../../crates/openros-cli" }
 openros-daemons = { path = "../../crates/openros-daemons" }
 openros-engine = { path = "../../crates/openros-engine" }
 openros-firewall = { path = "../../crates/openros-firewall" }
+openros-proto-rest = { path = "../../crates/openros-proto-rest" }
 openros-proto-rosapi = { path = "../../crates/openros-proto-rosapi" }
+openros-proto-winbox = { path = "../../crates/openros-proto-winbox" }
 openros-store = { path = "../../crates/openros-store" }
 openros-sys = { path = "../../crates/openros-sys" }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time"] }
+tokio = { workspace = true }
 
 [lints]
 workspace = true
