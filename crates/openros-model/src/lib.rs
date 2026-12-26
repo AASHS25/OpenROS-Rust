@@ -224,6 +224,10 @@ pub const MENUS: &[MenuSpec] = &[
             "mtu",
             "protocol-mode",
             "vlan-filtering",
+            "pvid",
+            "frame-types",
+            "ingress-filtering",
+            "igmp-snooping",
             "disabled",
             "comment",
         ],
@@ -235,9 +239,60 @@ pub const MENUS: &[MenuSpec] = &[
     MenuSpec {
         path: "interface/bridge/port",
         singleton: false,
-        columns: &["bridge", "interface", "pvid", "disabled", "comment"],
-        verbs: &["print", "add", "remove", "find", "export"],
+        columns: &[
+            "bridge",
+            "interface",
+            "pvid",
+            "frame-types",
+            "ingress-filtering",
+            "disabled",
+            "comment",
+        ],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
         description: "Bridge member ports",
+    },
+    MenuSpec {
+        path: "interface/bridge/vlan",
+        singleton: false,
+        columns: &["bridge", "vlan-ids", "tagged", "untagged", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "Bridge VLAN filtering table (802.1Q)",
+    },
+    MenuSpec {
+        path: "interface/bridge/host",
+        singleton: false,
+        columns: &["mac-address", "on-interface", "bridge", "vid", "dynamic"],
+        verbs: &["print"],
+        description: "Live bridge forwarding database (FDB)",
+    },
+    MenuSpec {
+        path: "interface/bridge/mdb",
+        singleton: false,
+        columns: &["bridge", "group", "ports", "vid"],
+        verbs: &["print"],
+        description: "Live bridge multicast database (IGMP/MLD snooping)",
+    },
+    MenuSpec {
+        path: "interface/bridge/filter",
+        singleton: false,
+        columns: &["chain", "action", "in-interface", "mac-protocol", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "Layer-2 bridge firewall filter rules (nftables bridge family)",
+    },
+    MenuSpec {
+        path: "interface/bridge/nat",
+        singleton: false,
+        columns: &["chain", "action", "in-interface", "out-interface", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "Layer-2 bridge NAT rules",
     },
     MenuSpec {
         path: "interface/vlan",
@@ -279,6 +334,33 @@ pub const MENUS: &[MenuSpec] = &[
             "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
         ],
         description: "Ethernet over IP (EoIP / EoIPv6) tunnels",
+    },
+    MenuSpec {
+        path: "interface/gre",
+        singleton: false,
+        columns: &["name", "local-address", "remote-address", "mtu", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "Generic Routing Encapsulation (GRE) tunnels",
+    },
+    MenuSpec {
+        path: "interface/ipip",
+        singleton: false,
+        columns: &["name", "local-address", "remote-address", "mtu", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "IP-in-IP (IPIP) tunnels",
+    },
+    MenuSpec {
+        path: "interface/6to4",
+        singleton: false,
+        columns: &["name", "local-address", "remote-address", "mtu", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "6to4 / SIT IPv6-in-IPv4 tunnels",
     },
     MenuSpec {
         path: "interface/vxlan",
@@ -721,6 +803,129 @@ pub const MENUS: &[MenuSpec] = &[
         columns: &["name", "interfaces", "table", "comment"],
         verbs: &["print", "add", "remove", "find", "export"],
         description: "Virtual Routing and Forwarding instances",
+    },
+    MenuSpec {
+        path: "ip/settings",
+        singleton: true,
+        columns: &["ip-forward", "rp-filter", "tcp-syncookies"],
+        verbs: &["print", "set", "export"],
+        description: "Kernel IPv4 forwarding and sysctl settings",
+    },
+    MenuSpec {
+        path: "ip/neighbor",
+        singleton: false,
+        columns: &["interface", "address", "mac-address", "identity", "platform", "version"],
+        verbs: &["print"],
+        description: "Live MNDP/LLDP discovered network neighbors",
+    },
+    MenuSpec {
+        path: "ip/neighbor/discovery-settings",
+        singleton: true,
+        columns: &["discover-interface-list", "protocol"],
+        verbs: &["print", "set", "export"],
+        description: "Neighbor discovery interface list & protocol settings",
+    },
+    MenuSpec {
+        path: "ipv6/settings",
+        singleton: true,
+        columns: &["forward", "accept-router-advertisements", "disable-ipv6"],
+        verbs: &["print", "set", "export"],
+        description: "Kernel IPv6 forwarding and sysctl settings",
+    },
+    MenuSpec {
+        path: "ipv6/neighbor",
+        singleton: false,
+        columns: &["address", "interface", "mac-address", "status"],
+        verbs: &["print"],
+        description: "Live IPv6 Neighbor Discovery (NDP) cache",
+    },
+    MenuSpec {
+        path: "ipv6/nd",
+        singleton: false,
+        columns: &["interface", "ra-interval", "managed-address-configuration", "other-configuration", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "find", "export",
+        ],
+        description: "IPv6 Neighbor Discovery / Router Advertisement interfaces",
+    },
+    MenuSpec {
+        path: "ipv6/nd/prefix",
+        singleton: false,
+        columns: &["interface", "prefix", "autonomous", "on-link", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "find", "export",
+        ],
+        description: "IPv6 Router Advertisement prefixes",
+    },
+    MenuSpec {
+        path: "ipv6/pool",
+        singleton: false,
+        columns: &["name", "prefix", "prefix-length", "comment"],
+        verbs: &["print", "add", "remove", "find", "export"],
+        description: "IPv6 prefix delegation pools",
+    },
+    MenuSpec {
+        path: "ipv6/dhcp-client",
+        singleton: false,
+        columns: &["interface", "request", "pool-name", "status", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "find", "export",
+        ],
+        description: "DHCPv6 client (IA_NA / IA_PD prefix delegation)",
+    },
+    MenuSpec {
+        path: "ipv6/dhcp-server",
+        singleton: false,
+        columns: &["name", "interface", "address-pool", "lease-time", "disabled"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "find", "export",
+        ],
+        description: "Native Rust DHCPv6 server (UDP 547)",
+    },
+    MenuSpec {
+        path: "ipv6/firewall/filter",
+        singleton: false,
+        columns: &["chain", "action", "protocol", "src-address", "dst-port", "in-interface", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "IPv6 firewall filter rules (nftables)",
+    },
+    MenuSpec {
+        path: "ipv6/firewall/nat",
+        singleton: false,
+        columns: &["chain", "action", "out-interface", "to-addresses", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "IPv6 firewall NAT rules (nftables ip6)",
+    },
+    MenuSpec {
+        path: "ipv6/firewall/mangle",
+        singleton: false,
+        columns: &["chain", "action", "protocol", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "IPv6 firewall mangle rules (nftables)",
+    },
+    MenuSpec {
+        path: "ipv6/firewall/raw",
+        singleton: false,
+        columns: &["chain", "action", "protocol", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "IPv6 firewall raw rules (nftables)",
+    },
+    MenuSpec {
+        path: "ipv6/firewall/address-list",
+        singleton: false,
+        columns: &["list", "address", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "IPv6 firewall address lists (nftables ip6 sets)",
     },
     MenuSpec {
         path: "ipv6/address",

@@ -507,7 +507,8 @@ pub fn apply_frr_from_tables(
         && parent.exists()
     {
         let existing = std::fs::read_to_string(frr_path).unwrap_or_else(|_| {
-            "frr defaults traditional\nhostname OpenROS\nlog syslog informational\n".into()
+            "frr defaults traditional\nhostname OpenROS\nlog file /run/openros-frr.log informational\n"
+                .into()
         });
         let merged = merge_managed_frr_block(&existing, &block);
         let _ = std::fs::write(frr_path, &merged);

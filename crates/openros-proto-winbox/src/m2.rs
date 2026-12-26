@@ -36,10 +36,13 @@ pub const STD_ID: u32 = 0x00FE_0001;
 pub const STD_CAPABILITIES: u32 = 0x00FE_0001;
 pub const STD_GET: u32 = 0x00FE_0002;
 pub const STD_OBJECTS: u32 = 0x00FE_0002;
+pub const STD_CURSOR: u32 = 0x00FE_0003;
 pub const STD_SET: u32 = 0x00FE_0003;
 pub const STD_LIST: u32 = 0x00FE_0004;
 pub const STD_ADD: u32 = 0x00FE_0005;
+pub const STD_NEXT: u32 = 0x00FE_0005;
 pub const STD_REMOVE: u32 = 0x00FE_0006;
+pub const STD_MOVE: u32 = 0x00FE_0007;
 pub const STD_DYNAMIC: u32 = 0x00FE_0007;
 pub const STD_INVALID: u32 = 0x00FE_0008;
 pub const STD_COMMENT: u32 = 0x00FE_0009;
@@ -48,9 +51,13 @@ pub const STD_FINISHED: u32 = 0x00FE_000B;
 pub const STD_FLAGS: u32 = 0x00FE_000C;
 pub const STD_ITEM_GET: u32 = 0x00FE_000D;
 pub const STD_ITEM_SET: u32 = 0x00FE_000E;
+pub const STD_START: u32 = 0x00FE_000F;
+pub const STD_POLL: u32 = 0x00FE_0010;
 pub const STD_NAME: u32 = 0x00FE_0010;
+pub const STD_CANCEL: u32 = 0x00FE_0011;
 pub const STD_SUBSCRIBE: u32 = 0x00FE_0012;
 pub const STD_UNSUBSCRIBE: u32 = 0x00FE_0013;
+pub const STD_DEAD: u32 = 0x00FE_0013;
 pub const STD_COUNT: u32 = 0x00FE_0019;
 pub const STD_FRESH: u32 = 0x00FE_001D;
 
@@ -129,6 +136,11 @@ impl M2Message {
         self
     }
 
+    pub fn add_ip6(&mut self, name: u32, v: [u8; 16]) -> &mut Self {
+        self.fields.push((name & 0x00FF_FFFF, M2Value::Ip6(v)));
+        self
+    }
+
     pub fn add_u32_array(&mut self, name: u32, v: Vec<u32>) -> &mut Self {
         self.fields.push((name & 0x00FF_FFFF, M2Value::U32Array(v)));
         self
@@ -182,6 +194,36 @@ impl M2Message {
             M2Value::Raw(b) if *n == target => Some(b.as_slice()),
             _ => None,
         })
+    }
+
+    pub fn get_msg(&self, name: u32) -> Option<&M2Message> {
+        let target = name & 0x00FF_FFFF;
+        self.fields.iter().find_map(|(n, v)| match v {
+            M2Value::Msg(m) if *n == target => Some(m),
+            _ => None,
+        })
+    }
+
+    pub fn get_ip6(&self, name: u32) -> Option<[u8; 16]> {
+        let target = name & 0x00FF_FFFF;
+        self.fields.iter().find_map(|(n, v)| match v {
+            M2Value::Ip6(ip) if *n == target => Some(*ip),
+            _ => None,
+        })
+    }
+
+    /// Return all target object IDs carried in `STD_ID` (either a single `U32` or a `U32Array`).
+    pub fn get_target_ids(&self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        if let Some(arr) = self.get_u32_array(STD_ID) {
+            ids.extend_from_slice(arr);
+        }
+        if let Some(single) = self.get_u32(STD_ID)
+            && !ids.contains(&single)
+        {
+            ids.push(single);
+        }
+        ids
     }
 
     pub fn get_text(&self, name: u32) -> Option<String> {

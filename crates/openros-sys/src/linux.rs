@@ -174,12 +174,12 @@ pub mod native {
     use tokio::runtime::Runtime;
 
     use crate::{
-        AddressListRecord, ArpRecord, BridgePortRecord, BridgeRecord, DhcpClientRecord,
-        DhcpLeaseRecord, DhcpNetworkRecord, DhcpServerRecord, DnsSettings, DnsStaticRecord,
-        FirewallRuleRecord, InterfaceListMemberRecord, InterfaceListRecord, InterfaceRecord,
-        IpAddressRecord, IpPoolRecord, Ipv6AddressRecord, Ipv6RouteRecord, MockBackend,
-        ResourceSnapshot, RouteRecord, StateSnapshot, SystemBackend, VlanRecord, VrfRecord,
-        compute_ipv4_network,
+        AddressListRecord, ArpRecord, BridgePortRecord, BridgePortUpdate, BridgeRecord,
+        BridgeUpdate, DhcpClientRecord, DhcpLeaseRecord, DhcpNetworkRecord, DhcpServerRecord,
+        DnsSettings, DnsStaticRecord, FirewallRuleRecord, InterfaceListMemberRecord,
+        InterfaceListRecord, InterfaceRecord, IpAddressRecord, IpPoolRecord, Ipv6AddressRecord,
+        Ipv6RouteRecord, MockBackend, ResourceSnapshot, RouteRecord, StateSnapshot, SystemBackend,
+        VlanRecord, VlanUpdate, VrfRecord, compute_ipv4_network, expand_vlan_ids,
     };
 
     use super::{deterministic_port_names, parse_proc_meminfo, parse_proc_uptime};
@@ -216,6 +216,9 @@ pub mod native {
             ("/proc/sys/net/ipv6/conf/all/keep_addr_on_down", "1\n"),
             ("/proc/sys/net/ipv4/ip_forward", "1\n"),
             ("/proc/sys/net/ipv6/conf/all/forwarding", "1\n"),
+            ("/proc/sys/net/bridge/bridge-nf-call-iptables", "0\n"),
+            ("/proc/sys/net/bridge/bridge-nf-call-ip6tables", "0\n"),
+            ("/proc/sys/net/bridge/bridge-nf-filter-vlan-tagged", "0\n"),
         ];
         for (path, val) in sysctls {
             if Path::new(path).exists() {
@@ -434,6 +437,29 @@ pub mod native {
         }
 
         fn kernel_interfaces(&self) -> Result<Vec<InterfaceRecord>, String> {
+            // Collect names explicitly configured in OpenROS so we only hide unconfigured Linux default stubs
+            let configured: BTreeSet<String> = {
+                let mut set = BTreeSet::new();
+                for tbl in [
+                    "interface/gre",
+                    "interface/ipip",
+                    "interface/6to4",
+                    "interface/bonding",
+                    "interface/vxlan",
+                    "interface/wireguard",
+                    "interface/macvlan",
+                    "interface/veth",
+                    "interface/vrrp",
+                    "interface/eoip",
+                ] {
+                    for r in self.shadow.list_generic(tbl) {
+                        if let Some(n) = r.get("name") {
+                            set.insert(n.clone());
+                        }
+                    }
+                }
+                set
+            };
             let handle = self.handle.clone();
             self.run_nl(async move {
                 let mut links = handle.link().get().execute();
@@ -471,7 +497,18 @@ pub mod native {
                                             InfoKind::Dummy => "dummy".into(),
                                             InfoKind::Veth => "veth".into(),
                                             InfoKind::Tun => "tun".into(),
-                                            _ => "ether".into(),
+                                            other => {
+                                                let d = format!("{other:?}").to_ascii_lowercase();
+                                                if d.contains("gre") {
+                                                    "gre".into()
+                                                } else if d.contains("ipip") {
+                                                    "ipip".into()
+                                                } else if d.contains("sit") {
+                                                    "6to4".into()
+                                                } else {
+                                                    "ether".into()
+                                                }
+                                            }
                                         };
                                     }
                                 }
@@ -484,6 +521,23 @@ pub mod native {
                     }
                     let up = msg.header.flags.contains(&LinkFlag::Up);
                     let running = msg.header.flags.contains(&LinkFlag::Running);
+                    // Hide unconfigured kernel auto-created fallback tunnel/ifb/bond0 stubs
+                    let is_kernel_stub = matches!(
+                        name.as_str(),
+                        "gre0"
+                            | "gretap0"
+                            | "erspan0"
+                            | "ip6gre0"
+                            | "ip6tnl0"
+                            | "sit0"
+                            | "tunl0"
+                            | "ifb0"
+                            | "ifb1"
+                            | "bond0"
+                    );
+                    if is_kernel_stub && !up && !configured.contains(&name) {
+                        continue;
+                    }
                     out.push(InterfaceRecord {
                         name,
                         kind,
@@ -971,11 +1025,23 @@ pub mod native {
             let known: BTreeSet<String> = out.iter().map(|b| b.name.clone()).collect();
             for iface in self.list_interfaces() {
                 if iface.kind == "bridge" && !known.contains(&iface.name) {
+                    let vf = fs::read_to_string(format!(
+                        "/sys/class/net/{}/bridge/vlan_filtering",
+                        iface.name
+                    ))
+                    .ok()
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(false);
                     out.push(BridgeRecord {
                         id: format!("*B{}", out.len() + 1),
                         name: iface.name,
                         mtu: iface.mtu,
-                        vlan_filtering: false,
+                        vlan_filtering: vf,
+                        pvid: 1,
+                        frame_types: "admit-all".into(),
+                        ingress_filtering: true,
+                        protocol_mode: "rstp".into(),
+                        igmp_snooping: false,
                         disabled: iface.disabled,
                         comment: String::new(),
                     });
@@ -1014,12 +1080,15 @@ pub mod native {
                     req.execute().await
                 });
             }
-            if vlan_filtering {
-                let path = format!("/sys/class/net/{name}/bridge/vlan_filtering");
-                let _ = fs::write(path, "1\n");
-            }
-            self.shadow
-                .add_bridge_unchecked(name, mtu, vlan_filtering, disabled, comment)
+            let id = self.shadow.add_bridge_unchecked(
+                name.clone(),
+                mtu,
+                vlan_filtering,
+                disabled,
+                comment,
+            )?;
+            self.reconcile_bridge_vlans(&name);
+            Ok(id)
         }
 
         fn remove_bridge(&mut self, id_or_name: &str) -> Result<(), String> {
@@ -1047,6 +1116,16 @@ pub mod native {
         }
 
         fn set_bridge_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
+            self.set_bridge(
+                id_or_name,
+                BridgeUpdate {
+                    disabled: Some(disabled),
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn set_bridge(&mut self, id_or_name: &str, update: BridgeUpdate) -> Result<(), String> {
             let bridges = self.list_bridges();
             let idx = MockBackend::resolve_index_or_name_pub(
                 &bridges,
@@ -1054,9 +1133,39 @@ pub mod native {
                 |b| &b.id,
                 |b| &b.name,
             )?;
-            let name = bridges[idx].name.clone();
-            self.set_interface_disabled(&name, disabled)?;
-            let _ = self.shadow.set_bridge_disabled(&name, disabled);
+            let old_name = bridges[idx].name.clone();
+            let mut cur_name = old_name.clone();
+
+            if let Some(ref new_name) = update.name
+                && new_name != &old_name
+            {
+                self.rename_interface(&old_name, new_name)?;
+                cur_name = new_name.clone();
+            }
+            if let Some(mtu) = update.mtu {
+                self.set_interface_mtu(&cur_name, mtu)?;
+            }
+            if let Some(disabled) = update.disabled {
+                self.set_interface_disabled(&cur_name, disabled)?;
+            }
+            // Ensure bridge exists in shadow before updating
+            if !self
+                .shadow
+                .list_bridges()
+                .iter()
+                .any(|b| b.name == old_name || b.name == cur_name)
+            {
+                let b = &bridges[idx];
+                let _ = self.shadow.add_bridge_unchecked(
+                    cur_name.clone(),
+                    b.mtu,
+                    b.vlan_filtering,
+                    b.disabled,
+                    b.comment.clone(),
+                );
+            }
+            let _ = self.shadow.update_bridge_unchecked(&old_name, &update);
+            self.reconcile_bridge_vlans(&cur_name);
             Ok(())
         }
 
@@ -1085,8 +1194,14 @@ pub mod native {
                     .await
                     .map_err(|e| format!("netlink bridge port add failed: {e}"))
             })?;
-            self.shadow
-                .add_bridge_port_unchecked(bridge, iface, pvid, comment)
+            let id = self.shadow.add_bridge_port_unchecked(
+                bridge.clone(),
+                iface,
+                pvid,
+                comment,
+            )?;
+            self.reconcile_bridge_vlans(&bridge);
+            Ok(id)
         }
 
         fn remove_bridge_port(&mut self, id_or_index: &str) -> Result<(), String> {
@@ -1098,13 +1213,84 @@ pub mod native {
                 |p| &p.interface,
             )?;
             let iface = ports[idx].interface.clone();
+            let old_bridge = ports[idx].bridge.clone();
             if let Ok(port_idx) = self.find_ifindex(&iface) {
                 let handle = self.handle.clone();
                 let _ = self.run_nl(async move {
                     handle.link().set(port_idx).nocontroller().execute().await
                 });
             }
-            self.shadow.remove_bridge_port(id_or_index)
+            self.shadow.remove_bridge_port(id_or_index)?;
+            self.reconcile_bridge_vlans(&old_bridge);
+            Ok(())
+        }
+
+        fn set_bridge_port(
+            &mut self,
+            id_or_index: &str,
+            update: BridgePortUpdate,
+        ) -> Result<(), String> {
+            let ports = self.shadow.list_bridge_ports();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &ports,
+                id_or_index,
+                |p| &p.id,
+                |p| &p.interface,
+            )?;
+            let old_rec = ports[idx].clone();
+            let new_bridge = update
+                .bridge
+                .clone()
+                .unwrap_or_else(|| old_rec.bridge.clone());
+            let new_iface_raw = update
+                .interface
+                .clone()
+                .unwrap_or_else(|| old_rec.interface.clone());
+            let new_iface = self.resolve_interface_name(&new_iface_raw)?;
+            let new_disabled = update.disabled.unwrap_or(old_rec.disabled);
+
+            // Detach old interface if interface changed or port is being disabled
+            if (new_iface != old_rec.interface || new_disabled)
+                && let Ok(old_port_idx) = self.find_ifindex(&old_rec.interface)
+            {
+                let handle = self.handle.clone();
+                let _ = self.run_nl(async move {
+                    handle
+                        .link()
+                        .set(old_port_idx)
+                        .nocontroller()
+                        .execute()
+                        .await
+                });
+            }
+            // Attach to desired bridge when enabled
+            if !new_disabled {
+                let br_idx = self.find_ifindex(&new_bridge)?;
+                let port_idx = self.find_ifindex(&new_iface)?;
+                let handle = self.handle.clone();
+                self.run_nl(async move {
+                    handle
+                        .link()
+                        .set(port_idx)
+                        .controller(br_idx)
+                        .up()
+                        .execute()
+                        .await
+                        .map_err(|e| format!("netlink bridge port set failed: {e}"))
+                })?;
+            }
+
+            let mut resolved_update = update;
+            if resolved_update.interface.is_some() {
+                resolved_update.interface = Some(new_iface);
+            }
+            self.shadow
+                .update_bridge_port_unchecked(&old_rec.id, &resolved_update)?;
+            if old_rec.bridge != new_bridge {
+                self.reconcile_bridge_vlans(&old_rec.bridge);
+            }
+            self.reconcile_bridge_vlans(&new_bridge);
+            Ok(())
         }
 
         fn list_vlans(&self) -> Vec<VlanRecord> {
@@ -1147,8 +1333,16 @@ pub mod native {
                     req.execute().await
                 });
             }
-            self.shadow
-                .add_vlan_unchecked(name, parent, vlan_id, mtu, disabled, comment)
+            let id = self.shadow.add_vlan_unchecked(
+                name,
+                parent.clone(),
+                vlan_id,
+                mtu,
+                disabled,
+                comment,
+            )?;
+            self.reconcile_bridge_vlans(&parent);
+            Ok(id)
         }
 
         fn remove_vlan(&mut self, id_or_name: &str) -> Result<(), String> {
@@ -1160,6 +1354,7 @@ pub mod native {
                 |v| &v.name,
             )?;
             let name = vlans[idx].name.clone();
+            let parent = vlans[idx].interface.clone();
             if let Ok(ifidx) = self.find_ifindex(&name) {
                 let handle = self.handle.clone();
                 self.run_nl(async move {
@@ -1171,10 +1366,22 @@ pub mod native {
                         .map_err(|e| format!("netlink vlan del failed: {e}"))
                 })?;
             }
-            self.shadow.remove_vlan(id_or_name)
+            self.shadow.remove_vlan(id_or_name)?;
+            self.reconcile_bridge_vlans(&parent);
+            Ok(())
         }
 
         fn set_vlan_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
+            self.set_vlan(
+                id_or_name,
+                VlanUpdate {
+                    disabled: Some(disabled),
+                    ..Default::default()
+                },
+            )
+        }
+
+        fn set_vlan(&mut self, id_or_name: &str, update: VlanUpdate) -> Result<(), String> {
             let vlans = self.shadow.list_vlans();
             let idx = MockBackend::resolve_index_or_name_pub(
                 &vlans,
@@ -1182,9 +1389,95 @@ pub mod native {
                 |v| &v.id,
                 |v| &v.name,
             )?;
-            let name = vlans[idx].name.clone();
-            self.set_interface_disabled(&name, disabled)?;
-            self.shadow.set_vlan_disabled(id_or_name, disabled)
+            let old = vlans[idx].clone();
+            let new_name = update.name.clone().unwrap_or_else(|| old.name.clone());
+            let new_parent_raw = update
+                .interface
+                .clone()
+                .unwrap_or_else(|| old.interface.clone());
+            let new_parent = self.resolve_interface_name(&new_parent_raw)?;
+            let new_vid = update.vlan_id.unwrap_or(old.vlan_id);
+            let new_mtu = update.mtu.unwrap_or(old.mtu);
+            let new_disabled = update.disabled.unwrap_or(old.disabled);
+
+            if new_name.trim().is_empty() || new_name.len() > 15 {
+                return Err(format!("invalid vlan name '{new_name}'"));
+            }
+            if !(1..=4094).contains(&new_vid) {
+                return Err(format!("vlan-id {new_vid} out of range (1..4094)"));
+            }
+
+            let needs_recreate = new_vid != old.vlan_id || new_parent != old.interface;
+            if needs_recreate {
+                let parent_idx = self.find_ifindex(&new_parent)?;
+                if let Ok(old_idx) = self.find_ifindex(&old.name) {
+                    let handle = self.handle.clone();
+                    self.run_nl(async move {
+                        handle
+                            .link()
+                            .del(old_idx)
+                            .execute()
+                            .await
+                            .map_err(|e| format!("netlink vlan del failed: {e}"))
+                    })?;
+                }
+                let handle = self.handle.clone();
+                let vname = new_name.clone();
+                self.run_nl(async move {
+                    handle
+                        .link()
+                        .add()
+                        .vlan(vname, parent_idx, new_vid)
+                        .execute()
+                        .await
+                        .map_err(|e| format!("netlink vlan add failed: {e}"))
+                })?;
+                if let Ok(new_idx) = self.find_ifindex(&new_name) {
+                    let handle = self.handle.clone();
+                    let _ = self.run_nl(async move {
+                        let mut req = handle.link().set(new_idx).mtu(new_mtu);
+                        req = if new_disabled { req.down() } else { req.up() };
+                        req.execute().await
+                    });
+                }
+                // Re-apply IPv4 addresses bound to this VLAN interface
+                let addrs = self.shadow.list_addresses();
+                for a in addrs {
+                    if !a.disabled && (a.interface == old.name || a.interface == new_name) {
+                        let _ = self.add_kernel_ipv4(
+                            &new_name,
+                            &a.address,
+                            if a.network.is_empty() {
+                                None
+                            } else {
+                                Some(a.network.as_str())
+                            },
+                        );
+                    }
+                }
+            } else {
+                if new_name != old.name {
+                    self.rename_interface(&old.name, &new_name)?;
+                }
+                if update.mtu.is_some() {
+                    self.set_interface_mtu(&new_name, new_mtu)?;
+                }
+                if update.disabled.is_some() {
+                    self.set_interface_disabled(&new_name, new_disabled)?;
+                }
+            }
+
+            let mut resolved_update = update;
+            if resolved_update.interface.is_some() {
+                resolved_update.interface = Some(new_parent.clone());
+            }
+            self.shadow
+                .update_vlan_unchecked(&old.id, &resolved_update)?;
+            if old.interface != new_parent {
+                self.reconcile_bridge_vlans(&old.interface);
+            }
+            self.reconcile_bridge_vlans(&new_parent);
+            Ok(())
         }
 
         fn list_interface_lists(&self) -> Vec<InterfaceListRecord> {
@@ -2225,10 +2518,12 @@ pub mod native {
                 let _ = self.set_interface_disabled(&br.name, br.disabled);
             }
             for port in &snapshot.bridge_ports {
-                if let (Ok(br_idx), Ok(p_idx)) = (
-                    self.find_ifindex(&port.bridge),
-                    self.find_ifindex(&port.interface),
-                ) {
+                if !port.disabled
+                    && let (Ok(br_idx), Ok(p_idx)) = (
+                        self.find_ifindex(&port.bridge),
+                        self.find_ifindex(&port.interface),
+                    )
+                {
                     let handle = self.handle.clone();
                     let _ = self.run_nl(async move {
                         handle.link().set(p_idx).controller(br_idx).up().execute().await
@@ -2248,6 +2543,8 @@ pub mod native {
                 }
                 let _ = self.set_interface_disabled(&vlan.name, vlan.disabled);
             }
+            let restored_bridges: Vec<String> =
+                snapshot.bridges.iter().map(|b| b.name.clone()).collect();
 
             // Reconcile IPv4 addresses (remove addresses no longer desired, add desired enabled ones)
             let desired_addrs: BTreeSet<(String, String)> = snapshot
@@ -2308,6 +2605,10 @@ pub mod native {
                 "interface/macvlan",
                 "interface/veth",
                 "interface/vrrp",
+                "interface/gre",
+                "interface/ipip",
+                "interface/6to4",
+                "interface/bridge/vlan",
                 "queue/simple",
                 "queue/tree",
             ];
@@ -2320,12 +2621,217 @@ pub mod native {
                     let after = next_generics.get(tbl).cloned().unwrap_or_default();
                     let _ = self.apply_tier3_linux(tbl, &before, &after);
                 }
+                for br in &restored_bridges {
+                    self.reconcile_bridge_vlans(br);
+                }
             }
             res
         }
     }
 
     impl LinuxBackend {
+        fn parse_bridge_vlan_show(raw: &str, dev: &str) -> BTreeMap<u16, (bool, bool)> {
+            let mut map = BTreeMap::new();
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with("port") {
+                    continue;
+                }
+                let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                if toks.is_empty() {
+                    continue;
+                }
+                let vid_tok = if toks[0] == dev {
+                    match toks.get(1) {
+                        Some(v) => *v,
+                        None => continue,
+                    }
+                } else {
+                    toks[0]
+                };
+                let is_pvid = trimmed.contains("PVID");
+                let is_untagged = trimmed.contains("Untagged");
+                for vid in expand_vlan_ids(vid_tok) {
+                    map.insert(vid, (is_pvid, is_untagged));
+                }
+            }
+            map
+        }
+
+        fn reconcile_bridge_vlans(&self, bridge_name: &str) {
+            if !Path::new(&format!("/sys/class/net/{bridge_name}/bridge")).exists() {
+                return;
+            }
+            let Some(br) = self
+                .list_bridges()
+                .into_iter()
+                .find(|b| b.name == bridge_name)
+            else {
+                return;
+            };
+
+            let ip = Self::ip_bin();
+            let vf = if br.vlan_filtering { "1" } else { "0" };
+            let mcast = if br.igmp_snooping { "1" } else { "0" };
+            let stp = if br.protocol_mode.eq_ignore_ascii_case("none") {
+                "0"
+            } else {
+                "1"
+            };
+            Self::run_cmd_best_effort(
+                ip,
+                &[
+                    "link",
+                    "set",
+                    "dev",
+                    bridge_name,
+                    "type",
+                    "bridge",
+                    "vlan_filtering",
+                    vf,
+                    "vlan_default_pvid",
+                    "0",
+                    "mcast_snooping",
+                    mcast,
+                    "stp_state",
+                    stp,
+                ],
+            );
+
+            let br_bin = Self::bridge_bin();
+            if !Path::new(br_bin).exists() {
+                return;
+            }
+
+            let ports: Vec<BridgePortRecord> = self
+                .shadow
+                .list_bridge_ports()
+                .into_iter()
+                .filter(|p| p.bridge == bridge_name && !p.disabled)
+                .collect();
+            let br_vlans = self.shadow.list_generic("interface/bridge/vlan");
+            let sub_vlans = self.shadow.list_vlans();
+
+            // desired[dev][vid] = (is_pvid, is_untagged)
+            let mut desired: BTreeMap<String, BTreeMap<u16, (bool, bool)>> = BTreeMap::new();
+            desired.entry(bridge_name.to_string()).or_default();
+            for p in &ports {
+                desired.entry(p.interface.clone()).or_default();
+            }
+
+            // 1. Explicit /interface bridge vlan entries
+            for r in &br_vlans {
+                if r.get("disabled").map(String::as_str) == Some("yes") {
+                    continue;
+                }
+                if r.get("bridge").map(String::as_str) != Some(bridge_name) {
+                    continue;
+                }
+                let vids = r
+                    .get("vlan-ids")
+                    .map(|s| expand_vlan_ids(s))
+                    .unwrap_or_default();
+                if vids.is_empty() {
+                    continue;
+                }
+                if let Some(tagged) = r.get("tagged") {
+                    for dev in tagged.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let entry = desired.entry(dev.to_string()).or_default();
+                        for &vid in &vids {
+                            entry.insert(vid, (false, false));
+                        }
+                    }
+                }
+                if let Some(untagged) = r.get("untagged") {
+                    for dev in untagged.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let entry = desired.entry(dev.to_string()).or_default();
+                        for &vid in &vids {
+                            entry.insert(vid, (false, true));
+                        }
+                    }
+                }
+            }
+
+            // 2. Dynamic tagged bridge CPU membership for enabled /interface vlan stacked on this bridge
+            //    (RouterOS 7.16+ behavior so VLAN SVIs on a VLAN-filtering bridge always pass traffic)
+            for v in &sub_vlans {
+                if !v.disabled && v.interface == bridge_name && (1..=4094).contains(&v.vlan_id) {
+                    let entry = desired.entry(bridge_name.to_string()).or_default();
+                    entry.entry(v.vlan_id).or_insert((false, false));
+                }
+            }
+
+            // 3. Bridge self PVID (unless admit-only-vlan-tagged)
+            if br.frame_types != "admit-only-vlan-tagged" && (1..=4094).contains(&br.pvid) {
+                let entry = desired.entry(bridge_name.to_string()).or_default();
+                if let Some(flags) = entry.get_mut(&br.pvid) {
+                    flags.0 = true;
+                } else {
+                    entry.insert(br.pvid, (true, true));
+                }
+            }
+
+            // 4. Member port PVIDs (unless admit-only-vlan-tagged)
+            for p in &ports {
+                if p.frame_types != "admit-only-vlan-tagged" && (1..=4094).contains(&p.pvid) {
+                    let entry = desired.entry(p.interface.clone()).or_default();
+                    if let Some(flags) = entry.get_mut(&p.pvid) {
+                        flags.0 = true;
+                    } else {
+                        entry.insert(p.pvid, (true, true));
+                    }
+                }
+            }
+
+            // 5. Diff and apply to kernel per device
+            for (dev, want) in desired {
+                if !Path::new(&format!("/sys/class/net/{dev}")).exists() {
+                    continue;
+                }
+                let is_self = dev == bridge_name;
+                let cur_out = std::process::Command::new(br_bin)
+                    .args(["vlan", "show", "dev", &dev])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                    .unwrap_or_default();
+                let current = Self::parse_bridge_vlan_show(&cur_out, &dev);
+
+                for (&vid, &cur_flags) in &current {
+                    if want.get(&vid) != Some(&cur_flags) {
+                        let vid_s = vid.to_string();
+                        if is_self {
+                            Self::run_cmd_best_effort(
+                                br_bin,
+                                &["vlan", "del", "vid", &vid_s, "dev", &dev, "self"],
+                            );
+                        } else {
+                            Self::run_cmd_best_effort(
+                                br_bin,
+                                &["vlan", "del", "vid", &vid_s, "dev", &dev],
+                            );
+                        }
+                    }
+                }
+                for (&vid, &(is_pvid, is_untagged)) in &want {
+                    if current.get(&vid) != Some(&(is_pvid, is_untagged)) {
+                        let vid_s = vid.to_string();
+                        let mut args: Vec<&str> = vec!["vlan", "add", "vid", &vid_s, "dev", &dev];
+                        if is_pvid {
+                            args.push("pvid");
+                        }
+                        if is_untagged {
+                            args.push("untagged");
+                        }
+                        if is_self {
+                            args.push("self");
+                        }
+                        Self::run_cmd_best_effort(br_bin, &args);
+                    }
+                }
+            }
+        }
         fn run_cmd_checked(bin: &str, args: &[&str]) -> Result<(), String> {
             match std::process::Command::new(bin).args(args).output() {
                 Ok(out) if out.status.success() => Ok(()),
@@ -2382,6 +2888,16 @@ pub mod native {
                 "/usr/sbin/tc"
             } else {
                 "tc"
+            }
+        }
+
+        fn bridge_bin() -> &'static str {
+            if Path::new("/sbin/bridge").exists() {
+                "/sbin/bridge"
+            } else if Path::new("/usr/sbin/bridge").exists() {
+                "/usr/sbin/bridge"
+            } else {
+                "bridge"
             }
         }
 
@@ -2674,6 +3190,77 @@ pub mod native {
                             "up"
                         };
                         Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                    }
+                }
+                "interface/gre" | "interface/ipip" | "interface/6to4" => {
+                    let mode = match table {
+                        "interface/gre" => "gre",
+                        "interface/ipip" => "ipip",
+                        _ => "sit",
+                    };
+                    let after_names: BTreeSet<&str> = after
+                        .iter()
+                        .filter_map(|r| r.get("name").map(String::as_str))
+                        .collect();
+                    for r in before {
+                        if let Some(name) = r.get("name")
+                            && !after_names.contains(name.as_str())
+                        {
+                            Self::run_cmd_best_effort(ip, &["tunnel", "del", name]);
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
+                    }
+                    for r in after {
+                        let Some(name) = r.get("name") else {
+                            continue;
+                        };
+                        if self.find_ifindex(name).is_err() {
+                            let mut args: Vec<String> = vec![
+                                "tunnel".into(),
+                                "add".into(),
+                                name.clone(),
+                                "mode".into(),
+                                mode.into(),
+                            ];
+                            if let Some(local) = r
+                                .get("local-address")
+                                .filter(|s| !s.is_empty() && *s != "0.0.0.0")
+                            {
+                                args.push("local".into());
+                                args.push(local.clone());
+                            }
+                            if let Some(remote) = r
+                                .get("remote-address")
+                                .filter(|s| !s.is_empty() && *s != "0.0.0.0")
+                            {
+                                args.push("remote".into());
+                                args.push(remote.clone());
+                            }
+                            args.push("ttl".into());
+                            args.push("255".into());
+                            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                            Self::run_cmd_checked(ip, &refs)?;
+                        }
+                        if let Some(mtu) = r.get("mtu").filter(|s| !s.is_empty() && *s != "auto") {
+                            Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, "mtu", mtu]);
+                        }
+                        let state = if r.get("disabled").map(String::as_str) == Some("yes") {
+                            "down"
+                        } else {
+                            "up"
+                        };
+                        Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                    }
+                }
+                "interface/bridge/vlan" => {
+                    let mut affected: BTreeSet<String> = BTreeSet::new();
+                    for r in before.iter().chain(after.iter()) {
+                        if let Some(br) = r.get("bridge").filter(|s| !s.is_empty()) {
+                            affected.insert(br.clone());
+                        }
+                    }
+                    for br in affected {
+                        self.reconcile_bridge_vlans(&br);
                     }
                 }
                 "queue/simple" | "queue/tree" | "queue/type" => {

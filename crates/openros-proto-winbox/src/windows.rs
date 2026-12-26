@@ -10,9 +10,10 @@ use openros_script::{ScriptVm, execute_cli_line};
 use openros_sys::SystemBackend;
 
 use crate::m2::{
-    ERR_FAILED, ERR_NO_ITEM, ERR_UNSUPPORTED, M2Message, STD_ADD, STD_COMMENT, STD_DISABLED,
-    STD_DYNAMIC, STD_GET, STD_ID, STD_ITEM_GET, STD_ITEM_SET, STD_LIST, STD_NAME, STD_REMOVE,
-    STD_SET, STD_SUBSCRIBE, STD_UNSUBSCRIBE,
+    ERR_FAILED, ERR_NO_ITEM, ERR_UNSUPPORTED, M2Message, STD_ADD, STD_CANCEL, STD_COMMENT,
+    STD_CURSOR, STD_DISABLED, STD_DYNAMIC, STD_FINISHED, STD_GET, STD_ID, STD_ITEM_GET,
+    STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_NEXT, STD_OBJECTS, STD_REMOVE, STD_SET,
+    STD_START, STD_SUBSCRIBE, STD_UNSUBSCRIBE,
 };
 use crate::{
     SessionState, base_reply, error_reply, ipv4_to_le_u32, le_u32_to_ipv4, list_reply,
@@ -83,7 +84,39 @@ fn num_to_proto(n: u32) -> String {
     }
 }
 
-// ---- Bridge Ports ([16, 2]) ----
+// ---- Bridge Ports ([16, 2]) & Bridge Settings ([20, 17]) ----
+
+fn encode_bridge_port_obj(
+    p: &openros_sys::BridgePortRecord,
+    ifaces: &[openros_sys::InterfaceRecord],
+) -> M2Message {
+    let mut o = M2Message::new();
+    o.add_u32(STD_ID, stable_obj_id(&p.id));
+    if let Some(pos) = ifaces.iter().position(|i| i.name == p.interface) {
+        o.add_u32(0x03, (pos + 1) as u32);
+    }
+    if let Some(pos) = ifaces.iter().position(|i| i.name == p.bridge) {
+        o.add_u32(0x04, (pos + 1) as u32);
+        o.add_u32(0x05, (pos + 1) as u32);
+    }
+    o.add_u32(0x13, u32::from(p.pvid));
+    let ft_code = match p.frame_types.as_str() {
+        "admit-only-vlan-tagged" => 1,
+        "admit-only-untagged-and-priority-tagged" => 2,
+        _ => 0,
+    };
+    o.add_u32(0x14, ft_code);
+    o.add_bool(0x15, p.ingress_filtering);
+    o.add_u32(0xD0, if p.disabled { 4 } else { 2 });
+    o.add_bool(0xCC, !p.disabled);
+    o.add_bool(0xCD, !p.disabled);
+    o.add_bool(0xD7, false);
+    o.add_bool(STD_DISABLED, p.disabled);
+    if !p.comment.is_empty() {
+        o.add_string(STD_COMMENT, &p.comment);
+    }
+    o
+}
 
 pub(crate) fn handle_bridge_ports<B: SystemBackend>(
     session: &SessionState,
@@ -96,25 +129,27 @@ pub(crate) fn handle_bridge_ports<B: SystemBackend>(
             let guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
             let ports = guard.backend().list_bridge_ports();
-            let mut objs = Vec::new();
-            for p in &ports {
-                let mut o = M2Message::new();
-                o.add_u32(STD_ID, stable_obj_id(&p.id));
-                if let Some(pos) = ifaces.iter().position(|i| i.name == p.interface) {
-                    o.add_u32(0x03, (pos + 1) as u32);
-                }
-                if let Some(pos) = ifaces.iter().position(|i| i.name == p.bridge) {
-                    o.add_u32(0x04, (pos + 1) as u32);
-                    o.add_u32(0x05, (pos + 1) as u32);
-                }
-                o.add_u32(0x13, u32::from(p.pvid));
-                o.add_bool(STD_DISABLED, p.disabled);
-                if !p.comment.is_empty() {
-                    o.add_string(STD_COMMENT, &p.comment);
-                }
-                objs.push(o);
-            }
+            let objs: Vec<M2Message> = ports
+                .iter()
+                .map(|p| encode_bridge_port_obj(p, &ifaces))
+                .collect();
             list_reply(msg, objs)
+        }
+        STD_GET => {
+            let Some(id) = msg.get_u32(STD_ID) else {
+                return base_reply(msg);
+            };
+            let guard = engine.lock().expect("engine mutex poisoned");
+            let ifaces = guard.backend().list_interfaces();
+            let ports = guard.backend().list_bridge_ports();
+            let Some(p) = ports.iter().find(|p| stable_obj_id(&p.id) == id) else {
+                return error_reply(msg, ERR_NO_ITEM, "Bridge port not found");
+            };
+            let mut rep = base_reply(msg);
+            for (k, v) in encode_bridge_port_obj(p, &ifaces).fields {
+                rep.fields.push((k, v));
+            }
+            rep
         }
         STD_ADD => {
             let mut guard = engine.lock().expect("engine mutex poisoned");
@@ -127,11 +162,36 @@ pub(crate) fn handle_bridge_ports<B: SystemBackend>(
             let Some(br) = ifaces.get(br_id.saturating_sub(1) as usize) else {
                 return error_reply(msg, ERR_NO_ITEM, "Bridge not found");
             };
-            let pvid = msg.get_u32(0x13).filter(|&v| v > 0).unwrap_or(1);
-            let cmd_str = format!(
-                "/interface bridge port add bridge={} interface={} pvid={pvid}",
-                br.name, iface.name
-            );
+            let pvid = msg
+                .get_u32(0x13)
+                .filter(|&v| (1..=4094).contains(&v))
+                .unwrap_or(1);
+            let mut parts = vec![
+                format!("bridge={}", br.name),
+                format!("interface={}", iface.name),
+                format!("pvid={pvid}"),
+            ];
+            if let Some(ft) = msg.get_u32(0x14) {
+                let ft_s = match ft {
+                    1 => "admit-only-vlan-tagged",
+                    2 => "admit-only-untagged-and-priority-tagged",
+                    _ => "admit-all",
+                };
+                parts.push(format!("frame-types={ft_s}"));
+            }
+            if let Some(ing) = msg.get_bool(0x15) {
+                parts.push(format!(
+                    "ingress-filtering={}",
+                    if ing { "yes" } else { "no" }
+                ));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+            }
+            let cmd_str = format!("/interface bridge port add {}", parts.join(" "));
             match guard.execute(&cmd_str, &session.username) {
                 Ok(out) => {
                     let id = out
@@ -147,32 +207,262 @@ pub(crate) fn handle_bridge_ports<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
                 return error_reply(msg, ERR_NO_ITEM, "Missing bridge port id");
-            };
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let ifaces = guard.backend().list_interfaces();
+            let ports = guard.backend().list_bridge_ports();
+            for &id in &ids {
+                let Some(rec) = ports.iter().find(|p| stable_obj_id(&p.id) == id) else {
+                    continue;
+                };
+                let mut parts = Vec::new();
+                if let Some(br_id) = msg.get_u32(0x04)
+                    && let Some(br) = ifaces.get(br_id.saturating_sub(1) as usize)
+                {
+                    parts.push(format!("bridge={}", br.name));
+                }
+                if let Some(if_id) = msg.get_u32(0x03)
+                    && let Some(iface) = ifaces.get(if_id.saturating_sub(1) as usize)
+                {
+                    parts.push(format!("interface={}", iface.name));
+                }
+                if let Some(pvid) = msg.get_u32(0x13).filter(|&v| (1..=4094).contains(&v)) {
+                    parts.push(format!("pvid={pvid}"));
+                }
+                if let Some(ft) = msg.get_u32(0x14) {
+                    let ft_s = match ft {
+                        1 => "admit-only-vlan-tagged",
+                        2 => "admit-only-untagged-and-priority-tagged",
+                        _ => "admit-all",
+                    };
+                    parts.push(format!("frame-types={ft_s}"));
+                }
+                if let Some(ing) = msg.get_bool(0x15) {
+                    parts.push(format!(
+                        "ingress-filtering={}",
+                        if ing { "yes" } else { "no" }
+                    ));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                }
+                if !parts.is_empty() {
+                    let cmd_str =
+                        format!("/interface bridge port set {} {}", rec.id, parts.join(" "));
+                    if let Err(e) = guard.execute(&cmd_str, &session.username) {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing bridge port id");
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let ports = guard.backend().list_bridge_ports();
-            let Some(rec) = ports.iter().find(|p| stable_obj_id(&p.id) == id) else {
-                return error_reply(msg, ERR_NO_ITEM, "Bridge port not found");
+            for &id in &ids {
+                let Some(rec) = ports.iter().find(|p| stable_obj_id(&p.id) == id) else {
+                    continue;
+                };
+                if let Err(e) = guard.execute(
+                    &format!("/interface bridge port remove {}", rec.id),
+                    &session.username,
+                ) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported bridge port command"),
+    }
+}
+
+pub(crate) fn handle_bridge_settings<B: SystemBackend>(
+    _session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    _engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_ITEM_GET | STD_GET | STD_LIST => {
+            let read_flag = |path: &str| {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(false)
             };
-            if let Err(e) = guard.execute(
-                &format!("/interface bridge port remove {}", rec.id),
-                &session.username,
-            ) {
-                return error_reply(msg, ERR_FAILED, &e);
+            let mut rep = base_reply(msg);
+            rep.add_bool(
+                0x3D,
+                read_flag("/proc/sys/net/bridge/bridge-nf-call-iptables"),
+            );
+            rep.add_bool(
+                0x3E,
+                read_flag("/proc/sys/net/bridge/bridge-nf-filter-vlan-tagged"),
+            );
+            rep.add_bool(
+                0x3F,
+                read_flag("/proc/sys/net/bridge/bridge-nf-filter-pppoe-tagged"),
+            );
+            rep.add_bool(0x40, true); // allow-fast-path
+            rep.add_bool(0x41, false);
+            rep.add_u64(0x42, 0);
+            rep.add_u64(0x43, 0);
+            rep.add_u64(0x44, 0);
+            rep.add_u64(0x45, 0);
+            rep
+        }
+        STD_SET => {
+            let write_flag = |path: &str, v: bool| {
+                if std::path::Path::new(path).exists() {
+                    let _ = std::fs::write(path, if v { "1\n" } else { "0\n" });
+                }
+            };
+            if let Some(v) = msg.get_bool(0x3D) {
+                write_flag("/proc/sys/net/bridge/bridge-nf-call-iptables", v);
+                write_flag("/proc/sys/net/bridge/bridge-nf-call-ip6tables", v);
+            }
+            if let Some(v) = msg.get_bool(0x3E) {
+                write_flag("/proc/sys/net/bridge/bridge-nf-filter-vlan-tagged", v);
+            }
+            if let Some(v) = msg.get_bool(0x3F) {
+                write_flag("/proc/sys/net/bridge/bridge-nf-filter-pppoe-tagged", v);
             }
             base_reply(msg)
         }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported bridge port command"),
+        _ => base_reply(msg),
     }
 }
 
 // ---- Firewall Tables ([20,3] filter, [20,5] nat, [20,7] mangle, [20,87] raw) ----
 
+fn parse_port_range_list(s: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for part in s.trim_start_matches('!').split(',').map(str::trim) {
+        if let Some((a, b)) = part.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+        {
+            out.push(lo);
+            out.push(hi);
+        } else if let Ok(p) = part.parse::<u32>() {
+            out.push(p);
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn format_port_range_list(arr: &[u32]) -> String {
+    let mut parts = Vec::new();
+    for chunk in arr.chunks(2) {
+        if chunk.len() == 2 {
+            if chunk[0] == chunk[1] {
+                parts.push(chunk[0].to_string());
+            } else {
+                parts.push(format!("{}-{}", chunk[0], chunk[1]));
+            }
+        }
+    }
+    parts.join(",")
+}
+
+fn conn_state_to_mask(s: &str) -> u32 {
+    let mut mask = 0u32;
+    for part in s.trim_start_matches('!').split(',').map(str::trim) {
+        match part {
+            "invalid" => mask |= 1 << 0,
+            "established" => mask |= 1 << 1,
+            "related" => mask |= 1 << 2,
+            "new" => mask |= 1 << 3,
+            "untracked" => mask |= 1 << 8,
+            _ => {}
+        }
+    }
+    mask
+}
+
+fn mask_to_conn_state(mask: u32) -> String {
+    let mut out = Vec::new();
+    for (bit, name) in [
+        (0, "invalid"),
+        (1, "established"),
+        (2, "related"),
+        (3, "new"),
+        (8, "untracked"),
+    ] {
+        if (mask & (1 << bit)) != 0 {
+            out.push(name);
+        }
+    }
+    out.join(",")
+}
+
+pub(crate) fn handle_firewall_chains<B: SystemBackend>(
+    msg: &M2Message,
+    engine: &Arc<Mutex<Engine<B>>>,
+    table: &str,
+    ipv6: bool,
+) -> M2Message {
+    let mut names: Vec<String> = match table {
+        "filter" => vec!["input".into(), "forward".into(), "output".into()],
+        "nat" => vec!["srcnat".into(), "dstnat".into()],
+        "mangle" => vec![
+            "prerouting".into(),
+            "input".into(),
+            "forward".into(),
+            "output".into(),
+            "postrouting".into(),
+        ],
+        _ => vec!["prerouting".into(), "output".into()],
+    };
+    {
+        let guard = engine.lock().expect("engine mutex poisoned");
+        if ipv6 {
+            for r in guard.backend().list_generic(&format!("ipv6/firewall/{table}")) {
+                if let Some(ch) = r.get("chain")
+                    && !ch.is_empty()
+                    && !names.contains(ch)
+                {
+                    names.push(ch.clone());
+                }
+            }
+        } else {
+            for r in guard.backend().list_firewall_rules(table) {
+                if !r.chain.is_empty() && !names.contains(&r.chain) {
+                    names.push(r.chain);
+                }
+            }
+        }
+    }
+    let objs: Vec<M2Message> = names
+        .into_iter()
+        .map(|n| {
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, stable_obj_id(&n));
+            o.add_string(STD_NAME, n);
+            o
+        })
+        .collect();
+    list_reply(msg, objs)
+}
+
 pub(crate) fn handle_firewall<B: SystemBackend>(
-    session: &SessionState,
+    session: &mut SessionState,
     msg: &M2Message,
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
@@ -180,19 +470,26 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
 ) -> M2Message {
     let counters = openros_firewall::read_nft_rule_counters();
     let encode_rule = |r: &openros_sys::FirewallRuleRecord,
-                       ifaces: &[openros_sys::InterfaceRecord]| {
+                       next_id: u32,
+                       ifaces: &[openros_sys::InterfaceRecord],
+                       iface_lists: &[openros_sys::InterfaceListRecord],
+                       offsets: &std::collections::BTreeMap<String, (u64, u64)>| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, stable_obj_id(&r.id));
+        o.add_u32(STD_NEXT, next_id);
         o.add_string(0x27, &r.chain);
         o.add_u32(0x28, action_to_code(&r.action));
-        if let Some(&(pkts, bytes)) = counters.get(&r.id) {
-            o.add_u64(0x40, pkts);
-            o.add_u64(0x41, bytes);
-        }
+        let (raw_pkts, raw_bytes) = counters.get(&r.id).copied().unwrap_or((0, 0));
+        let (off_pkts, off_bytes) = offsets.get(&r.id).copied().unwrap_or((0, 0));
+        // Official RouterOS 7.24.8 WinBox 4 counter wire IDs: q2710 = Bytes, q2711 = Packets
+        o.add_u64(0x2710, raw_bytes.saturating_sub(off_bytes));
+        o.add_u64(0x2711, raw_pkts.saturating_sub(off_pkts));
+
         if let Some(p) = r.params.get("protocol")
             && let Some(num) = proto_to_num(p)
         {
             o.add_bool(0x194, true);
+            o.add_bool(0x16, p.starts_with('!'));
             o.add_u32(0x0B, num);
         }
         if let Some(in_if) = r.params.get("in-interface")
@@ -201,6 +498,7 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                 .position(|i| i.name == in_if.trim_start_matches('!'))
         {
             o.add_bool(0x190, true);
+            o.add_bool(0x19, in_if.starts_with('!'));
             o.add_u32(0x01, (pos + 1) as u32);
         }
         if let Some(out_if) = r.params.get("out-interface")
@@ -209,13 +507,33 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                 .position(|i| i.name == out_if.trim_start_matches('!'))
         {
             o.add_bool(0x191, true);
+            o.add_bool(0x1A, out_if.starts_with('!'));
             o.add_u32(0x02, (pos + 1) as u32);
+        }
+        if let Some(in_l) = r.params.get("in-interface-list")
+            && let Some(l) = iface_lists
+                .iter()
+                .find(|l| l.name == in_l.trim_start_matches('!'))
+        {
+            o.add_bool(0xBBA, true);
+            o.add_bool(0x7D2, in_l.starts_with('!'));
+            o.add_u32(0x44E, stable_obj_id(&l.id));
+        }
+        if let Some(out_l) = r.params.get("out-interface-list")
+            && let Some(l) = iface_lists
+                .iter()
+                .find(|l| l.name == out_l.trim_start_matches('!'))
+        {
+            o.add_bool(0xBBB, true);
+            o.add_bool(0x7D3, out_l.starts_with('!'));
+            o.add_u32(0x44F, stable_obj_id(&l.id));
         }
         if let Some(src) = r.params.get("src-address")
             && let Some((std::net::IpAddr::V4(ip), pfx)) =
                 openros_model::Value::parse_cidr(src.trim_start_matches('!'))
         {
             o.add_bool(0x1A2, true);
+            o.add_bool(0xC8, src.starts_with('!'));
             o.add_u32(0x32, ipv4_to_le_u32(ip));
             o.add_u32(0x33, prefix_to_mask_le(pfx));
         }
@@ -224,8 +542,66 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                 openros_model::Value::parse_cidr(dst.trim_start_matches('!'))
         {
             o.add_bool(0x1A3, true);
+            o.add_bool(0xCA, dst.starts_with('!'));
             o.add_u32(0x34, ipv4_to_le_u32(ip));
             o.add_u32(0x35, prefix_to_mask_le(pfx));
+        }
+        if let Some(sal) = r.params.get("src-address-list") {
+            o.add_bool(0x1B3, true);
+            o.add_bool(0xD5, sal.starts_with('!'));
+            o.add_string(0x59, sal.trim_start_matches('!'));
+        }
+        if let Some(dal) = r.params.get("dst-address-list") {
+            o.add_bool(0x1B4, true);
+            o.add_bool(0xD6, dal.starts_with('!'));
+            o.add_string(0x5A, dal.trim_start_matches('!'));
+        }
+        if let Some(sp) = r.params.get("src-port") {
+            let arr = parse_port_range_list(sp);
+            if !arr.is_empty() {
+                o.add_bool(0x1B7, true);
+                o.add_bool(0xD7, sp.starts_with('!'));
+                o.add_u32_array(0x62, arr);
+            }
+        }
+        if let Some(dp) = r.params.get("dst-port") {
+            let arr = parse_port_range_list(dp);
+            if !arr.is_empty() {
+                o.add_bool(0x1B8, true);
+                o.add_bool(0xD8, dp.starts_with('!'));
+                o.add_u32_array(0x63, arr);
+            }
+        }
+        if let Some(cs) = r.params.get("connection-state") {
+            let mask = conn_state_to_mask(cs);
+            if mask != 0 {
+                o.add_bool(0x1A1, true);
+                o.add_bool(0xE2, cs.starts_with('!'));
+                o.add_u32(0x81, mask);
+            }
+        }
+        if let Some(jt) = r.params.get("jump-target") {
+            o.add_string(0x29, jt);
+        }
+        if let Some(to_a) = r.params.get("to-addresses")
+            && let Ok(ip) = Ipv4Addr::from_str(to_a.split('/').next().unwrap_or(to_a))
+        {
+            o.add_bool(0x3EE, true);
+            o.add_u32(0x3E8, ipv4_to_le_u32(ip));
+            o.add_u32(0x3E9, ipv4_to_le_u32(ip));
+        }
+        if let Some(to_p) = r.params.get("to-ports")
+            && let Ok(p) = to_p.split('-').next().unwrap_or(to_p).parse::<u32>()
+        {
+            o.add_bool(0x3EF, true);
+            o.add_u32(0x3EA, p);
+            o.add_u32(0x3EB, p);
+        }
+        if r.params.get("log").map(String::as_str) == Some("yes") {
+            o.add_bool(0x80, true);
+        }
+        if let Some(lp) = r.params.get("log-prefix") {
+            o.add_string(0x2D, lp);
         }
         o.add_bool(STD_DISABLED, r.disabled);
         if !r.comment.is_empty() {
@@ -234,12 +610,138 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         o
     };
 
+    let append_matchers = |parts: &mut Vec<String>,
+                           ifaces: &[openros_sys::InterfaceRecord],
+                           iface_lists: &[openros_sys::InterfaceListRecord]| {
+        if msg.get_bool(0x194) == Some(true)
+            && let Some(p) = msg.get_u32(0x0B)
+        {
+            let neg = if msg.get_bool(0x16) == Some(true) { "!" } else { "" };
+            parts.push(format!("protocol={neg}{}", num_to_proto(p)));
+        }
+        if msg.get_bool(0x190) == Some(true)
+            && let Some(id) = msg.get_u32(0x01)
+            && let Some(iface) = ifaces.get(id.saturating_sub(1) as usize)
+        {
+            let neg = if msg.get_bool(0x19) == Some(true) { "!" } else { "" };
+            parts.push(format!("in-interface={neg}{}", iface.name));
+        }
+        if msg.get_bool(0x191) == Some(true)
+            && let Some(id) = msg.get_u32(0x02)
+            && let Some(iface) = ifaces.get(id.saturating_sub(1) as usize)
+        {
+            let neg = if msg.get_bool(0x1A) == Some(true) { "!" } else { "" };
+            parts.push(format!("out-interface={neg}{}", iface.name));
+        }
+        if msg.get_bool(0xBBA) == Some(true)
+            && let Some(id) = msg.get_u32(0x44E)
+            && let Some(l) = iface_lists.iter().find(|l| stable_obj_id(&l.id) == id)
+        {
+            let neg = if msg.get_bool(0x7D2) == Some(true) { "!" } else { "" };
+            parts.push(format!("in-interface-list={neg}{}", l.name));
+        }
+        if msg.get_bool(0xBBB) == Some(true)
+            && let Some(id) = msg.get_u32(0x44F)
+            && let Some(l) = iface_lists.iter().find(|l| stable_obj_id(&l.id) == id)
+        {
+            let neg = if msg.get_bool(0x7D3) == Some(true) { "!" } else { "" };
+            parts.push(format!("out-interface-list={neg}{}", l.name));
+        }
+        if msg.get_bool(0x1A2) == Some(true)
+            && let Some(ip_u32) = msg.get_u32(0x32)
+        {
+            let mask_u32 = msg.get_u32(0x33).unwrap_or(0xFFFF_FFFF);
+            let pfx = u32::from(le_u32_to_ipv4(mask_u32)).leading_ones();
+            let neg = if msg.get_bool(0xC8) == Some(true) { "!" } else { "" };
+            parts.push(format!("src-address={neg}{}/{pfx}", le_u32_to_ipv4(ip_u32)));
+        }
+        if msg.get_bool(0x1A3) == Some(true)
+            && let Some(ip_u32) = msg.get_u32(0x34)
+        {
+            let mask_u32 = msg.get_u32(0x35).unwrap_or(0xFFFF_FFFF);
+            let pfx = u32::from(le_u32_to_ipv4(mask_u32)).leading_ones();
+            let neg = if msg.get_bool(0xCA) == Some(true) { "!" } else { "" };
+            parts.push(format!("dst-address={neg}{}/{pfx}", le_u32_to_ipv4(ip_u32)));
+        }
+        if msg.get_bool(0x1B3) == Some(true)
+            && let Some(sal) = msg.get_text(0x59)
+        {
+            let neg = if msg.get_bool(0xD5) == Some(true) { "!" } else { "" };
+            parts.push(format!("src-address-list={neg}{sal}"));
+        }
+        if msg.get_bool(0x1B4) == Some(true)
+            && let Some(dal) = msg.get_text(0x5A)
+        {
+            let neg = if msg.get_bool(0xD6) == Some(true) { "!" } else { "" };
+            parts.push(format!("dst-address-list={neg}{dal}"));
+        }
+        if msg.get_bool(0x1B7) == Some(true)
+            && let Some(arr) = msg.get_u32_array(0x62)
+        {
+            let p = format_port_range_list(arr);
+            if !p.is_empty() {
+                let neg = if msg.get_bool(0xD7) == Some(true) { "!" } else { "" };
+                parts.push(format!("src-port={neg}{p}"));
+            }
+        }
+        if msg.get_bool(0x1B8) == Some(true)
+            && let Some(arr) = msg.get_u32_array(0x63)
+        {
+            let p = format_port_range_list(arr);
+            if !p.is_empty() {
+                let neg = if msg.get_bool(0xD8) == Some(true) { "!" } else { "" };
+                parts.push(format!("dst-port={neg}{p}"));
+            }
+        }
+        if msg.get_bool(0x1A1) == Some(true)
+            && let Some(mask) = msg.get_u32(0x81)
+        {
+            let cs = mask_to_conn_state(mask);
+            if !cs.is_empty() {
+                let neg = if msg.get_bool(0xE2) == Some(true) { "!" } else { "" };
+                parts.push(format!("connection-state={neg}{cs}"));
+            }
+        }
+        if let Some(jt) = msg.get_text(0x29).filter(|s| !s.is_empty()) {
+            parts.push(format!("jump-target={jt}"));
+        }
+        if msg.get_bool(0x3EE) == Some(true)
+            && let Some(ip_u32) = msg.get_u32(0x3E8)
+        {
+            parts.push(format!("to-addresses={}", le_u32_to_ipv4(ip_u32)));
+        }
+        if msg.get_bool(0x3EF) == Some(true)
+            && let Some(p_lo) = msg.get_u32(0x3EA)
+        {
+            let p_hi = msg.get_u32(0x3EB).unwrap_or(p_lo);
+            if p_hi > p_lo {
+                parts.push(format!("to-ports={p_lo}-{p_hi}"));
+            } else {
+                parts.push(format!("to-ports={p_lo}"));
+            }
+        }
+        if let Some(lp) = msg.get_text(0x2D).filter(|s| !s.is_empty()) {
+            parts.push(format!("log-prefix=\"{}\"", escape_q(&lp)));
+        }
+    };
+
     match cmd {
         STD_LIST => {
             let guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
+            let iface_lists = guard.backend().list_interface_lists();
             let rules = guard.backend().list_firewall_rules(table);
-            let objs: Vec<M2Message> = rules.iter().map(|r| encode_rule(r, &ifaces)).collect();
+            let objs: Vec<M2Message> = rules
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let next_id = rules
+                        .get(i + 1)
+                        .map(|n| stable_obj_id(&n.id))
+                        .unwrap_or(0xFFFF_FFFF);
+                    encode_rule(r, next_id, &ifaces, &iface_lists, &session.fw_counter_offsets)
+                })
+                .collect();
             list_reply(msg, objs)
         }
         STD_GET => {
@@ -248,17 +750,32 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
             };
             let guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
+            let iface_lists = guard.backend().list_interface_lists();
             let rules = guard.backend().list_firewall_rules(table);
-            let Some(rule) = rules.iter().find(|r| stable_obj_id(&r.id) == id) else {
+            let Some(pos) = rules.iter().position(|r| stable_obj_id(&r.id) == id) else {
                 return error_reply(msg, ERR_NO_ITEM, "Firewall rule not found");
             };
+            let next_id = rules
+                .get(pos + 1)
+                .map(|n| stable_obj_id(&n.id))
+                .unwrap_or(0xFFFF_FFFF);
             let mut rep = base_reply(msg);
-            rep.fields.extend(encode_rule(rule, &ifaces).fields);
+            rep.fields.extend(
+                encode_rule(
+                    &rules[pos],
+                    next_id,
+                    &ifaces,
+                    &iface_lists,
+                    &session.fw_counter_offsets,
+                )
+                .fields,
+            );
             rep
         }
         STD_ADD => {
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
+            let iface_lists = guard.backend().list_interface_lists();
             let chain = msg.get_text(0x27).unwrap_or_else(|| {
                 if table == "nat" {
                     "srcnat".into()
@@ -270,36 +787,9 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
             let mut parts = vec![format!(
                 "/ip firewall {table} add chain={chain} action={action}"
             )];
-            if msg.get_bool(0x194) == Some(true)
-                && let Some(p) = msg.get_u32(0x0B)
-            {
-                parts.push(format!("protocol={}", num_to_proto(p)));
-            }
-            if msg.get_bool(0x190) == Some(true)
-                && let Some(id) = msg.get_u32(0x01)
-                && let Some(iface) = ifaces.get(id.saturating_sub(1) as usize)
-            {
-                parts.push(format!("in-interface={}", iface.name));
-            }
-            if msg.get_bool(0x191) == Some(true)
-                && let Some(id) = msg.get_u32(0x02)
-                && let Some(iface) = ifaces.get(id.saturating_sub(1) as usize)
-            {
-                parts.push(format!("out-interface={}", iface.name));
-            }
-            if msg.get_bool(0x1A2) == Some(true)
-                && let Some(ip_u32) = msg.get_u32(0x32)
-            {
-                let mask_u32 = msg.get_u32(0x33).unwrap_or(0xFFFF_FFFF);
-                let pfx = u32::from(le_u32_to_ipv4(mask_u32)).leading_ones();
-                parts.push(format!("src-address={}/{pfx}", le_u32_to_ipv4(ip_u32)));
-            }
-            if msg.get_bool(0x1A3) == Some(true)
-                && let Some(ip_u32) = msg.get_u32(0x34)
-            {
-                let mask_u32 = msg.get_u32(0x35).unwrap_or(0xFFFF_FFFF);
-                let pfx = u32::from(le_u32_to_ipv4(mask_u32)).leading_ones();
-                parts.push(format!("dst-address={}/{pfx}", le_u32_to_ipv4(ip_u32)));
+            append_matchers(&mut parts, &ifaces, &iface_lists);
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
             }
             if let Some(c) = msg.get_text(STD_COMMENT)
                 && !c.is_empty()
@@ -322,48 +812,125 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
             }
         }
         STD_SET => {
-            let Some(id) = msg.get_u32(STD_ID) else {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
                 return error_reply(msg, ERR_NO_ITEM, "Missing rule id");
-            };
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
-            let rules = guard.backend().list_firewall_rules(table);
-            let Some(rec) = rules.iter().find(|r| stable_obj_id(&r.id) == id) else {
-                return error_reply(msg, ERR_NO_ITEM, "Firewall rule not found");
-            };
-            let mut parts = vec![format!("/ip firewall {table} set {}", rec.id)];
-            if let Some(c) = msg.get_text(0x27) {
-                parts.push(format!("chain={c}"));
+            let ifaces = guard.backend().list_interfaces();
+            let iface_lists = guard.backend().list_interface_lists();
+            for &id in &ids {
+                let rules = guard.backend().list_firewall_rules(table);
+                let Some(rec) = rules.iter().find(|r| stable_obj_id(&r.id) == id).cloned() else {
+                    continue;
+                };
+                let mut parts = vec![format!("/ip firewall {table} set {}", rec.id)];
+                if let Some(c) = msg.get_text(0x27) {
+                    parts.push(format!("chain={c}"));
+                }
+                if let Some(a) = msg.get_u32(0x28) {
+                    parts.push(format!("action={}", code_to_action(a)));
+                }
+                append_matchers(&mut parts, &ifaces, &iface_lists);
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                }
+                if parts.len() > 1
+                    && let Err(e) = guard.execute(&parts.join(" "), &session.username)
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
             }
-            if let Some(a) = msg.get_u32(0x28) {
-                parts.push(format!("action={}", code_to_action(a)));
-            }
-            if let Some(dis) = msg.get_bool(STD_DISABLED) {
-                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
-            }
-            if let Some(c) = msg.get_text(STD_COMMENT) {
-                parts.push(format!("comment=\"{}\"", escape_q(&c)));
-            }
-            if let Err(e) = guard.execute(&parts.join(" "), &session.username) {
-                return error_reply(msg, ERR_FAILED, &e);
-            }
-            base_reply(msg)
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
         }
         STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing rule id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            for &id in &ids {
+                let rules = guard.backend().list_firewall_rules(table);
+                let Some(rec) = rules.iter().find(|r| stable_obj_id(&r.id) == id).cloned() else {
+                    continue;
+                };
+                session.fw_counter_offsets.remove(&rec.id);
+                if let Err(e) = guard.execute(
+                    &format!("/ip firewall {table} remove {}", rec.id),
+                    &session.username,
+                ) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
+        }
+        STD_MOVE => {
             let Some(id) = msg.get_u32(STD_ID) else {
                 return error_reply(msg, ERR_NO_ITEM, "Missing rule id");
             };
+            let before = msg.get_u32(STD_NEXT).unwrap_or(0xFFFF_FFFF);
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let rules = guard.backend().list_firewall_rules(table);
-            let Some(rec) = rules.iter().find(|r| stable_obj_id(&r.id) == id) else {
+            let Some(src_rec) = rules.iter().find(|r| stable_obj_id(&r.id) == id).cloned() else {
                 return error_reply(msg, ERR_NO_ITEM, "Firewall rule not found");
             };
+            let dest_idx = if before == 0xFFFF_FFFF {
+                rules.len().saturating_sub(1)
+            } else {
+                rules
+                    .iter()
+                    .position(|r| stable_obj_id(&r.id) == before)
+                    .unwrap_or(rules.len().saturating_sub(1))
+            };
             if let Err(e) = guard.execute(
-                &format!("/ip firewall {table} remove {}", rec.id),
+                &format!("/ip firewall {table} move {} destination={dest_idx}", src_rec.id),
                 &session.username,
             ) {
                 return error_reply(msg, ERR_FAILED, &e);
             }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, id);
+            rep
+        }
+        1 => {
+            // Reset All Counters in this firewall table
+            let rules = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                guard.backend().list_firewall_rules(table)
+            };
+            for r in rules {
+                if let Some(&(pkts, bytes)) = counters.get(&r.id) {
+                    session.fw_counter_offsets.insert(r.id, (pkts, bytes));
+                }
+            }
             base_reply(msg)
+        }
+        2 => {
+            // Reset Counters for selected rule(s)
+            let ids = msg.get_target_ids();
+            let rules = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                guard.backend().list_firewall_rules(table)
+            };
+            for &id in &ids {
+                if let Some(r) = rules.iter().find(|r| stable_obj_id(&r.id) == id)
+                    && let Some(&(pkts, bytes)) = counters.get(&r.id)
+                {
+                    session.fw_counter_offsets.insert(r.id.clone(), (pkts, bytes));
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
         }
         STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
         _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported firewall command"),
@@ -804,7 +1371,7 @@ pub(crate) fn handle_dhcp_leases<B: SystemBackend>(
     }
 }
 
-// ---- DNS Settings ([14, 1]) & DNS Static ([14, 3]) ----
+// ---- DNS Settings ([14, 2] RouterOS 7 / [14, 1] legacy) & DNS Static ([14, 3]) ----
 
 pub(crate) fn handle_dns_settings<B: SystemBackend>(
     session: &SessionState,
@@ -813,33 +1380,85 @@ pub(crate) fn handle_dns_settings<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
     match cmd {
-        STD_ITEM_GET => {
+        STD_ITEM_GET | STD_GET => {
             let dns = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 guard.backend().dns_settings()
             };
             let mut rep = base_reply(msg);
-            let ips: Vec<u32> = dns
-                .servers
-                .iter()
-                .filter_map(|s| Ipv4Addr::from_str(s).ok().map(ipv4_to_le_u32))
-                .collect();
-            if !ips.is_empty() {
-                rep.add_u32_array(0x01, ips);
+            // RouterOS 7.24.8 DNS Settings fields ([14, 2]):
+            // Ma (0x0A) = Servers (array of addr M2 submsgs), b3 (0x03) = Allow Remote Requests, u16 (0x16) = VRF (1 = main)
+            let mut server_msgs = Vec::new();
+            let mut legacy_ips = Vec::new();
+            for s in &dns.servers {
+                if let Ok(ip4) = Ipv4Addr::from_str(s) {
+                    let le = ipv4_to_le_u32(ip4);
+                    legacy_ips.push(le);
+                    let mut m = M2Message::new();
+                    m.add_u32(0xFEFF1F, 1); // FAMILY = IPV4
+                    m.add_u32(0xFEFF20, le);
+                    server_msgs.push(m);
+                } else if let Ok(ip6) = std::net::Ipv6Addr::from_str(s) {
+                    let mut m = M2Message::new();
+                    m.add_u32(0xFEFF1F, 2); // FAMILY = IPV6
+                    m.add_ip6(0xFEFF21, ip6.octets());
+                    server_msgs.push(m);
+                }
             }
-            rep.add_bool(0x02, dns.allow_remote_requests);
+            if !server_msgs.is_empty() {
+                rep.add_msg_array(0x0A, server_msgs);
+            }
+            if !legacy_ips.is_empty() {
+                rep.add_u32_array(0x01, legacy_ips);
+            }
+            rep.add_bool(0x03, dns.allow_remote_requests);
+            rep.add_bool(0x02, dns.allow_remote_requests); // legacy
+            rep.add_u32(0x16, 1); // VRF = main (built-in id 1)
+            rep.add_u32(0x09, 4096); // Max UDP Packet Size
+            rep.add_u32(0x0C, 2000); // Query Server Timeout (2.000s)
+            rep.add_u32(0x0D, 10000); // Query Total Timeout (10.000s)
+            rep.add_u32(0x0E, 100); // Max Concurrent Queries
+            rep.add_u32(0x0F, 20); // Max Concurrent TCP Sessions
+            rep.add_u32(0x04, 2048); // Cache Size (KiB)
+            rep.add_u32(0x06, 604_800); // Cache Max TTL (7d)
+            rep.add_u32(0x05, 0); // Cache Used (KiB)
             rep
         }
-        STD_ITEM_SET => {
+        STD_ITEM_SET | STD_SET => {
             let mut parts = vec!["/ip dns set".to_string()];
-            if let Some(ips) = msg.get_u32_array(0x01) {
-                let list: Vec<String> = ips
-                    .iter()
-                    .map(|&v| le_u32_to_ipv4(v).to_string())
-                    .collect();
+            // Parse RouterOS 7 Ma (0x0A) array of addr submsgs OR legacy U1 (0x01)
+            let mut servers_out: Option<Vec<String>> = None;
+            for (k, v) in &msg.fields {
+                if *k == 0x0A
+                    && let crate::m2::M2Value::MsgArray(arr) = v
+                {
+                    let mut list = Vec::new();
+                    for sub in arr {
+                        if let Some(ip_u32) = sub.get_u32(0xFEFF20) {
+                            list.push(le_u32_to_ipv4(ip_u32).to_string());
+                        } else if let Some(ip6) = sub.get_ip6(0xFEFF21) {
+                            list.push(std::net::Ipv6Addr::from(ip6).to_string());
+                        } else if let Some(host) = sub.get_text(0xFEFF26).filter(|s| !s.is_empty())
+                        {
+                            list.push(host);
+                        }
+                    }
+                    servers_out = Some(list);
+                }
+            }
+            if servers_out.is_none()
+                && let Some(ips) = msg.get_u32_array(0x01)
+            {
+                servers_out = Some(
+                    ips.iter()
+                        .map(|&v| le_u32_to_ipv4(v).to_string())
+                        .collect(),
+                );
+            }
+            if let Some(list) = servers_out {
                 parts.push(format!("servers={}", list.join(",")));
             }
-            if let Some(allow) = msg.get_bool(0x02) {
+            if let Some(allow) = msg.get_bool(0x03).or_else(|| msg.get_bool(0x02)) {
                 parts.push(format!(
                     "allow-remote-requests={}",
                     if allow { "yes" } else { "no" }
@@ -1628,6 +2247,33 @@ pub(crate) fn handle_queue_types<B: SystemBackend>(
 
 // ---- NTP Client ([47, 1]) ----
 
+fn make_ntp_addr_msg(host: &str) -> M2Message {
+    let mut m = M2Message::new();
+    if let Ok(ip4) = Ipv4Addr::from_str(host) {
+        m.add_u32(0xFEFF1F, 1);
+        m.add_u32(0xFEFF20, ipv4_to_le_u32(ip4));
+    } else if let Ok(ip6) = std::net::Ipv6Addr::from_str(host) {
+        m.add_u32(0xFEFF1F, 2);
+        m.add_ip6(0xFEFF21, ip6.octets());
+    } else {
+        m.add_u32(0xFEFF1F, 0);
+        m.add_string(0xFEFF26, host);
+    }
+    m
+}
+
+fn extract_addr_submsg(sub: &M2Message) -> Option<String> {
+    if let Some(ip4) = sub.get_u32(0xFEFF20) {
+        return Some(le_u32_to_ipv4(ip4).to_string());
+    }
+    if let Some(ip6) = sub.get_ip6(0xFEFF21) {
+        return Some(std::net::Ipv6Addr::from(ip6).to_string());
+    }
+    sub.get_text(0xFEFF26)
+        .or_else(|| sub.get_text(0xFEFF27))
+        .filter(|s| !s.is_empty())
+}
+
 pub(crate) fn handle_ntp_client<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -1649,19 +2295,54 @@ pub(crate) fn handle_ntp_client<B: SystemBackend>(
             let status_code = match row.get("status").map(String::as_str).unwrap_or("stopped") {
                 "synchronized" => 2,
                 "waiting" => 1,
-                _ => 0,
+                _ => if enabled { 1 } else { 0 },
             };
             let mut rep = base_reply(msg);
             rep.add_bool(0x04, enabled);
             rep.add_u32(0x01, 0); // unicast
+            rep.add_u32(0x14, 1); // VRF = main (built-in id 1)
             rep.add_u32(0x03, status_code);
-            rep.add_u32(0x65, if status_code == 2 { 2 } else { 0 });
+            rep.add_u32(0x0E, 0); // Freq. Drift (0.000 PPM)
+            let servers_raw = row.get("servers").map(String::as_str).unwrap_or("");
+            let srv_msgs: Vec<M2Message> = servers_raw
+                .split([',', ' '])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(make_ntp_addr_msg)
+                .collect();
+            if !srv_msgs.is_empty() {
+                rep.add_msg_array(0x0D, srv_msgs);
+            }
+            if status_code == 2 {
+                if let Some(synced) = row.get("synced-server").filter(|s| !s.is_empty()) {
+                    rep.add_msg(0x64, make_ntp_addr_msg(synced));
+                }
+                let stratum: u32 = row
+                    .get("synced-stratum")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(2);
+                rep.add_u32(0x65, stratum);
+                let off_ms: i64 = row
+                    .get("system-offset")
+                    .and_then(|s| s.trim_end_matches("ms").parse().ok())
+                    .unwrap_or(0);
+                rep.add_u32(0x67, off_ms as i32 as u32);
+            }
             rep
         }
-        STD_ITEM_SET => {
+        STD_ITEM_SET | STD_SET => {
             let mut parts = vec!["/system ntp client set".to_string()];
             if let Some(en) = msg.get_bool(0x04) {
                 parts.push(format!("enabled={}", if en { "yes" } else { "no" }));
+            }
+            // Extract Md (0x0D) NTP Servers MsgArray
+            for (k, v) in &msg.fields {
+                if *k == 0x0D
+                    && let crate::m2::M2Value::MsgArray(arr) = v
+                {
+                    let srvs: Vec<String> = arr.iter().filter_map(extract_addr_submsg).collect();
+                    parts.push(format!("servers=\"{}\"", escape_q(&srvs.join(","))));
+                }
             }
             if parts.len() > 1 {
                 let mut guard = engine.lock().expect("engine mutex poisoned");
@@ -1671,8 +2352,428 @@ pub(crate) fn handle_ntp_client<B: SystemBackend>(
             }
             base_reply(msg)
         }
+        crate::m2::STD_POLL => {
+            // NTP Peers query ([47, 1] POLL)
+            let row = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                guard
+                    .backend()
+                    .list_generic("system/ntp/client")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            };
+            let mut objs = Vec::new();
+            if let Some(synced) = row.get("synced-server").filter(|s| !s.is_empty()) {
+                let mut o = M2Message::new();
+                o.add_u32(STD_ID, 1);
+                o.add_string(0x1F5, "unicast");
+                o.add_msg(0x1F4, make_ntp_addr_msg(synced));
+                o.add_string(0x1FB, "SNTP");
+                let stratum: u32 = row
+                    .get("synced-stratum")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(2);
+                o.add_u32(0x1F6, stratum);
+                o.add_u32(0x1F7, 6);
+                o.add_u32(0x1F8, 6);
+                objs.push(o);
+            }
+            let mut rep = base_reply(msg);
+            rep.add_msg_array(STD_OBJECTS, objs);
+            rep.add_bool(STD_FINISHED, true);
+            rep
+        }
+        1 => base_reply(msg), // Reset Drift
         STD_LIST => list_reply(msg, Vec::new()),
         STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_ntp_servers<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let get_servers = |g: &Engine<B>| -> Vec<String> {
+        g.backend()
+            .list_generic("system/ntp/client")
+            .into_iter()
+            .next()
+            .and_then(|r| r.get("servers").cloned())
+            .map(|s| {
+                s.split([',', ' '])
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    match cmd {
+        STD_LIST => {
+            let srvs = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                get_servers(&g)
+            };
+            let objs: Vec<M2Message> = srvs
+                .iter()
+                .map(|s| {
+                    let mut o = M2Message::new();
+                    o.add_u32(STD_ID, stable_obj_id(s));
+                    o.add_msg(0x01, make_ntp_addr_msg(s));
+                    o.add_u32(0x02, 6);
+                    o.add_u32(0x03, 10);
+                    o.add_bool(0x04, true);
+                    o.add_bool(STD_DISABLED, false);
+                    o
+                })
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let Some(addr) = msg.get_msg(0x01).and_then(extract_addr_submsg) else {
+                return error_reply(msg, ERR_FAILED, "Missing NTP server address");
+            };
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut srvs = get_servers(&g);
+            if !srvs.contains(&addr) {
+                srvs.push(addr.clone());
+            }
+            if let Err(e) = g.execute(
+                &format!("/system ntp client set servers=\"{}\"", escape_q(&srvs.join(","))),
+                &session.username,
+            ) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, stable_obj_id(&addr));
+            rep
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let srvs: Vec<String> = get_servers(&g)
+                .into_iter()
+                .filter(|s| !ids.contains(&stable_obj_id(s)))
+                .collect();
+            let _ = g.execute(
+                &format!("/system ntp client set servers=\"{}\"", escape_q(&srvs.join(","))),
+                &session.username,
+            );
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        _ => base_reply(msg),
+    }
+}
+
+// ---- System Resources Sub-Windows: Hardware ([6, 2]), CPU ([24, 2] LIST), IRQ ([20, 57]), RPS ([20, 58]) ----
+
+pub(crate) fn handle_resources_hardware(msg: &M2Message) -> M2Message {
+    let mut objs = Vec::new();
+    let mut next_id = 1u32;
+
+    // 1. Enumerate PCI devices from /sys/bus/pci/devices
+    if let Ok(rd) = std::fs::read_dir("/sys/bus/pci/devices") {
+        let mut slots: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        slots.sort();
+        for slot in slots {
+            let base = format!("/sys/bus/pci/devices/{slot}");
+            let read_trim = |f: &str| -> String {
+                std::fs::read_to_string(format!("{base}/{f}"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let vendor_id = read_trim("vendor");
+            let device_id = read_trim("device");
+            let class_hex = read_trim("class");
+            let irq: u32 = read_trim("irq").parse().unwrap_or(0);
+            let uevent = read_trim("uevent");
+            let driver = uevent
+                .lines()
+                .find_map(|l| l.strip_prefix("DRIVER="))
+                .unwrap_or("")
+                .to_string();
+            let vendor_name = match vendor_id.as_str() {
+                "0x1af4" => "Red Hat, Inc. (Virtio)",
+                "0x8086" => "Intel Corporation",
+                "0x1022" => "AMD",
+                "0x1234" => "QEMU",
+                "0x1b36" => "Red Hat, Inc.",
+                "0x10ec" => "Realtek",
+                "0x15b3" => "Mellanox / NVIDIA",
+                "0x14e4" => "Broadcom",
+                _ => vendor_id.as_str(),
+            };
+            let category = match class_hex.get(0..6).unwrap_or("") {
+                "0x0200" => "Ethernet controller",
+                "0x0100" | "0x0106" | "0x0108" => "Mass storage controller",
+                "0x0300" => "Display controller",
+                "0x0600" | "0x0601" | "0x0604" => "Bridge",
+                "0x0c03" => "USB controller",
+                _ => "PCI device",
+            };
+            let dev_name = if !driver.is_empty() {
+                format!("{category} ({driver})")
+            } else {
+                format!("{category} [{vendor_id}:{device_id}]")
+            };
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, next_id);
+            o.add_string(0x01, &slot); // Location
+            o.add_string(STD_COMMENT, &dev_name); // std_descr
+            o.add_u32(0x0D, 1); // Type = PCI
+            o.add_string(0x02, vendor_name);
+            o.add_string(0x03, &dev_name);
+            o.add_string(0x0E, category);
+            o.add_string(0x08, &vendor_id);
+            o.add_string(0x09, &device_id);
+            if irq > 0 {
+                o.add_u32(0x0F, irq);
+            }
+            if !driver.is_empty() {
+                o.add_string(0x0C, &driver);
+            }
+            o.add_u32(0x0B, 0xFFFF_FFFF); // Parent = none
+            objs.push(o);
+            next_id += 1;
+        }
+    }
+
+    // 2. Enumerate USB devices from /sys/bus/usb/devices
+    if let Ok(rd) = std::fs::read_dir("/sys/bus/usb/devices") {
+        let mut devs: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| !n.contains(':'))
+            .collect();
+        devs.sort();
+        for dev in devs {
+            let base = format!("/sys/bus/usb/devices/{dev}");
+            let read_trim = |f: &str| -> String {
+                std::fs::read_to_string(format!("{base}/{f}"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let vid = read_trim("idVendor");
+            if vid.is_empty() {
+                continue;
+            }
+            let pid = read_trim("idProduct");
+            let mfr = read_trim("manufacturer");
+            let prod = read_trim("product");
+            let speed = read_trim("speed");
+            let ver = read_trim("version");
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, next_id);
+            o.add_string(0x01, &dev);
+            o.add_string(STD_COMMENT, if prod.is_empty() { &dev } else { &prod });
+            o.add_u32(0x0D, 0); // Type = USB
+            o.add_string(0x02, if mfr.is_empty() { &vid } else { &mfr });
+            o.add_string(0x03, if prod.is_empty() { &pid } else { &prod });
+            o.add_string(0x08, format!("0x{vid}"));
+            o.add_string(0x09, format!("0x{pid}"));
+            if !speed.is_empty() {
+                o.add_string(0x05, format!("{speed} Mbps"));
+            }
+            if !ver.is_empty() {
+                o.add_string(0x07, &ver);
+            }
+            o.add_u32(0x0B, 0xFFFF_FFFF);
+            objs.push(o);
+            next_id += 1;
+        }
+    }
+
+    list_reply(msg, objs)
+}
+
+pub(crate) fn handle_resources_cpu<B: SystemBackend>(
+    msg: &M2Message,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let mut objs = Vec::new();
+    if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
+        for line in stat.lines() {
+            if !line.starts_with("cpu") || line.starts_with("cpu ") {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.len() < 8 {
+                continue;
+            }
+            let name = toks[0];
+            let idx: u32 = name.trim_start_matches("cpu").parse().unwrap_or(0);
+            let nums: Vec<u64> = toks[1..].iter().filter_map(|s| s.parse().ok()).collect();
+            let user = nums.first().copied().unwrap_or(0);
+            let nice = nums.get(1).copied().unwrap_or(0);
+            let sys = nums.get(2).copied().unwrap_or(0);
+            let idle = nums.get(3).copied().unwrap_or(0);
+            let iowait = nums.get(4).copied().unwrap_or(0);
+            let irq = nums.get(5).copied().unwrap_or(0);
+            let softirq = nums.get(6).copied().unwrap_or(0);
+            let total = (user + nice + sys + idle + iowait + irq + softirq).max(1);
+            let busy = user + nice + sys + irq + softirq;
+            let load_pct = ((busy * 100) / total).min(100) as u32;
+            let irq_pct = (((irq + softirq) * 100) / total).min(100) as u32;
+            let disk_pct = ((iowait * 100) / total).min(100) as u32;
+
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, idx + 1);
+            o.add_string(STD_NAME, name);
+            o.add_u32(0x09, load_pct);
+            o.add_u32(0x1F, irq_pct);
+            o.add_u32(0x20, disk_pct);
+            objs.push(o);
+        }
+    }
+    if objs.is_empty() {
+        let count = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            g.backend().resources().cpu_count.max(1)
+        };
+        for i in 0..count {
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, (i + 1) as u32);
+            o.add_string(STD_NAME, format!("cpu{i}"));
+            o.add_u32(0x09, 1);
+            o.add_u32(0x1F, 0);
+            o.add_u32(0x20, 0);
+            objs.push(o);
+        }
+    }
+    list_reply(msg, objs)
+}
+
+pub(crate) fn handle_resources_irq<B: SystemBackend>(
+    msg: &M2Message,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let ifaces = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        g.backend().list_interfaces()
+    };
+    let mut objs = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string("/proc/interrupts") {
+        let mut lines = raw.lines();
+        let cpu_cols = lines
+            .next()
+            .map(|h| h.split_whitespace().filter(|t| t.starts_with("CPU")).count())
+            .unwrap_or(1)
+            .max(1);
+        for line in lines {
+            let trimmed = line.trim();
+            let Some((irq_str, rest)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let Ok(irq_num) = irq_str.trim().parse::<u32>() else {
+                continue;
+            };
+            let toks: Vec<&str> = rest.split_whitespace().collect();
+            if toks.len() < cpu_cols {
+                continue;
+            }
+            let mut total = 0u64;
+            let mut best_cpu = 0u32;
+            let mut best_cnt = 0u64;
+            for c in 0..cpu_cols {
+                let v: u64 = toks[c].parse().unwrap_or(0);
+                total = total.saturating_add(v);
+                if v > best_cnt {
+                    best_cnt = v;
+                    best_cpu = c as u32;
+                }
+            }
+            let desc = toks[cpu_cols..].join(" ");
+            let mut user_msgs = Vec::new();
+            for (idx, iface) in ifaces.iter().enumerate() {
+                if desc.contains(&iface.name) {
+                    let mut u = M2Message::new();
+                    u.add_u32(0x01, (idx + 1) as u32);
+                    user_msgs.push(u);
+                }
+            }
+            if user_msgs.is_empty() && !desc.is_empty() {
+                let mut u = M2Message::new();
+                u.add_string(0x02, &desc);
+                user_msgs.push(u);
+            }
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, irq_num + 1);
+            o.add_u32(0x0D, irq_num);
+            if !user_msgs.is_empty() {
+                o.add_msg_array(0x0F, user_msgs);
+            }
+            o.add_u32(0x12, 0xFFFF_FFFF); // CPU = auto
+            o.add_u32(0x11, best_cpu); // Active CPU
+            o.add_u32(0x10, total.min(u32::MAX as u64) as u32); // Count
+            o.add_bool(0x14, true); // read-only flag
+            objs.push(o);
+        }
+    }
+    list_reply(msg, objs)
+}
+
+pub(crate) fn handle_resources_rps<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let ifaces = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        g.backend().list_interfaces()
+    };
+    match cmd {
+        STD_LIST => {
+            let mut objs = Vec::new();
+            for (idx, iface) in ifaces.iter().enumerate() {
+                let rps_path = format!("/sys/class/net/{}/queues/rx-0/rps_cpus", iface.name);
+                let enabled = std::fs::read_to_string(&rps_path)
+                    .ok()
+                    .map(|s| s.trim().chars().any(|c| c != '0' && c != ','))
+                    .unwrap_or(false);
+                let mut o = M2Message::new();
+                o.add_u32(STD_ID, (idx + 1) as u32);
+                o.add_bool(STD_DISABLED, !enabled);
+                objs.push(o);
+            }
+            list_reply(msg, objs)
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if let Some(disabled) = msg.get_bool(STD_DISABLED) {
+                let mask = if disabled { "0\n" } else { "f\n" };
+                for &id in &ids {
+                    if let Some(iface) = ifaces.get(id.saturating_sub(1) as usize) {
+                        let qdir = format!("/sys/class/net/{}/queues", iface.name);
+                        if let Ok(rd) = std::fs::read_dir(&qdir) {
+                            for ent in rd.flatten() {
+                                let qn = ent.file_name().to_string_lossy().to_string();
+                                if qn.starts_with("rx-") {
+                                    let _ = std::fs::write(ent.path().join("rps_cpus"), mask);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
         _ => base_reply(msg),
     }
 }
@@ -1939,7 +3040,7 @@ pub(crate) fn handle_torch<B: SystemBackend>(
     list_reply(msg, objs)
 }
 
-// ---- Tier 5: Firewall Connections ([20, 6]), Routing Rules ([44, 18]), IPsec Active Peers ([85, 9]) ----
+// ---- Tier 5: Firewall Connections ([20, 32] / [20, 59]), Routing Rules ([44, 18]), IPsec Active Peers ([85, 9]) ----
 
 pub(crate) fn handle_firewall_connections<B: SystemBackend>(
     session: &SessionState,
@@ -1968,14 +3069,54 @@ pub(crate) fn handle_firewall_connections<B: SystemBackend>(
         };
         o.add_u32(0x01, proto_num);
         if let Some(src) = r.get("src-address") {
-            o.add_string(0x02, src);
+            let (ip_s, port_s) = src.rsplit_once(':').unwrap_or((src, ""));
+            if let Ok(ip) = Ipv4Addr::from_str(ip_s) {
+                o.add_u32(0x07, ipv4_to_le_u32(ip));
+                o.add_u32(0x0C, ipv4_to_le_u32(ip));
+            }
+            if let Ok(p) = port_s.parse::<u32>() {
+                o.add_u32(0x09, p);
+                o.add_u32(0x0E, p);
+            }
         }
         if let Some(dst) = r.get("dst-address") {
-            o.add_string(0x03, dst);
+            let (ip_s, port_s) = dst.rsplit_once(':').unwrap_or((dst, ""));
+            if let Ok(ip) = Ipv4Addr::from_str(ip_s) {
+                o.add_u32(0x08, ipv4_to_le_u32(ip));
+                o.add_u32(0x0B, ipv4_to_le_u32(ip));
+            }
+            if let Ok(p) = port_s.parse::<u32>() {
+                o.add_u32(0x0A, p);
+                o.add_u32(0x0D, p);
+            }
         }
         if let Some(st) = r.get("state") {
-            o.add_string(0x09, st);
+            o.add_string(0x16, st);
+            let tcp_code = match st.to_ascii_lowercase().as_str() {
+                "syn_sent" => 1,
+                "syn_recv" => 2,
+                "established" => 3,
+                "fin_wait" => 4,
+                "close_wait" => 5,
+                "last_ack" => 6,
+                "time_wait" => 7,
+                "close" => 8,
+                "listen" => 9,
+                _ => 0,
+            };
+            if tcp_code > 0 {
+                o.add_u32(0x0F, tcp_code);
+            }
         }
+        if let Some(t) = r
+            .get("timeout")
+            .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+        {
+            o.add_u32(0x17, t);
+        }
+        o.add_bool(0x03, true); // seen-reply
+        o.add_bool(0x04, true); // assured
+        o.add_bool(0x05, true); // confirmed
         objs.push(o);
     }
     list_reply(msg, objs)
@@ -2061,4 +3202,1091 @@ pub(crate) fn handle_ipsec_active_peers<B: SystemBackend>(
         objs.push(o);
     }
     list_reply(msg, objs)
+}
+
+// ---- Tier 6: Neighbors ([10,1]), Bridge VLANs ([16,13]), Bridge Hosts ([16,3]), IPv6 Neighbors ([20,38]), IPv6 Firewall ([20,42]/[20,48]) ----
+
+pub(crate) fn handle_neighbors<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    if cmd != STD_LIST {
+        return base_reply(msg);
+    }
+    let (rows, ifaces) = {
+        let mut g = engine.lock().expect("engine mutex poisoned");
+        let rows = g
+            .execute("/ip neighbor print", &session.username)
+            .map(|o| o.rows)
+            .unwrap_or_default();
+        (rows, g.backend().list_interfaces())
+    };
+    let mut objs = Vec::new();
+    for (idx, r) in rows.iter().enumerate() {
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, (idx + 1) as u32);
+        if let Some(iface) = r.get("interface")
+            && let Some(pos) = ifaces.iter().position(|i| i.name == *iface)
+        {
+            o.add_u32(0x04, (pos + 1) as u32);
+        }
+        if let Some(addr) = r.get("address")
+            && let Ok(ip) = Ipv4Addr::from_str(addr)
+        {
+            o.add_u32(0x01, ipv4_to_le_u32(ip));
+        }
+        if let Some(mac) = r.get("mac-address") {
+            let bytes: Vec<u8> = mac
+                .split(':')
+                .filter_map(|p| u8::from_str_radix(p, 16).ok())
+                .collect();
+            if bytes.len() == 6 {
+                o.add_raw(0x02, bytes);
+            }
+        }
+        if let Some(id) = r.get("identity") {
+            o.add_string(0x06, id);
+        }
+        if let Some(ver) = r.get("version") {
+            o.add_string(0x07, ver);
+        }
+        if let Some(plat) = r.get("platform") {
+            o.add_string(0x08, plat);
+        }
+        objs.push(o);
+    }
+    list_reply(msg, objs)
+}
+
+fn encode_vlan_id_ranges(raw: &str) -> Vec<u32> {
+    // WinBox 4 multinumberrange (without id2) encodes interleaved [lo1, hi1, lo2, hi2, ...] pairs
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                out.push(lo.min(hi));
+                out.push(lo.max(hi));
+            }
+        } else if let Ok(v) = part.parse::<u32>() {
+            out.push(v);
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn decode_vlan_id_ranges(arr: &[u32]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < arr.len() {
+        let lo = arr[i];
+        let hi = if i + 1 < arr.len() { arr[i + 1] } else { lo };
+        if lo == hi {
+            parts.push(lo.to_string());
+        } else {
+            parts.push(format!("{lo}-{hi}"));
+        }
+        i += 2;
+    }
+    parts.join(",")
+}
+
+fn encode_bridge_vlan_obj(
+    idx: usize,
+    r: &std::collections::BTreeMap<String, String>,
+    ifaces: &[openros_sys::InterfaceRecord],
+    ports: &[openros_sys::BridgePortRecord],
+    sub_vlans: &[openros_sys::VlanRecord],
+) -> M2Message {
+    let iface_id = |name: &str| -> Option<u32> {
+        ifaces
+            .iter()
+            .position(|i| i.name == name)
+            .map(|p| (p + 1) as u32)
+    };
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    o.add_u32(STD_ID, id);
+    let br_name = r.get("bridge").map(String::as_str).unwrap_or("");
+    if let Some(bid) = iface_id(br_name) {
+        o.add_u32(0x02, bid);
+    }
+    let vids_raw = r.get("vlan-ids").map(String::as_str).unwrap_or("");
+    let v_pairs = encode_vlan_id_ranges(vids_raw);
+    if !v_pairs.is_empty() {
+        o.add_u32_array(0x01, v_pairs);
+    }
+    let disabled = r.get("disabled").map(String::as_str) == Some("yes");
+    let mut cur_tagged: Vec<u32> = Vec::new();
+    let mut cur_untagged: Vec<u32> = Vec::new();
+    if let Some(tagged) = r.get("tagged") {
+        let ids: Vec<u32> = tagged
+            .split(',')
+            .filter_map(|n| iface_id(n.trim()))
+            .collect();
+        if !ids.is_empty() {
+            if !disabled {
+                cur_tagged.extend(&ids);
+            }
+            o.add_u32_array(0x03, ids);
+        }
+    }
+    if let Some(untagged) = r.get("untagged") {
+        let ids: Vec<u32> = untagged
+            .split(',')
+            .filter_map(|n| iface_id(n.trim()))
+            .collect();
+        if !ids.is_empty() {
+            if !disabled {
+                cur_untagged.extend(&ids);
+            }
+            o.add_u32_array(0x04, ids);
+        }
+    }
+    if !disabled && !br_name.is_empty() {
+        let expanded = openros_sys::expand_vlan_ids(vids_raw);
+        // Include dynamic bridge CPU tagged membership if an enabled /interface vlan uses this bridge+VID
+        if let Some(bid) = iface_id(br_name)
+            && sub_vlans
+                .iter()
+                .any(|v| !v.disabled && v.interface == br_name && expanded.contains(&v.vlan_id))
+            && !cur_tagged.contains(&bid)
+        {
+            cur_tagged.push(bid);
+        }
+        // Include dynamic untagged membership from bridge ports whose PVID matches
+        for p in ports {
+            if !p.disabled
+                && p.bridge == br_name
+                && p.frame_types != "admit-only-vlan-tagged"
+                && expanded.contains(&p.pvid)
+                && let Some(pid) = iface_id(&p.interface)
+                && !cur_tagged.contains(&pid)
+                && !cur_untagged.contains(&pid)
+            {
+                cur_untagged.push(pid);
+            }
+        }
+        if !cur_tagged.is_empty() {
+            o.add_u32_array(0x05, cur_tagged);
+        }
+        if !cur_untagged.is_empty() {
+            o.add_u32_array(0x06, cur_untagged);
+        }
+    }
+    o.add_bool(STD_DISABLED, disabled);
+    if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+        o.add_string(STD_COMMENT, c);
+    }
+    o
+}
+
+pub(crate) fn handle_bridge_vlans<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let (rows, ifaces, ports, sub_vlans) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                let b = g.backend();
+                (
+                    b.list_generic("interface/bridge/vlan"),
+                    b.list_interfaces(),
+                    b.list_bridge_ports(),
+                    b.list_vlans(),
+                )
+            };
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| encode_bridge_vlan_obj(idx, r, &ifaces, &ports, &sub_vlans))
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_GET => {
+            let Some(id) = msg.get_u32(STD_ID) else {
+                return base_reply(msg);
+            };
+            let (rows, ifaces, ports, sub_vlans) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                let b = g.backend();
+                (
+                    b.list_generic("interface/bridge/vlan"),
+                    b.list_interfaces(),
+                    b.list_bridge_ports(),
+                    b.list_vlans(),
+                )
+            };
+            let Some((idx, r)) = rows.iter().enumerate().find(|(i, row)| {
+                row.get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((*i + 1) as u32)
+                    == id
+            }) else {
+                return error_reply(msg, ERR_NO_ITEM, "Bridge VLAN entry not found");
+            };
+            let mut rep = base_reply(msg);
+            for (k, v) in encode_bridge_vlan_obj(idx, r, &ifaces, &ports, &sub_vlans).fields {
+                rep.fields.push((k, v));
+            }
+            rep
+        }
+        STD_ADD => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
+            let br_id = msg.get_u32(0x02).unwrap_or(0);
+            let Some(br) = ifaces.get(br_id.saturating_sub(1) as usize) else {
+                return error_reply(msg, ERR_NO_ITEM, "Bridge not found");
+            };
+            let vlan_ids = msg
+                .get_u32_array(0x01)
+                .map(decode_vlan_id_ranges)
+                .unwrap_or_default();
+            if vlan_ids.is_empty() {
+                return error_reply(msg, ERR_FAILED, "Missing vlan-ids");
+            }
+            let resolve_list = |arr: &[u32]| -> String {
+                arr.iter()
+                    .filter_map(|&id| ifaces.get(id.saturating_sub(1) as usize))
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let mut parts = vec![
+                format!("bridge={}", br.name),
+                format!("vlan-ids={vlan_ids}"),
+            ];
+            if let Some(arr) = msg.get_u32_array(0x03) {
+                parts.push(format!("tagged=\"{}\"", resolve_list(arr)));
+            }
+            if let Some(arr) = msg.get_u32_array(0x04) {
+                parts.push(format!("untagged=\"{}\"", resolve_list(arr)));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+            }
+            let cmd_str = format!("/interface bridge vlan add {}", parts.join(" "));
+            match g.execute(&cmd_str, &session.username) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing bridge VLAN id");
+            }
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
+            let rows = g.backend().list_generic("interface/bridge/vlan");
+            let resolve_list = |arr: &[u32]| -> String {
+                arr.iter()
+                    .filter_map(|&id| ifaces.get(id.saturating_sub(1) as usize))
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            for &id in &ids {
+                let Some(row) = rows.iter().enumerate().find_map(|(i, r)| {
+                    let rid = r
+                        .get(".id")
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or((i + 1) as u32);
+                    (rid == id).then_some(r)
+                }) else {
+                    continue;
+                };
+                let Some(rid) = row.get(".id").cloned() else {
+                    continue;
+                };
+                let mut parts = Vec::new();
+                if let Some(br_id) = msg.get_u32(0x02)
+                    && let Some(br) = ifaces.get(br_id.saturating_sub(1) as usize)
+                {
+                    parts.push(format!("bridge={}", br.name));
+                }
+                if let Some(arr) = msg.get_u32_array(0x01) {
+                    let vids = decode_vlan_id_ranges(arr);
+                    if !vids.is_empty() {
+                        parts.push(format!("vlan-ids={vids}"));
+                    }
+                }
+                if let Some(arr) = msg.get_u32_array(0x03) {
+                    parts.push(format!("tagged=\"{}\"", resolve_list(arr)));
+                }
+                if let Some(arr) = msg.get_u32_array(0x04) {
+                    parts.push(format!("untagged=\"{}\"", resolve_list(arr)));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                }
+                if !parts.is_empty() {
+                    let cmd_str =
+                        format!("/interface bridge vlan set {rid} {}", parts.join(" "));
+                    if let Err(e) = g.execute(&cmd_str, &session.username) {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing bridge VLAN id");
+            }
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("interface/bridge/vlan");
+            for &id in &ids {
+                if let Some(row) = rows.iter().enumerate().find_map(|(i, r)| {
+                    let rid = r
+                        .get(".id")
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or((i + 1) as u32);
+                    (rid == id).then_some(r)
+                }) && let Some(rid) = row.get(".id").cloned()
+                    && let Err(e) = g.execute(
+                        &format!("/interface bridge vlan remove {rid}"),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_bridge_hosts<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    if cmd != STD_LIST {
+        return base_reply(msg);
+    }
+    let (rows, ifaces) = {
+        let mut g = engine.lock().expect("engine mutex poisoned");
+        let rows = g
+            .execute("/interface bridge host print", &session.username)
+            .map(|o| o.rows)
+            .unwrap_or_default();
+        (rows, g.backend().list_interfaces())
+    };
+    let mut objs = Vec::new();
+    for (idx, r) in rows.iter().enumerate() {
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, (idx + 1) as u32);
+        if let Some(mac) = r.get("mac-address") {
+            let bytes: Vec<u8> = mac
+                .split(':')
+                .filter_map(|p| u8::from_str_radix(p, 16).ok())
+                .collect();
+            if bytes.len() == 6 {
+                o.add_raw(0x02, bytes);
+            }
+        }
+        if let Some(iface) = r.get("on-interface")
+            && let Some(pos) = ifaces.iter().position(|i| i.name == *iface)
+        {
+            o.add_u32(0x01, (pos + 1) as u32);
+        }
+        if let Some(br) = r.get("bridge")
+            && let Some(pos) = ifaces.iter().position(|i| i.name == *br)
+        {
+            o.add_u32(0x04, (pos + 1) as u32);
+        }
+        o.add_bool(STD_DYNAMIC, true);
+        objs.push(o);
+    }
+    list_reply(msg, objs)
+}
+
+pub(crate) fn handle_ipv6_neighbors<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    if cmd != STD_LIST {
+        return base_reply(msg);
+    }
+    let (rows, ifaces) = {
+        let mut g = engine.lock().expect("engine mutex poisoned");
+        let rows = g
+            .execute("/ipv6 neighbor print", &session.username)
+            .map(|o| o.rows)
+            .unwrap_or_default();
+        (rows, g.backend().list_interfaces())
+    };
+    let mut objs = Vec::new();
+    for (idx, r) in rows.iter().enumerate() {
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, (idx + 1) as u32);
+        if let Some(addr) = r.get("address") {
+            o.add_string(0x01, addr);
+        }
+        if let Some(iface) = r.get("interface")
+            && let Some(pos) = ifaces.iter().position(|i| i.name == *iface)
+        {
+            o.add_u32(0x02, (pos + 1) as u32);
+        }
+        if let Some(mac) = r.get("mac-address") {
+            let bytes: Vec<u8> = mac
+                .split(':')
+                .filter_map(|p| u8::from_str_radix(p, 16).ok())
+                .collect();
+            if bytes.len() == 6 {
+                o.add_raw(0x03, bytes);
+            }
+        }
+        if let Some(st) = r.get("status") {
+            o.add_string(0x05, st);
+        }
+        objs.push(o);
+    }
+    list_reply(msg, objs)
+}
+
+pub(crate) fn handle_ipv6_firewall_table<B: SystemBackend>(
+    session: &mut SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+    table: &str,
+) -> M2Message {
+    let menu = format!("ipv6/firewall/{table}");
+    let counters = openros_firewall::read_nft_rule_counters();
+    match cmd {
+        STD_LIST => {
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic(&menu)
+            };
+            let mut objs = Vec::new();
+            for (idx, r) in rows.iter().enumerate() {
+                let mut o = M2Message::new();
+                let rid = r.get(".id").cloned().unwrap_or_default();
+                let id = if rid.is_empty() {
+                    (idx + 1) as u32
+                } else {
+                    stable_obj_id(&rid)
+                };
+                let next_id = rows
+                    .get(idx + 1)
+                    .and_then(|nr| nr.get(".id"))
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or(0xFFFF_FFFF);
+                o.add_u32(STD_ID, id);
+                o.add_u32(STD_NEXT, next_id);
+                o.add_string(0x27, r.get("chain").map(String::as_str).unwrap_or("input"));
+                o.add_u32(
+                    0x28,
+                    action_to_code(r.get("action").map(String::as_str).unwrap_or("accept")),
+                );
+                let (raw_pkts, raw_bytes) = counters.get(&rid).copied().unwrap_or((0, 0));
+                let (off_pkts, off_bytes) =
+                    session.fw_counter_offsets.get(&rid).copied().unwrap_or((0, 0));
+                o.add_u64(0x2710, raw_bytes.saturating_sub(off_bytes));
+                o.add_u64(0x2711, raw_pkts.saturating_sub(off_pkts));
+                o.add_bool(
+                    STD_DISABLED,
+                    r.get("disabled").map(String::as_str) == Some("yes"),
+                );
+                if let Some(c) = r.get("comment")
+                    && !c.is_empty()
+                {
+                    o.add_string(STD_COMMENT, c);
+                }
+                objs.push(o);
+            }
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let chain = msg.get_text(0x27).unwrap_or_else(|| {
+                if table == "nat" {
+                    "srcnat".into()
+                } else {
+                    "input".into()
+                }
+            });
+            let action = msg.get_u32(0x28).map(code_to_action).unwrap_or("accept");
+            let mut parts = vec![format!("/ipv6 firewall {table} add chain={chain} action={action}")];
+            if let Some(c) = msg.get_text(STD_COMMENT)
+                && !c.is_empty()
+            {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            match g.execute(&parts.join(" "), &session.username) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            for &id in &ids {
+                let rows = g.backend().list_generic(&menu);
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
+                    && let Some(rid) = row.get(".id").cloned()
+                {
+                    let mut parts = vec![format!("/ipv6 firewall {table} set {rid}")];
+                    if let Some(c) = msg.get_text(0x27) {
+                        parts.push(format!("chain={c}"));
+                    }
+                    if let Some(a) = msg.get_u32(0x28) {
+                        parts.push(format!("action={}", code_to_action(a)));
+                    }
+                    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT) {
+                        parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                    }
+                    if parts.len() > 1 {
+                        let _ = g.execute(&parts.join(" "), &session.username);
+                    }
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            for &id in &ids {
+                let rows = g.backend().list_generic(&menu);
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
+                    && let Some(rid) = row.get(".id").cloned()
+                {
+                    session.fw_counter_offsets.remove(&rid);
+                    let _ = g.execute(
+                        &format!("/ipv6 firewall {table} remove {rid}"),
+                        &session.username,
+                    );
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        1 | 2 => {
+            let ids = msg.get_target_ids();
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic(&menu)
+            };
+            for r in rows {
+                if let Some(rid) = r.get(".id")
+                    && (cmd == 1 || ids.contains(&stable_obj_id(rid)))
+                    && let Some(&(pkts, bytes)) = counters.get(rid)
+                {
+                    session.fw_counter_offsets.insert(rid.clone(), (pkts, bytes));
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+// ---- System Clock ([24, 0]) ----
+
+pub(crate) fn handle_system_clock(msg: &M2Message, cmd: u32) -> M2Message {
+    if cmd != STD_ITEM_GET && cmd != STD_GET {
+        return base_reply(msg);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let secs_of_day = (now % 86_400) as u32;
+    let day_epoch = (now - (now % 86_400)).min(u32::MAX as u64) as u32;
+    let mut rep = base_reply(msg);
+    rep.add_u32(0x1E, secs_of_day); // Time
+    rep.add_u32(0x1F, day_epoch); // Date
+    rep.add_bool(0x11, false); // Time Zone Autodetect
+    rep.add_string(0x1A, "UTC");
+    rep.add_u32(0x1B, 0); // GMT Offset
+    rep.add_bool(0x16, false); // DST Active
+    rep
+}
+
+// ---- Live Background Tools: Ping ([22]) & Traceroute ([26]) ----
+
+#[derive(Default)]
+struct LiveTaskInner {
+    rows: Vec<M2Message>,
+    summary: String,
+    loss_pct: u32,
+    min_us: Option<u32>,
+    avg_us: Option<u32>,
+    max_us: Option<u32>,
+    done: bool,
+    error: Option<String>,
+}
+
+pub(crate) struct LiveTask {
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    inner: Arc<Mutex<LiveTaskInner>>,
+}
+
+impl LiveTask {
+    pub(crate) fn stop(&self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn extract_tool_target(msg: &M2Message, field_id: u32) -> Option<String> {
+    if let Some(sub) = msg.get_msg(field_id) {
+        if let Some(ip_u32) = sub.get_u32(0xFEFF20) {
+            return Some(le_u32_to_ipv4(ip_u32).to_string());
+        }
+        if let Some(ip6) = sub.get_ip6(0xFEFF21) {
+            return Some(std::net::Ipv6Addr::from(ip6).to_string());
+        }
+        if let Some(host) = sub.get_text(0xFEFF26).filter(|s| !s.is_empty()) {
+            return Some(host);
+        }
+        if let Some(host) = sub.get_text(0xFEFF27).filter(|s| !s.is_empty()) {
+            return Some(host);
+        }
+    }
+    msg.get_text(field_id).filter(|s| !s.is_empty())
+}
+
+fn parse_ping_reply_line(line: &str) -> Option<(Option<Ipv4Addr>, u32, u32, u32)> {
+    // Matches BusyBox / iputils ping: "64 bytes from 192.168.1.1: seq=0 ttl=64 time=0.456 ms"
+    if !line.contains("bytes from") {
+        return None;
+    }
+    let size: u32 = line
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let host_ip = line
+        .split("from ")
+        .nth(1)
+        .and_then(|rest| rest.split([':', ' ', '(', ')']).find(|t| Ipv4Addr::from_str(t).is_ok()))
+        .and_then(|s| Ipv4Addr::from_str(s).ok());
+    let ttl = line
+        .split("ttl=")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(64);
+    let rtt_us = line
+        .split("time=")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|ms| (ms * 1000.0).round() as u32)
+        .unwrap_or(100);
+    Some((host_ip, size, ttl, rtt_us))
+}
+
+pub(crate) fn handle_ping_tool(
+    session: &mut SessionState,
+    msg: &M2Message,
+    cmd: u32,
+) -> M2Message {
+    match cmd {
+        STD_START => {
+            let Some(target) = extract_tool_target(msg, 0x16) else {
+                return error_reply(msg, ERR_FAILED, "Enter a Ping To address");
+            };
+            // Strict target sanitization (no shell injection possible; passed directly as argv)
+            if target.len() > 253
+                || !target
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))
+            {
+                return error_reply(msg, ERR_FAILED, "Invalid Ping To target");
+            }
+            let count = msg.get_u32(0x11).filter(|&c| c > 0 && c < 0xFFFF_FFFF);
+            let interval_ms = msg.get_u32(0x02).unwrap_or(1000).clamp(200, 5000);
+            let size = msg.get_u32(0x03).unwrap_or(56).clamp(28, 65500);
+            let ttl = msg.get_u32(0x05).filter(|&t| (1..=255).contains(&t));
+
+            let task_id = session.next_task;
+            session.next_task = session.next_task.wrapping_add(1).max(1);
+            let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let inner = Arc::new(Mutex::new(LiveTaskInner::default()));
+            let stop_bg = Arc::clone(&stop_flag);
+            let inner_bg = Arc::clone(&inner);
+
+            std::thread::spawn(move || {
+                let mut sent = 0u32;
+                let mut received = 0u32;
+                let mut rtts: Vec<u32> = Vec::new();
+                let limit = count.unwrap_or(1000);
+                while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) && sent < limit {
+                    let seq = sent;
+                    sent += 1;
+                    let mut args = vec![
+                        "-n".to_string(),
+                        "-c".to_string(),
+                        "1".to_string(),
+                        "-W".to_string(),
+                        "1".to_string(),
+                        "-s".to_string(),
+                        size.to_string(),
+                    ];
+                    if let Some(t) = ttl {
+                        args.push("-t".into());
+                        args.push(t.to_string());
+                    }
+                    args.push(target.clone());
+                    let out = std::process::Command::new("ping").args(&args).output();
+                    let mut row = M2Message::new();
+                    row.add_u32(STD_ID, seq);
+                    row.add_u32(0x0F, seq);
+                    match out {
+                        Ok(o) => {
+                            let stdout = String::from_utf8_lossy(&o.stdout);
+                            if let Some((hip, rsize, rttl, rtt_us)) =
+                                stdout.lines().find_map(parse_ping_reply_line)
+                            {
+                                received += 1;
+                                rtts.push(rtt_us);
+                                if let Some(ip) = hip.or_else(|| Ipv4Addr::from_str(&target).ok()) {
+                                    row.add_u32(0x01, ipv4_to_le_u32(ip));
+                                }
+                                row.add_u32(0x07, rtt_us);
+                                row.add_u32(0x03, rsize);
+                                row.add_u32(0x05, rttl);
+                                row.add_string(0x0E, "");
+                            } else {
+                                if let Ok(ip) = Ipv4Addr::from_str(&target) {
+                                    row.add_u32(0x01, ipv4_to_le_u32(ip));
+                                }
+                                row.add_u32(0x07, 0xFFFF_FFFF); // timeout
+                                row.add_string(0x0E, "timeout");
+                            }
+                        }
+                        Err(e) => {
+                            let mut st = inner_bg.lock().expect("task mutex poisoned");
+                            st.error = Some(format!("ping failed: {e}"));
+                            st.done = true;
+                            return;
+                        }
+                    }
+                    {
+                        let mut st = inner_bg.lock().expect("task mutex poisoned");
+                        st.rows.push(row);
+                        if st.rows.len() > 1000 {
+                            st.rows.remove(0);
+                        }
+                        let lost = sent.saturating_sub(received);
+                        st.loss_pct = (lost * 100) / sent.max(1);
+                        st.summary = format!("{received} of {sent} packets received");
+                        if !rtts.is_empty() {
+                            st.min_us = rtts.iter().copied().min();
+                            st.max_us = rtts.iter().copied().max();
+                            st.avg_us = Some((rtts.iter().map(|&v| u64::from(v)).sum::<u64>()
+                                / rtts.len() as u64) as u32);
+                        }
+                    }
+                    if sent < limit {
+                        let steps = (interval_ms / 100).max(1);
+                        for _ in 0..steps {
+                            if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                }
+                let mut st = inner_bg.lock().expect("task mutex poisoned");
+                st.done = true;
+            });
+
+            session.live_tasks.insert(
+                task_id,
+                LiveTask {
+                    stop_flag,
+                    inner,
+                },
+            );
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, task_id);
+            rep
+        }
+        STD_LIST => {
+            let Some(task_id) = msg.get_u32(STD_ID) else {
+                return list_reply(msg, Vec::new());
+            };
+            let after = msg.get_u32(STD_CURSOR).unwrap_or(0);
+            let Some(task) = session.live_tasks.get(&task_id) else {
+                let mut rep = base_reply(msg);
+                rep.add_msg_array(STD_OBJECTS, Vec::new());
+                rep.add_bool(STD_FINISHED, true);
+                return rep;
+            };
+            let (mut found, done, err, summary, loss, min_us, avg_us, max_us) = {
+                let st = task.inner.lock().expect("task mutex poisoned");
+                let rows: Vec<M2Message> = st
+                    .rows
+                    .iter()
+                    .filter(|r| r.get_u32(STD_ID).unwrap_or(0) >= after)
+                    .cloned()
+                    .collect();
+                (
+                    rows,
+                    st.done,
+                    st.error.clone(),
+                    st.summary.clone(),
+                    st.loss_pct,
+                    st.min_us,
+                    st.avg_us,
+                    st.max_us,
+                )
+            };
+            if done {
+                session.live_tasks.remove(&task_id);
+                if let Some(e) = err {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            if let Some(last) = found.last_mut() {
+                last.add_string(0x68, summary);
+                last.add_u32(0x67, loss);
+                if let Some(v) = min_us {
+                    last.add_u32(0x64, v);
+                }
+                if let Some(v) = avg_us {
+                    last.add_u32(0x65, v);
+                }
+                if let Some(v) = max_us {
+                    last.add_u32(0x66, v);
+                }
+            }
+            let next_cursor = found
+                .iter()
+                .filter_map(|r| r.get_u32(STD_ID).map(|id| id + 1))
+                .max()
+                .unwrap_or(after);
+            let mut rep = base_reply(msg);
+            rep.add_msg_array(STD_OBJECTS, found);
+            if done {
+                rep.add_bool(STD_FINISHED, true);
+            } else {
+                rep.add_u32(STD_CURSOR, next_cursor);
+            }
+            rep
+        }
+        STD_CANCEL => {
+            if let Some(task_id) = msg.get_u32(STD_ID)
+                && let Some(t) = session.live_tasks.remove(&task_id)
+            {
+                t.stop();
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_traceroute_tool(
+    session: &mut SessionState,
+    msg: &M2Message,
+    cmd: u32,
+) -> M2Message {
+    match cmd {
+        STD_START => {
+            let Some(target) = extract_tool_target(msg, 0x13) else {
+                return error_reply(msg, ERR_FAILED, "Enter a Traceroute To address");
+            };
+            if target.len() > 253
+                || !target
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))
+            {
+                return error_reply(msg, ERR_FAILED, "Invalid Traceroute target");
+            }
+            let max_hops = msg.get_u32(0x10).filter(|&h| (1..=30).contains(&h)).unwrap_or(15);
+            let task_id = session.next_task;
+            session.next_task = session.next_task.wrapping_add(1).max(1);
+            let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let inner = Arc::new(Mutex::new(LiveTaskInner::default()));
+            let inner_bg = Arc::clone(&inner);
+
+            std::thread::spawn(move || {
+                let out = std::process::Command::new("traceroute")
+                    .args(["-n", "-w", "1", "-q", "1", "-m", &max_hops.to_string(), &target])
+                    .output();
+                let mut st = inner_bg.lock().expect("task mutex poisoned");
+                if let Ok(o) = out {
+                    for line in String::from_utf8_lossy(&o.stdout).lines() {
+                        let toks: Vec<&str> = line.split_whitespace().collect();
+                        if let Some(hop) = toks.first().and_then(|s| s.parse::<u32>().ok()) {
+                            let mut row = M2Message::new();
+                            row.add_u32(STD_ID, hop);
+                            let host = toks.get(1).copied().unwrap_or("*");
+                            if let Ok(ip) = Ipv4Addr::from_str(host) {
+                                row.add_ip6(0x01, ip.to_ipv6_mapped().octets());
+                            }
+                            let status = if host == "*" { "timeout" } else { "" };
+                            row.add_string(0x0D, status);
+                            st.rows.push(row);
+                        }
+                    }
+                }
+                st.done = true;
+            });
+
+            session.live_tasks.insert(
+                task_id,
+                LiveTask {
+                    stop_flag,
+                    inner,
+                },
+            );
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, task_id);
+            rep
+        }
+        STD_LIST => {
+            let Some(task_id) = msg.get_u32(STD_ID) else {
+                return list_reply(msg, Vec::new());
+            };
+            let Some(task) = session.live_tasks.get(&task_id) else {
+                let mut rep = base_reply(msg);
+                rep.add_msg_array(STD_OBJECTS, Vec::new());
+                rep.add_bool(STD_FINISHED, true);
+                return rep;
+            };
+            let (rows, done) = {
+                let st = task.inner.lock().expect("task mutex poisoned");
+                (st.rows.clone(), st.done)
+            };
+            if done {
+                session.live_tasks.remove(&task_id);
+            }
+            let mut rep = base_reply(msg);
+            rep.add_msg_array(STD_OBJECTS, rows);
+            if done {
+                rep.add_bool(STD_FINISHED, true);
+            }
+            rep
+        }
+        STD_CANCEL => {
+            if let Some(task_id) = msg.get_u32(STD_ID)
+                && let Some(t) = session.live_tasks.remove(&task_id)
+            {
+                t.stop();
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_ipv6_address_lists<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic("ipv6/firewall/address-list")
+            };
+            let mut objs = Vec::new();
+            for (idx, r) in rows.iter().enumerate() {
+                let mut o = M2Message::new();
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 1) as u32);
+                o.add_u32(STD_ID, id);
+                if let Some(l) = r.get("list") {
+                    o.add_string(0x00FE_0010, l);
+                }
+                if let Some(a) = r.get("address") {
+                    o.add_string(0x01, a);
+                }
+                o.add_bool(
+                    STD_DISABLED,
+                    r.get("disabled").map(String::as_str) == Some("yes"),
+                );
+                objs.push(o);
+            }
+            list_reply(msg, objs)
+        }
+        STD_REMOVE => {
+            if let Some(id) = msg.get_u32(STD_ID) {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let rows = g.backend().list_generic("ipv6/firewall/address-list");
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
+                    && let Some(rid) = row.get(".id").cloned()
+                {
+                    let _ = g.execute(
+                        &format!("/ipv6 firewall address-list remove {rid}"),
+                        &session.username,
+                    );
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
 }

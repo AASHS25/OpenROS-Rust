@@ -23,6 +23,7 @@ use openros_cli::CliSession;
 use openros_daemons::dhcp_server::{
     DhcpServerConfig, DhcpServerState, parse_lease_time_secs, parse_mac, prefix_to_mask,
 };
+use openros_daemons::dhcpv6::{Dhcpv6Pool, Dhcpv6ServerState};
 use openros_daemons::dns_proxy::DnsResolver;
 use openros_daemons::mndp::MndpAnnouncement;
 use openros_engine::Engine;
@@ -81,6 +82,7 @@ struct SharedRuntime {
     winbox_creds: Arc<Mutex<WinboxCredentials>>,
     dns_resolver: Arc<Mutex<DnsResolver>>,
     dhcp_state: Arc<Mutex<DhcpServerState>>,
+    dhcpv6_state: Arc<Mutex<Dhcpv6ServerState>>,
 }
 
 fn build_dhcp_configs(snap: &openros_sys::StateSnapshot) -> Vec<DhcpServerConfig> {
@@ -248,6 +250,77 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         let mut dhcp = rt.dhcp_state.lock().expect("dhcp mutex poisoned");
         dhcp.reconfigure(configs);
     }
+
+    // 5. Sync live native DHCPv6 server (RFC 8415, UDP 547)
+    {
+        let v6_pools = snap
+            .generic_tables
+            .get("ipv6/pool")
+            .cloned()
+            .unwrap_or_default();
+        let v6_srvs = snap
+            .generic_tables
+            .get("ipv6/dhcp-server")
+            .cloned()
+            .unwrap_or_default();
+        let mut v6_cfgs = Vec::new();
+        for s in &v6_srvs {
+            if s.get("disabled").map(String::as_str) == Some("yes") {
+                continue;
+            }
+            let pool_name = s.get("address-pool").map(String::as_str).unwrap_or("");
+            let pool = v6_pools
+                .iter()
+                .find(|p| p.get("name").map(String::as_str) == Some(pool_name));
+            let Some(p) = pool else { continue };
+            let Some(pfx_raw) = p.get("prefix") else { continue };
+            let Some((IpAddr::V6(net_ip), pfx_len)) = openros_model::Value::parse_cidr(pfx_raw)
+            else {
+                continue;
+            };
+            let del_len: u8 = p
+                .get("prefix-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64);
+            let dns_v6: Vec<std::net::Ipv6Addr> = snap
+                .dns
+                .servers
+                .iter()
+                .filter_map(|d| d.parse::<std::net::Ipv6Addr>().ok())
+                .collect();
+            v6_cfgs.push(Dhcpv6Pool {
+                name: s.get("name").cloned().unwrap_or_else(|| "dhcpv6".into()),
+                prefix: net_ip,
+                prefix_len: pfx_len,
+                delegate_len: del_len,
+                dns_servers: dns_v6,
+            });
+        }
+        let mut dhcpv6 = rt.dhcpv6_state.lock().expect("dhcpv6 mutex poisoned");
+        dhcpv6.enabled = !v6_cfgs.is_empty();
+        dhcpv6.pools = v6_cfgs;
+    }
+
+    // 6. Reconcile Bridge STP/RSTP kernel sysfs & IPv6 ND sysctl settings
+    for br in &snap.bridges {
+        let stp_path = format!("/sys/class/net/{}/bridge/stp_state", br.name);
+        if Path::new(&stp_path).exists() {
+            let _ = std::fs::write(&stp_path, if br.disabled { "0\n" } else { "1\n" });
+        }
+    }
+    if let Some(nd_rows) = snap.generic_tables.get("ipv6/nd") {
+        for r in nd_rows {
+            if r.get("disabled").map(String::as_str) == Some("yes") {
+                continue;
+            }
+            if let Some(iface) = r.get("interface").filter(|s| !s.is_empty() && *s != "all") {
+                let ra_path = format!("/proc/sys/net/ipv6/conf/{iface}/accept_ra");
+                if Path::new(&ra_path).exists() {
+                    let _ = std::fs::write(&ra_path, "2\n");
+                }
+            }
+        }
+    }
 }
 
 fn sync_ssh_passwd(user_rows: &[BTreeMap<String, String>]) {
@@ -353,6 +426,7 @@ pub fn run_unified_daemon(
         winbox_creds: Arc::new(Mutex::new(WinboxCredentials::with_admin_password(""))),
         dns_resolver: Arc::new(Mutex::new(DnsResolver::default())),
         dhcp_state: Arc::new(Mutex::new(DhcpServerState::default())),
+        dhcpv6_state: Arc::new(Mutex::new(Dhcpv6ServerState::with_default_duid())),
     });
 
     sync_runtime_services(&shared);
@@ -449,7 +523,7 @@ pub fn run_unified_daemon(
             });
         }
 
-        // 5. MNDP Neighbor Discovery (UDP 5678)
+        // 5. MNDP Neighbor Discovery TX + RX (UDP 5678 -> /run/openros-neighbors.tsv)
         {
             let (identity, uptime_secs) = {
                 let g = shared.engine.lock().expect("engine mutex poisoned");
@@ -470,14 +544,26 @@ pub fn run_unified_daemon(
             tokio::spawn(async move {
                 let bind: SocketAddr = "0.0.0.0:5678".parse().unwrap();
                 let target: SocketAddr = "255.255.255.255:5678".parse().unwrap();
-                let _ = openros_daemons::mndp::run_advertiser(
+                let _ = openros_daemons::mndp::run_advertiser_and_receiver(
                     bind,
                     target,
                     msg,
                     Duration::from_secs(30),
+                    PathBuf::from("/run/openros-neighbors.tsv"),
                     None,
                 )
                 .await;
+            });
+        }
+
+        // 5b. Live Native DHCPv6 Server (UDP [::]:547)
+        {
+            let dhcpv6 = Arc::clone(&shared.dhcpv6_state);
+            tokio::spawn(async move {
+                let bind: SocketAddr = "[::]:547".parse().unwrap();
+                if let Err(e) = openros_daemons::dhcpv6::serve_udp(bind, dhcpv6, None).await {
+                    eprintln!("warning: dhcpv6-server on {bind} unavailable: {e}");
+                }
             });
         }
 
@@ -572,12 +658,14 @@ pub fn run_unified_daemon(
             });
         }
 
-        // 7c. Live `/system/ntp/client` SNTPv4 synchronization loop
+        // 7c. Live `/system/ntp/client` SNTPv4 synchronization loop (fast 3s retry while waiting, 60s steady)
         {
             let eng = Arc::clone(&shared.engine);
             tokio::spawn(async move {
+                let mut synced_once = false;
                 loop {
-                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let sleep_secs = if synced_once { 60 } else { 3 };
+                    tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
                     let cfg = {
                         let g = eng.lock().expect("engine mutex poisoned");
                         g.backend()
@@ -585,8 +673,12 @@ pub fn run_unified_daemon(
                             .into_iter()
                             .next()
                     };
-                    let Some(row) = cfg else { continue };
+                    let Some(row) = cfg else {
+                        synced_once = false;
+                        continue;
+                    };
                     if row.get("enabled").map(String::as_str) != Some("yes") {
+                        synced_once = false;
                         continue;
                     }
                     let servers: Vec<String> = row
@@ -600,6 +692,7 @@ pub fn run_unified_daemon(
                         })
                         .unwrap_or_default();
                     if servers.is_empty() {
+                        synced_once = false;
                         continue;
                     }
                     let sync_res = tokio::task::spawn_blocking(move || {
@@ -619,11 +712,13 @@ pub fn run_unified_daemon(
                     .ok();
 
                     if let Some(Ok(rep)) = sync_res {
+                        synced_once = true;
                         let mut g = eng.lock().expect("engine mutex poisoned");
                         if let Some(id) = row.get(".id") {
                             let mut upd = BTreeMap::new();
                             upd.insert("status".into(), "synchronized".into());
                             upd.insert("synced-server".into(), rep.server.clone());
+                            upd.insert("synced-stratum".into(), rep.stratum.to_string());
                             upd.insert("system-offset".into(), format!("{}ms", rep.offset_ms));
                             let _ = g.backend_mut().set_generic("system/ntp/client", id, upd);
                         }
@@ -634,6 +729,8 @@ pub fn run_unified_daemon(
                                 rep.server, rep.stratum, rep.offset_ms
                             ),
                         );
+                    } else {
+                        synced_once = false;
                     }
                 }
             });

@@ -97,6 +97,16 @@ pub struct BridgeRecord {
     pub mtu: u32,
     #[serde(default)]
     pub vlan_filtering: bool,
+    #[serde(default = "default_pvid")]
+    pub pvid: u16,
+    #[serde(default = "default_frame_types")]
+    pub frame_types: String,
+    #[serde(default = "default_true")]
+    pub ingress_filtering: bool,
+    #[serde(default = "default_protocol_mode")]
+    pub protocol_mode: String,
+    #[serde(default)]
+    pub igmp_snooping: bool,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
@@ -107,6 +117,18 @@ fn default_mtu() -> u32 {
     1500
 }
 
+fn default_frame_types() -> String {
+    "admit-all".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_protocol_mode() -> String {
+    "rstp".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgePortRecord {
     pub id: String,
@@ -114,6 +136,10 @@ pub struct BridgePortRecord {
     pub interface: String,
     #[serde(default = "default_pvid")]
     pub pvid: u16,
+    #[serde(default = "default_frame_types")]
+    pub frame_types: String,
+    #[serde(default = "default_true")]
+    pub ingress_filtering: bool,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
@@ -122,6 +148,61 @@ pub struct BridgePortRecord {
 
 fn default_pvid() -> u16 {
     1
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BridgeUpdate {
+    pub name: Option<String>,
+    pub mtu: Option<u32>,
+    pub vlan_filtering: Option<bool>,
+    pub pvid: Option<u16>,
+    pub frame_types: Option<String>,
+    pub ingress_filtering: Option<bool>,
+    pub protocol_mode: Option<String>,
+    pub igmp_snooping: Option<bool>,
+    pub disabled: Option<bool>,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BridgePortUpdate {
+    pub bridge: Option<String>,
+    pub interface: Option<String>,
+    pub pvid: Option<u16>,
+    pub frame_types: Option<String>,
+    pub ingress_filtering: Option<bool>,
+    pub disabled: Option<bool>,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VlanUpdate {
+    pub name: Option<String>,
+    pub interface: Option<String>,
+    pub vlan_id: Option<u16>,
+    pub mtu: Option<u32>,
+    pub disabled: Option<bool>,
+    pub comment: Option<String>,
+}
+
+/// Expand a RouterOS VLAN ID list string like `"10,20-22,100"` into sorted unique VLAN IDs.
+pub fn expand_vlan_ids(raw: &str) -> Vec<u16> {
+    let mut set = std::collections::BTreeSet::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                for v in lo.max(1)..=hi.min(4094) {
+                    set.insert(v);
+                }
+            }
+        } else if let Ok(v) = part.parse::<u16>()
+            && (1..=4094).contains(&v)
+        {
+            set.insert(v);
+        }
+    }
+    set.into_iter().collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +433,7 @@ pub trait SystemBackend: Send {
     ) -> Result<String, String>;
     fn remove_bridge(&mut self, id_or_name: &str) -> Result<(), String>;
     fn set_bridge_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String>;
+    fn set_bridge(&mut self, id_or_name: &str, update: BridgeUpdate) -> Result<(), String>;
 
     fn list_bridge_ports(&self) -> Vec<BridgePortRecord>;
     fn add_bridge_port(
@@ -362,6 +444,11 @@ pub trait SystemBackend: Send {
         comment: String,
     ) -> Result<String, String>;
     fn remove_bridge_port(&mut self, id_or_index: &str) -> Result<(), String>;
+    fn set_bridge_port(
+        &mut self,
+        id_or_index: &str,
+        update: BridgePortUpdate,
+    ) -> Result<(), String>;
 
     fn list_vlans(&self) -> Vec<VlanRecord>;
     fn add_vlan(
@@ -375,6 +462,7 @@ pub trait SystemBackend: Send {
     ) -> Result<String, String>;
     fn remove_vlan(&mut self, id_or_name: &str) -> Result<(), String>;
     fn set_vlan_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String>;
+    fn set_vlan(&mut self, id_or_name: &str, update: VlanUpdate) -> Result<(), String>;
 
     fn list_interface_lists(&self) -> Vec<InterfaceListRecord>;
     fn add_interface_list(
@@ -676,6 +764,9 @@ impl SystemBackend for Box<dyn SystemBackend> {
     fn set_bridge_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
         (**self).set_bridge_disabled(id_or_name, disabled)
     }
+    fn set_bridge(&mut self, id_or_name: &str, update: BridgeUpdate) -> Result<(), String> {
+        (**self).set_bridge(id_or_name, update)
+    }
     fn list_bridge_ports(&self) -> Vec<BridgePortRecord> {
         (**self).list_bridge_ports()
     }
@@ -690,6 +781,13 @@ impl SystemBackend for Box<dyn SystemBackend> {
     }
     fn remove_bridge_port(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_bridge_port(id_or_index)
+    }
+    fn set_bridge_port(
+        &mut self,
+        id_or_index: &str,
+        update: BridgePortUpdate,
+    ) -> Result<(), String> {
+        (**self).set_bridge_port(id_or_index, update)
     }
     fn list_vlans(&self) -> Vec<VlanRecord> {
         (**self).list_vlans()
@@ -710,6 +808,9 @@ impl SystemBackend for Box<dyn SystemBackend> {
     }
     fn set_vlan_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
         (**self).set_vlan_disabled(id_or_name, disabled)
+    }
+    fn set_vlan(&mut self, id_or_name: &str, update: VlanUpdate) -> Result<(), String> {
+        (**self).set_vlan(id_or_name, update)
     }
     fn list_interface_lists(&self) -> Vec<InterfaceListRecord> {
         (**self).list_interface_lists()
@@ -1371,6 +1472,11 @@ impl MockBackend {
             name,
             mtu,
             vlan_filtering,
+            pvid: 1,
+            frame_types: default_frame_types(),
+            ingress_filtering: true,
+            protocol_mode: default_protocol_mode(),
+            igmp_snooping: false,
             disabled,
             comment,
         });
@@ -1390,11 +1496,187 @@ impl MockBackend {
             id: id.clone(),
             bridge,
             interface,
-            pvid,
+            pvid: if (1..=4094).contains(&pvid) { pvid } else { 1 },
+            frame_types: default_frame_types(),
+            ingress_filtering: true,
             disabled: false,
             comment,
         });
         Ok(id)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn update_bridge_unchecked(
+        &mut self,
+        id_or_name: &str,
+        update: &BridgeUpdate,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(&self.bridges, id_or_name, |b| &b.id, |b| &b.name)?;
+        let old_name = self.bridges[idx].name.clone();
+        if let Some(ref new_name) = update.name
+            && new_name != &old_name
+        {
+            if new_name.trim().is_empty() || new_name.len() > 15 {
+                return Err(format!("invalid bridge name '{new_name}'"));
+            }
+            self.bridges[idx].name = new_name.clone();
+            if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == old_name) {
+                iface.name = new_name.clone();
+            }
+            for p in &mut self.bridge_ports {
+                if p.bridge == old_name {
+                    p.bridge = new_name.clone();
+                }
+            }
+            for v in &mut self.vlans {
+                if v.interface == old_name {
+                    v.interface = new_name.clone();
+                }
+            }
+            for a in &mut self.addresses {
+                if a.interface == old_name {
+                    a.interface = new_name.clone();
+                }
+            }
+        }
+        let br = &mut self.bridges[idx];
+        if let Some(mtu) = update.mtu {
+            br.mtu = mtu;
+            let cur_name = br.name.clone();
+            if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == cur_name) {
+                iface.mtu = mtu;
+            }
+        }
+        if let Some(vf) = update.vlan_filtering {
+            br.vlan_filtering = vf;
+        }
+        if let Some(pvid) = update.pvid {
+            if !(1..=4094).contains(&pvid) {
+                return Err(format!("pvid {pvid} out of range (1..4094)"));
+            }
+            br.pvid = pvid;
+        }
+        if let Some(ref ft) = update.frame_types {
+            br.frame_types = ft.clone();
+        }
+        if let Some(ing) = update.ingress_filtering {
+            br.ingress_filtering = ing;
+        }
+        if let Some(ref pm) = update.protocol_mode {
+            br.protocol_mode = pm.clone();
+        }
+        if let Some(igmp) = update.igmp_snooping {
+            br.igmp_snooping = igmp;
+        }
+        if let Some(disabled) = update.disabled {
+            br.disabled = disabled;
+            let cur_name = br.name.clone();
+            if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == cur_name) {
+                iface.disabled = disabled;
+                iface.running = !disabled;
+            }
+        }
+        if let Some(ref comment) = update.comment {
+            br.comment = comment.clone();
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn update_bridge_port_unchecked(
+        &mut self,
+        id_or_index: &str,
+        update: &BridgePortUpdate,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(
+            &self.bridge_ports,
+            id_or_index,
+            |p| &p.id,
+            |p| &p.interface,
+        )?;
+        let port = &mut self.bridge_ports[idx];
+        if let Some(ref br) = update.bridge {
+            port.bridge = br.clone();
+        }
+        if let Some(ref iface) = update.interface {
+            port.interface = iface.clone();
+        }
+        if let Some(pvid) = update.pvid {
+            if !(1..=4094).contains(&pvid) {
+                return Err(format!("pvid {pvid} out of range (1..4094)"));
+            }
+            port.pvid = pvid;
+        }
+        if let Some(ref ft) = update.frame_types {
+            port.frame_types = ft.clone();
+        }
+        if let Some(ing) = update.ingress_filtering {
+            port.ingress_filtering = ing;
+        }
+        if let Some(disabled) = update.disabled {
+            port.disabled = disabled;
+        }
+        if let Some(ref comment) = update.comment {
+            port.comment = comment.clone();
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn update_vlan_unchecked(
+        &mut self,
+        id_or_name: &str,
+        update: &VlanUpdate,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(&self.vlans, id_or_name, |v| &v.id, |v| &v.name)?;
+        let old_name = self.vlans[idx].name.clone();
+        if let Some(vid) = update.vlan_id
+            && !(1..=4094).contains(&vid)
+        {
+            return Err(format!("vlan-id {vid} out of range (1..4094)"));
+        }
+        if let Some(ref new_name) = update.name
+            && new_name != &old_name
+        {
+            if new_name.trim().is_empty() || new_name.len() > 15 {
+                return Err(format!("invalid vlan name '{new_name}'"));
+            }
+            self.vlans[idx].name = new_name.clone();
+            if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == old_name) {
+                iface.name = new_name.clone();
+            }
+            for a in &mut self.addresses {
+                if a.interface == old_name {
+                    a.interface = new_name.clone();
+                }
+            }
+        }
+        let vlan = &mut self.vlans[idx];
+        if let Some(ref parent) = update.interface {
+            vlan.interface = parent.clone();
+        }
+        if let Some(vid) = update.vlan_id {
+            vlan.vlan_id = vid;
+        }
+        if let Some(mtu) = update.mtu {
+            vlan.mtu = mtu;
+            let cur_name = vlan.name.clone();
+            if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == cur_name) {
+                iface.mtu = mtu;
+            }
+        }
+        if let Some(disabled) = update.disabled {
+            vlan.disabled = disabled;
+            let cur_name = vlan.name.clone();
+            if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == cur_name) {
+                iface.disabled = disabled;
+                iface.running = !disabled;
+            }
+        }
+        if let Some(ref comment) = update.comment {
+            vlan.comment = comment.clone();
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1596,14 +1878,26 @@ impl SystemBackend for MockBackend {
     }
 
     fn set_bridge_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
-        let idx = Self::resolve_index_or_name(&self.bridges, id_or_name, |b| &b.id, |b| &b.name)?;
-        self.bridges[idx].disabled = disabled;
-        let name = self.bridges[idx].name.clone();
-        if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == name) {
-            iface.disabled = disabled;
-            iface.running = !disabled;
+        self.set_bridge(
+            id_or_name,
+            BridgeUpdate {
+                disabled: Some(disabled),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn set_bridge(&mut self, id_or_name: &str, update: BridgeUpdate) -> Result<(), String> {
+        if let Some(ref new_name) = update.name {
+            let idx =
+                Self::resolve_index_or_name(&self.bridges, id_or_name, |b| &b.id, |b| &b.name)?;
+            if new_name != &self.bridges[idx].name
+                && self.interfaces.iter().any(|i| i.name == *new_name)
+            {
+                return Err(format!("interface '{new_name}' already exists"));
+            }
         }
-        Ok(())
+        self.update_bridge_unchecked(id_or_name, &update)
     }
 
     fn list_bridge_ports(&self) -> Vec<BridgePortRecord> {
@@ -1635,6 +1929,24 @@ impl SystemBackend for MockBackend {
         )?;
         self.bridge_ports.remove(idx);
         Ok(())
+    }
+
+    fn set_bridge_port(
+        &mut self,
+        id_or_index: &str,
+        update: BridgePortUpdate,
+    ) -> Result<(), String> {
+        if let Some(ref br) = update.bridge
+            && !self.bridges.iter().any(|b| b.name == *br)
+        {
+            return Err(format!("bridge '{br}' does not exist"));
+        }
+        if let Some(ref iface) = update.interface
+            && !self.interfaces.iter().any(|i| i.name == *iface)
+        {
+            return Err(format!("interface '{iface}' does not exist"));
+        }
+        self.update_bridge_port_unchecked(id_or_index, &update)
     }
 
     fn list_vlans(&self) -> Vec<VlanRecord> {
@@ -1681,14 +1993,29 @@ impl SystemBackend for MockBackend {
     }
 
     fn set_vlan_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
+        self.set_vlan(
+            id_or_name,
+            VlanUpdate {
+                disabled: Some(disabled),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn set_vlan(&mut self, id_or_name: &str, update: VlanUpdate) -> Result<(), String> {
         let idx = Self::resolve_index_or_name(&self.vlans, id_or_name, |v| &v.id, |v| &v.name)?;
-        self.vlans[idx].disabled = disabled;
-        let name = self.vlans[idx].name.clone();
-        if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == name) {
-            iface.disabled = disabled;
-            iface.running = !disabled;
+        if let Some(ref new_name) = update.name
+            && new_name != &self.vlans[idx].name
+            && self.interfaces.iter().any(|i| i.name == *new_name)
+        {
+            return Err(format!("interface '{new_name}' already exists"));
         }
-        Ok(())
+        if let Some(ref parent) = update.interface
+            && !self.interfaces.iter().any(|i| i.name == *parent)
+        {
+            return Err(format!("interface '{parent}' does not exist"));
+        }
+        self.update_vlan_unchecked(id_or_name, &update)
     }
 
     fn list_interface_lists(&self) -> Vec<InterfaceListRecord> {

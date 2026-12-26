@@ -154,11 +154,11 @@ if command -v wg >/dev/null 2>&1; then
     bundle_bin_with_libs "$WG_BIN" "$ROOTFS_DIR/bin/wg"
 fi
 
-# Bundle FRR dynamic routing daemons (zebra, bgpd, ospfd, bfdd, vtysh) + YANG models
+# Bundle FRR dynamic routing daemons (mgmtd, zebra, bgpd, ospfd, bfdd, vtysh) + YANG models
 if [ -x /usr/lib/frr/zebra ] && [ -x /usr/bin/vtysh ]; then
-    log "Bundling FRR routing daemons (zebra, bgpd, ospfd, bfdd, vtysh)..."
+    log "Bundling FRR routing daemons (mgmtd, zebra, bgpd, ospfd, bfdd, vtysh)..."
     mkdir -p "$ROOTFS_DIR/usr/lib/frr" "$ROOTFS_DIR/usr/bin" "$ROOTFS_DIR/etc/frr" "$ROOTFS_DIR/var/run/frr"
-    for d in zebra bgpd ospfd bfdd; do
+    for d in mgmtd zebra bgpd ospfd bfdd; do
         if [ -x "/usr/lib/frr/$d" ]; then
             bundle_bin_with_libs "/usr/lib/frr/$d" "$ROOTFS_DIR/usr/lib/frr/$d"
         fi
@@ -171,7 +171,7 @@ if [ -x /usr/lib/frr/zebra ] && [ -x /usr/bin/vtysh ]; then
     cat > "$ROOTFS_DIR/etc/frr/frr.conf" <<'EOF'
 frr defaults traditional
 hostname OpenROS
-log syslog informational
+log file /run/openros-frr.log informational
 ! BEGIN OpenROS managed routing
 ! END OpenROS managed routing
 EOF
@@ -227,6 +227,13 @@ fi
 if [ -x /usr/sbin/mkfs.ext4 ]; then
     log "Bundling mkfs.ext4 for persistent /system/install disk setup..."
     bundle_bin_with_libs /usr/sbin/mkfs.ext4 "$ROOTFS_DIR/sbin/mkfs.ext4"
+fi
+if [ -x /usr/sbin/bridge ]; then
+    log "Bundling iproute2 bridge utility for VLAN filtering, FDB & MDB..."
+    bundle_bin_with_libs /usr/sbin/bridge "$ROOTFS_DIR/sbin/bridge"
+elif [ -x /sbin/bridge ]; then
+    log "Bundling iproute2 bridge utility for VLAN filtering, FDB & MDB..."
+    bundle_bin_with_libs /sbin/bridge "$ROOTFS_DIR/sbin/bridge"
 fi
 if [ -x /usr/sbin/pppd ]; then
     log "Bundling pppd + rp-pppoe plugin into SquashFS rootfs..."
@@ -331,23 +338,32 @@ mkdir -p /dev/pts /rw/etc/openros /rw/etc/dropbear /rw/files /run/frr /var/run/f
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 hostname OpenROS 2>/dev/null || true
 ip link set lo up 2>/dev/null || true
+dmesg -n 1 2>/dev/null || true
+
+# Start local syslogd so no daemon syslog() call ever falls back to /dev/console (tty1)
+syslogd -O /run/openros-syslog.log -s 256 2>/dev/null || true
 
 echo "Booting OpenROS-Rust (Linux 7.3 LTS)..."
 /bin/openrosd boot-init || true
 
-# Start FRR routing daemons (zebra, bgpd, ospfd, bfdd) if bundled
+# Start FRR routing daemons (mgmtd first, then zebra, bgpd, ospfd, bfdd, then vtysh -b)
 if [ -x /usr/lib/frr/zebra ]; then
-    /usr/lib/frr/zebra -d -u root -g root -f /etc/frr/frr.conf >/run/openros-frr.log 2>&1 || true
-    [ -x /usr/lib/frr/bgpd ] && /usr/lib/frr/bgpd -d -u root -g root -f /etc/frr/frr.conf >>/run/openros-frr.log 2>&1 || true
-    [ -x /usr/lib/frr/ospfd ] && /usr/lib/frr/ospfd -d -u root -g root -f /etc/frr/frr.conf >>/run/openros-frr.log 2>&1 || true
-    [ -x /usr/lib/frr/bfdd ] && /usr/lib/frr/bfdd -d -u root -g root -f /etc/frr/frr.conf >>/run/openros-frr.log 2>&1 || true
+    if [ -x /usr/lib/frr/mgmtd ]; then
+        /usr/lib/frr/mgmtd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+        sleep 1 2>/dev/null || true
+    fi
+    /usr/lib/frr/zebra -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+    [ -x /usr/lib/frr/bgpd ] && /usr/lib/frr/bgpd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+    [ -x /usr/lib/frr/ospfd ] && /usr/lib/frr/ospfd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+    [ -x /usr/lib/frr/bfdd ] && /usr/lib/frr/bfdd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+    [ -x /usr/bin/vtysh ] && /usr/bin/vtysh -b >/dev/null 2>&1 || true
 fi
 
 # Start strongSwan charon IPsec IKEv2 daemon if bundled
 if [ -x /usr/lib/ipsec/charon ]; then
     (
         while true; do
-            /usr/lib/ipsec/charon --use-syslog >/run/openros-charon.log 2>&1 || true
+            /usr/lib/ipsec/charon >/run/openros-charon.log 2>&1 || true
             sleep 3
         done
     ) &

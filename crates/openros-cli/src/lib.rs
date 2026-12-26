@@ -251,6 +251,88 @@ fn parameters_for(menu: &MenuSpec, verb: &str) -> Vec<&'static str> {
         ("ip/vrf", "add") => vec!["name", "interfaces", "table", "comment"],
         ("ipv6/address", "add") => vec!["address", "interface", "comment"],
         ("ipv6/route", "add") => vec!["dst-address", "gateway", "distance", "comment"],
+        ("ip/settings", "set") => vec![
+            "ip-forward",
+            "rp-filter",
+            "tcp-syncookies",
+            "send-redirects",
+            "accept-redirects",
+        ],
+        ("ipv6/settings", "set") => vec![
+            "forward",
+            "accept-router-advertisements",
+            "disable-ipv6",
+        ],
+        ("ipv6/firewall/filter" | "ipv6/firewall/mangle" | "ipv6/firewall/raw", "add" | "set") => {
+            vec![
+                "chain",
+                "action",
+                "protocol",
+                "src-address",
+                "dst-address",
+                "src-port",
+                "dst-port",
+                "in-interface",
+                "out-interface",
+                "src-address-list",
+                "dst-address-list",
+                "connection-state",
+                "disabled",
+                "comment",
+            ]
+        }
+        ("ipv6/firewall/nat", "add" | "set") => vec![
+            "chain",
+            "action",
+            "protocol",
+            "src-address",
+            "dst-address",
+            "out-interface",
+            "to-addresses",
+            "to-ports",
+            "disabled",
+            "comment",
+        ],
+        ("ipv6/firewall/address-list", "add") => vec!["list", "address", "comment"],
+        ("ipv6/pool", "add") => vec!["name", "prefix", "prefix-length", "comment"],
+        ("ipv6/dhcp-server", "add") => vec![
+            "name",
+            "interface",
+            "address-pool",
+            "lease-time",
+            "disabled",
+            "comment",
+        ],
+        ("ipv6/nd", "add" | "set") => vec![
+            "interface",
+            "ra-interval",
+            "mtu",
+            "managed-address-configuration",
+            "other-configuration",
+            "advertise-dns",
+            "disabled",
+        ],
+        ("ipv6/nd/prefix", "add") => vec!["prefix", "interface", "valid-lifetime", "preferred-lifetime"],
+        ("interface/gre" | "interface/ipip" | "interface/6to4", "add" | "set") => vec![
+            "name",
+            "local-address",
+            "remote-address",
+            "mtu",
+            "disabled",
+            "comment",
+        ],
+        ("interface/bridge/vlan", "add" | "set") => {
+            vec!["bridge", "vlan-ids", "tagged", "untagged", "disabled", "comment"]
+        }
+        ("interface/bridge/filter" | "interface/bridge/nat", "add" | "set") => vec![
+            "chain",
+            "action",
+            "in-interface",
+            "out-interface",
+            "mac-protocol",
+            "disabled",
+            "comment",
+        ],
         ("ip/dns", "set") => vec!["servers", "allow-remote-requests"],
         ("ip/dns/static", "add") => vec!["name", "address", "type", "comment"],
         ("ip/pool", "add") => vec!["name", "ranges", "next-pool", "comment"],
@@ -323,10 +405,22 @@ fn parameters_for(menu: &MenuSpec, verb: &str) -> Vec<&'static str> {
             "mtu",
             "protocol-mode",
             "vlan-filtering",
+            "pvid",
+            "frame-types",
+            "ingress-filtering",
+            "igmp-snooping",
             "disabled",
             "comment",
         ],
-        ("interface/bridge/port", "add") => vec!["bridge", "interface", "pvid", "comment"],
+        ("interface/bridge/port", "add" | "set") => vec![
+            "bridge",
+            "interface",
+            "pvid",
+            "frame-types",
+            "ingress-filtering",
+            "disabled",
+            "comment",
+        ],
         ("interface/vlan", "add" | "set") => {
             vec!["name", "interface", "vlan-id", "mtu", "disabled", "comment"]
         }
@@ -363,14 +457,6 @@ fn parameters_for(menu: &MenuSpec, verb: &str) -> Vec<&'static str> {
             vec!["name", "interface", "mode", "mtu", "disabled", "comment"]
         }
         ("interface/veth", "add" | "set") => vec!["name", "address", "gateway", "disabled", "comment"],
-        ("interface/gre" | "interface/ipip", "add" | "set") => vec![
-            "name",
-            "local-address",
-            "remote-address",
-            "mtu",
-            "disabled",
-            "comment",
-        ],
         ("interface/list", "add") => vec!["name", "include", "exclude", "comment"],
         ("interface/list/member", "add") => vec!["list", "interface", "comment"],
         ("interface/wireguard", "add" | "set") => {

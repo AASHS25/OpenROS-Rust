@@ -63,20 +63,21 @@ const WEBFIG_HTML: &str = r#"<!doctype html>
   <div class="sec">Overview</div>
   <button class="active" onclick="showTab('dashboard',this)">Dashboard</button>
   <button onclick="showTab('interfaces',this)">Interfaces &amp; Bridge</button>
-  <button onclick="showTab('vlans',this)">VLANs</button>
+  <button onclick="showTab('vlans',this)">VLANs &amp; Bridge FDB</button>
   <button onclick="showTab('wireguard',this)">WireGuard VPN</button>
-  <button onclick="showTab('tunnels',this)">VXLAN / Bonding / VRRP</button>
+  <button onclick="showTab('tunnels',this)">GRE / IPIP / VXLAN / VRRP</button>
   <button onclick="showTab('ipsec_ppp',this)">IPsec &amp; PPPoE</button>
   <button onclick="showTab('queues',this)">Queues (QoS)</button>
   <div class="sec">IP &amp; Routing</div>
   <button onclick="showTab('addresses',this)">IP Addresses</button>
   <button onclick="showTab('routes',this)">IP Routes</button>
   <button onclick="showTab('bgp_ospf',this)">BGP / OSPF / FRR</button>
-  <button onclick="showTab('arp',this)">ARP Table</button>
+  <button onclick="showTab('arp',this)">ARP &amp; Neighbors</button>
   <button onclick="showTab('dhcp',this)">DHCP Client / Server</button>
   <button onclick="showTab('dns',this)">DNS Settings &amp; Static</button>
   <button onclick="showTab('firewall',this)">Firewall &amp; NAT</button>
-  <button onclick="showTab('services',this)">IP Services</button>
+  <button onclick="showTab('ipv6',this)">IPv6 &amp; Firewall6</button>
+  <button onclick="showTab('services',this)">IP Services &amp; Settings</button>
   <div class="sec">System</div>
   <button onclick="showTab('users',this)">Users &amp; Groups</button>
   <button onclick="showTab('ntp',this)">NTP Client</button>
@@ -171,11 +172,21 @@ async function renderTab(){
         <div class="row"><input id="bp_b" placeholder="bridge1"><input id="bp_i" placeholder="ether2"><button class="btn" onclick="execQuick('/interface bridge port add bridge='+document.getElementById('bp_b').value+' interface='+document.getElementById('bp_i').value)">Add Port</button></div>
         ${tbl(['.id','bridge','interface','pvid'], ports, r=>`<button class="btn del" onclick="execQuick('/interface bridge port remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
     } else if(currentTab==='vlans'){
-      const rows = await api('GET','/rest/interface/vlan');
-      el.innerHTML = `<div class="card"><h2>802.1Q VLANs</h2>
+      const [rows, bvlans, hosts, bflt] = await Promise.all([
+        api('GET','/rest/interface/vlan'), api('GET','/rest/interface/bridge/vlan'),
+        api('GET','/rest/interface/bridge/host'), api('GET','/rest/interface/bridge/filter')
+      ]);
+      el.innerHTML = `<div class="card"><h2>802.1Q VLAN Interfaces</h2>
         <div class="row"><input id="vl_n" placeholder="vlan10"><input id="vl_i" placeholder="ether1" value="ether1"><input id="vl_id" placeholder="10">
         <button class="btn" onclick="execQuick('/interface vlan add name='+document.getElementById('vl_n').value+' interface='+document.getElementById('vl_i').value+' vlan-id='+document.getElementById('vl_id').value)">Add VLAN</button></div>
-        ${tbl(['.id','name','interface','vlan-id','mtu','disabled'], rows, r=>`<button class="btn del" onclick="execQuick('/interface vlan remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
+        ${tbl(['.id','name','interface','vlan-id','mtu','disabled'], rows, r=>`<button class="btn del" onclick="execQuick('/interface vlan remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>Bridge VLAN Filtering Table</h2>
+        <div class="row"><input id="bv_b" placeholder="bridge1"><input id="bv_v" placeholder="vlan-ids (10)"><input id="bv_t" placeholder="tagged (ether1)"><input id="bv_u" placeholder="untagged (ether2)">
+        <button class="btn" onclick="execQuick('/interface bridge vlan add bridge='+document.getElementById('bv_b').value+' vlan-ids='+document.getElementById('bv_v').value+(document.getElementById('bv_t').value?' tagged='+document.getElementById('bv_t').value:'')+(document.getElementById('bv_u').value?' untagged='+document.getElementById('bv_u').value:''))">Add Bridge VLAN</button></div>
+        ${tbl(['.id','bridge','vlan-ids','tagged','untagged','disabled'], bvlans, r=>`<button class="btn del" onclick="execQuick('/interface bridge vlan remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>Bridge Hosts (FDB) &amp; L2 Filter</h2>
+        ${tbl(['mac-address','on-interface','bridge','vid','local'], hosts)}
+        ${tbl(['.id','chain','action','in-interface','mac-protocol'], bflt)}</div>`;
     } else if(currentTab==='addresses'){
       const rows = await api('GET','/rest/ip/address');
       el.innerHTML = `<div class="card"><h2>IP Addresses</h2>
@@ -193,8 +204,12 @@ async function renderTab(){
         </div>
         ${tbl(['.id','dst-address','gateway','distance','disabled','comment'], rows, r=>`<button class="btn del" onclick="delRoute('${esc(r['.id'])}')">Remove</button>`)}</div>`;
     } else if(currentTab==='arp'){
-      const rows = await api('GET','/rest/ip/arp');
-      el.innerHTML = `<div class="card"><h2>ARP Table</h2>${tbl(['.id','address','mac-address','interface'], rows)}</div>`;
+      const [rows, neighs, v6n] = await Promise.all([
+        api('GET','/rest/ip/arp'), api('GET','/rest/ip/neighbor'), api('GET','/rest/ipv6/neighbor')
+      ]);
+      el.innerHTML = `<div class="card"><h2>ARP Table</h2>${tbl(['.id','address','mac-address','interface'], rows)}</div>
+      <div class="card"><h2>MNDP Neighbors (UDP 5678)</h2>${tbl(['interface','address','mac-address','identity','platform','version'], neighs)}</div>
+      <div class="card"><h2>IPv6 Neighbors (NDP)</h2>${tbl(['address','interface','mac-address','status'], v6n)}</div>`;
     } else if(currentTab==='dhcp'){
       const [cli, srv, pools, nets, leases] = await Promise.all([
         api('GET','/rest/ip/dhcp-client'), api('GET','/rest/ip/dhcp-server'), api('GET','/rest/ip/pool'),
@@ -241,9 +256,32 @@ async function renderTab(){
         <button class="btn" onclick="addNat()">Add NAT</button></div>
         ${tbl(['.id','chain','action','out-interface','to-addresses'], nat, r=>`<button class="btn del" onclick="execQuick('/ip firewall nat remove ${esc(r['.id'])}')">Remove</button>`)}</div>
       <div class="card"><h2>Address Lists</h2>${tbl(['.id','list','address'], al, r=>`<button class="btn del" onclick="execQuick('/ip firewall address-list remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
+    } else if(currentTab==='ipv6'){
+      const [v6a, v6f, v6al, v6p, v6d] = await Promise.all([
+        api('GET','/rest/ipv6/address'), api('GET','/rest/ipv6/firewall/filter'),
+        api('GET','/rest/ipv6/firewall/address-list'), api('GET','/rest/ipv6/pool'), api('GET','/rest/ipv6/dhcp-server')
+      ]);
+      el.innerHTML = `<div class="card"><h2>IPv6 Addresses</h2>
+        <div class="row"><input id="v6_a" placeholder="2001:db8::1/64"><input id="v6_i" placeholder="ether1" value="ether1">
+        <button class="btn" onclick="execQuick('/ipv6 address add address='+document.getElementById('v6_a').value+' interface='+document.getElementById('v6_i').value)">Add IPv6</button></div>
+        ${tbl(['.id','address','interface','disabled'], v6a)}</div>
+      <div class="card"><h2>IPv6 Firewall Filter (nftables ip6)</h2>
+        <div class="row"><select id="v6f_c"><option>input</option><option>forward</option><option>output</option></select>
+        <select id="v6f_a"><option>accept</option><option>drop</option><option>reject</option></select>
+        <input id="v6f_p" placeholder="protocol (icmpv6/tcp/udp)">
+        <button class="btn" onclick="execQuick('/ipv6 firewall filter add chain='+document.getElementById('v6f_c').value+' action='+document.getElementById('v6f_a').value+(document.getElementById('v6f_p').value?' protocol='+document.getElementById('v6f_p').value:''))">Add Rule</button></div>
+        ${tbl(['.id','chain','action','protocol','src-address','dst-address'], v6f, r=>`<button class="btn del" onclick="execQuick('/ipv6 firewall filter remove ${esc(r['.id'])}')">Remove</button>`)}</div>
+      <div class="card"><h2>IPv6 Pools, DHCPv6 &amp; Address Lists</h2>
+        ${tbl(['.id','name','prefix','prefix-length'], v6p)}
+        ${tbl(['.id','name','interface','address-pool'], v6d)}
+        ${tbl(['.id','list','address'], v6al)}</div>`;
     } else if(currentTab==='services'){
-      const rows = await api('GET','/rest/ip/service');
-      el.innerHTML = `<div class="card"><h2>IP Services</h2>${tbl(['name','port','address','disabled'], rows)}</div>`;
+      const [rows, ipset, v6set] = await Promise.all([
+        api('GET','/rest/ip/service'), api('GET','/rest/ip/settings'), api('GET','/rest/ipv6/settings')
+      ]);
+      el.innerHTML = `<div class="card"><h2>IP Services</h2>${tbl(['name','port','address','disabled'], rows)}</div>
+      <div class="card"><h2>IPv4 Kernel Settings (sysctl)</h2>${tbl(['ip-forward','rp-filter','tcp-syncookies','send-redirects','accept-redirects'], ipset)}</div>
+      <div class="card"><h2>IPv6 Kernel Settings (sysctl)</h2>${tbl(['forward','accept-router-advertisements','disable-ipv6'], v6set)}</div>`;
     } else if(currentTab==='users'){
       const [us, gs] = await Promise.all([api('GET','/rest/user'), api('GET','/rest/user/group')]);
       el.innerHTML = `<div class="card"><h2>Users</h2>
@@ -278,11 +316,19 @@ async function renderTab(){
         <button class="btn" onclick="execQuick('/interface wireguard peers add interface='+document.getElementById('wgp_i').value+' public-key='+JSON.stringify(document.getElementById('wgp_k').value)+' allowed-address='+document.getElementById('wgp_a').value)">Add Peer</button></div>
         ${tbl(['.id','interface','public-key','allowed-address','endpoint-address'], peers, r=>`<button class="btn del" onclick="execQuick('/interface wireguard peers remove ${esc(r['.id'])}')">Remove</button>`)}</div>`;
     } else if(currentTab==='tunnels'){
-      const [vx, bd, vr, eo] = await Promise.all([
+      const [vx, bd, vr, eo, gre, ipip, sit] = await Promise.all([
         api('GET','/rest/interface/vxlan'), api('GET','/rest/interface/bonding'),
-        api('GET','/rest/interface/vrrp'), api('GET','/rest/interface/eoip')
+        api('GET','/rest/interface/vrrp'), api('GET','/rest/interface/eoip'),
+        api('GET','/rest/interface/gre'), api('GET','/rest/interface/ipip'), api('GET','/rest/interface/6to4')
       ]);
-      el.innerHTML = `<div class="card"><h2>VXLAN Tunnels</h2>
+      el.innerHTML = `<div class="card"><h2>GRE / IPIP / 6to4 Tunnels</h2>
+        <div class="row"><select id="tn_t"><option value="gre">GRE</option><option value="ipip">IPIP</option><option value="6to4">6to4 (SIT)</option></select>
+        <input id="tn_n" placeholder="gre1"><input id="tn_l" placeholder="local-address"><input id="tn_r" placeholder="remote-address">
+        <button class="btn" onclick="execQuick('/interface '+document.getElementById('tn_t').value+' add name='+document.getElementById('tn_n').value+(document.getElementById('tn_l').value?' local-address='+document.getElementById('tn_l').value:'')+(document.getElementById('tn_r').value?' remote-address='+document.getElementById('tn_r').value:''))">Add Tunnel</button></div>
+        ${tbl(['.id','name','local-address','remote-address','mtu'], gre)}
+        ${tbl(['.id','name','local-address','remote-address','mtu'], ipip)}
+        ${tbl(['.id','name','local-address','remote-address','mtu'], sit)}</div>
+      <div class="card"><h2>VXLAN Tunnels</h2>
         <div class="row"><input id="vx_n" placeholder="vxlan100"><input id="vx_v" placeholder="VNI (100)"><input id="vx_p" placeholder="8472" value="8472">
         <button class="btn" onclick="execQuick('/interface vxlan add name='+document.getElementById('vx_n').value+' vni='+document.getElementById('vx_v').value+' port='+document.getElementById('vx_p').value)">Add VXLAN</button></div>
         ${tbl(['.id','name','vni','port','mtu'], vx, r=>`<button class="btn del" onclick="execQuick('/interface vxlan remove ${esc(r['.id'])}')">Remove</button>`)}</div>

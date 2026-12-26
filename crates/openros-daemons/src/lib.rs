@@ -8,8 +8,11 @@
 //! - [`scheduler`]: Precision `/system scheduler` interval parser & async job runner
 //! - [`dns_proxy`]: RFC 1035 DNS caching forwarder with static records, adlist blocking & UDP server
 //! - [`dhcp_server`]: RFC 2131 pure-Rust async DHCPv4 server with pools & static leases
+//! - [`dhcpv6`]: RFC 8415 pure-Rust async DHCPv6 server (IA_NA, IA_PD, DNS option 23)
+//! - [`vrrp`]: RFC 5798 VRRPv2/v3 wire codec & Master/Backup election state machine
 
 pub mod dhcp_server;
+pub mod dhcpv6;
 pub mod dns_proxy;
 pub mod eoip;
 pub mod mndp;
@@ -17,6 +20,7 @@ pub mod mvrpd;
 pub mod rstpd;
 pub mod scheduler;
 pub mod sntp;
+pub mod vrrp;
 
 #[cfg(test)]
 mod fuzz_tests {
@@ -41,6 +45,7 @@ mod fuzz_tests {
             let _ = mndp::decode_packet(&buf);
             let _ = dns_proxy::parse_query(&buf);
             let _ = dhcp_server::parse_packet(&buf);
+            let _ = vrrp::decode_vrrp(&buf);
         }
     }
 }

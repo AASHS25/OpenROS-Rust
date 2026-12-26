@@ -4,8 +4,10 @@
 //! MAC (1), Identity (5), Version (7), Platform (8), Uptime (10), Software ID (11),
 //! Board (12), Unpack (14), Interface Name (16), and IPv4 Address (17).
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::UdpSocket;
 
@@ -140,6 +142,144 @@ pub async fn run_advertiser(
             && sent >= limit
         {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// Discovered neighbor record populated by MNDP UDP 5678 listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborEntry {
+    pub identity: String,
+    pub mac: String,
+    pub ipv4: String,
+    pub interface: String,
+    pub platform: String,
+    pub version: String,
+    pub board: String,
+    pub software_id: String,
+    pub uptime_secs: u32,
+    pub last_seen_unix: u64,
+}
+
+pub fn format_mac(mac: &[u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+fn sanitize_tsv(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+/// Persist discovered neighbors to a tab-separated file readable by `/ip/neighbor print`.
+pub fn write_neighbors_tsv(path: &Path, entries: &BTreeMap<String, NeighborEntry>) {
+    let mut out = String::new();
+    for e in entries.values() {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            sanitize_tsv(&e.interface),
+            sanitize_tsv(&e.ipv4),
+            sanitize_tsv(&e.mac),
+            sanitize_tsv(&e.identity),
+            sanitize_tsv(&e.platform),
+            sanitize_tsv(&e.version),
+            sanitize_tsv(&e.board),
+            sanitize_tsv(&e.software_id),
+            e.uptime_secs,
+            e.last_seen_unix
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, out);
+}
+
+/// Run combined MNDP advertiser + receiver on UDP 5678, writing discovered peers to `out_path`.
+pub async fn run_advertiser_and_receiver(
+    bind_addr: SocketAddr,
+    target_addr: SocketAddr,
+    mut base: MndpAnnouncement,
+    interval: Duration,
+    out_path: std::path::PathBuf,
+    max_events: Option<u32>,
+) -> std::io::Result<()> {
+    let sock = UdpSocket::bind(bind_addr).await?;
+    let _ = sock.set_broadcast(true);
+    let mut buf = [0u8; 2048];
+    let mut peers: BTreeMap<String, NeighborEntry> = BTreeMap::new();
+    let mut events = 0u32;
+    let mut next_tx = tokio::time::Instant::now();
+
+    loop {
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= next_tx {
+            base.seq = base.seq.wrapping_add(1);
+            let pkt = encode_packet(&base);
+            let _ = sock.send_to(&pkt, target_addr).await;
+            next_tx = now_inst + interval;
+
+            // Prune neighbors older than 180s
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let before = peers.len();
+            peers.retain(|_, v| now.saturating_sub(v.last_seen_unix) <= 180);
+            if peers.len() != before {
+                write_neighbors_tsv(&out_path, &peers);
+            }
+        }
+
+        let wait = next_tx.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok((n, src))) = tokio::time::timeout(wait, sock.recv_from(&mut buf)).await
+            && let Some(msg) = decode_packet(&buf[..n])
+        {
+            if msg.mac == base.mac && msg.identity == base.identity {
+                continue;
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mac_str = format_mac(&msg.mac);
+            let ip_str = msg
+                .ipv4
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| src.ip().to_string());
+            let key = format!("{mac_str}|{}", msg.identity);
+            peers.insert(
+                key,
+                NeighborEntry {
+                    identity: msg.identity,
+                    mac: mac_str,
+                    ipv4: ip_str,
+                    interface: if msg.interface_name.is_empty() {
+                        "ether1".into()
+                    } else {
+                        msg.interface_name
+                    },
+                    platform: if msg.platform.is_empty() {
+                        "MikroTik".into()
+                    } else {
+                        msg.platform
+                    },
+                    version: msg.version,
+                    board: msg.board,
+                    software_id: msg.software_id,
+                    uptime_secs: msg.uptime_secs,
+                    last_seen_unix: now,
+                },
+            );
+            write_neighbors_tsv(&out_path, &peers);
+            events += 1;
+            if let Some(limit) = max_events
+                && events >= limit
+            {
+                break;
+            }
         }
     }
     Ok(())

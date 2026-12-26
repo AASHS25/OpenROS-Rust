@@ -679,6 +679,204 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
     }
     out.push_str("}\n");
 
+    // 3. IPv6 Firewall (`table ip6 openros_v6`) when IPv6 firewall rules or address-lists exist
+    let v6_tables = [
+        "ipv6/firewall/filter",
+        "ipv6/firewall/nat",
+        "ipv6/firewall/mangle",
+        "ipv6/firewall/raw",
+        "ipv6/firewall/address-list",
+    ];
+    let has_v6_fw = v6_tables
+        .iter()
+        .any(|t| state.generic_tables.get(*t).is_some_and(|v| !v.is_empty()));
+    if has_v6_fw {
+        out.push_str("\ntable ip6 openros_v6\ndelete table ip6 openros_v6\n");
+        out.push_str("table ip6 openros_v6 {\n");
+        let mut sets6: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(rows) = state.generic_tables.get("ipv6/firewall/address-list") {
+            for r in rows {
+                if r.get("disabled").map(String::as_str) == Some("yes") {
+                    continue;
+                }
+                if let (Some(list), Some(addr)) = (r.get("list"), r.get("address")) {
+                    let set_id = format!("v6_{}", address_list_set_name(list)?);
+                    sets6.entry(set_id).or_default().push(addr.clone());
+                }
+            }
+        }
+        for (sid, elems) in &sets6 {
+            out.push_str(&format!("  set {sid} {{\n    type ipv6_addr\n    flags interval\n"));
+            if !elems.is_empty() {
+                out.push_str(&format!("    elements = {{ {} }}\n", elems.join(", ")));
+            }
+            out.push_str("  }\n");
+        }
+        let v6_chains: &[(&str, &str, &str, &str, i32)] = &[
+            ("ipv6/firewall/raw", "prerouting", "raw_prerouting", "filter", -300),
+            ("ipv6/firewall/mangle", "prerouting", "mangle_prerouting", "filter", -150),
+            ("ipv6/firewall/filter", "input", "input", "filter", 0),
+            ("ipv6/firewall/filter", "forward", "forward", "filter", 0),
+            ("ipv6/firewall/filter", "output", "output", "filter", 0),
+            ("ipv6/firewall/nat", "dstnat", "dstnat", "nat", -100),
+            ("ipv6/firewall/nat", "srcnat", "srcnat", "nat", 100),
+        ];
+        for &(tbl_key, ros_ch, nft_ch, kind, prio) in v6_chains {
+            let hook = match ros_ch {
+                "dstnat" => "prerouting",
+                "srcnat" => "postrouting",
+                other => other,
+            };
+            out.push_str(&format!("  chain {nft_ch} {{\n"));
+            out.push_str(&format!(
+                "    type {kind} hook {hook} priority {prio}; policy accept;\n"
+            ));
+            if let Some(rows) = state.generic_tables.get(tbl_key) {
+                for r in rows {
+                    if r.get("disabled").map(String::as_str) == Some("yes") {
+                        continue;
+                    }
+                    if r.get("chain").map(String::as_str) != Some(ros_ch) {
+                        continue;
+                    }
+                    let mut terms: Vec<String> = Vec::new();
+                    if let Some(cs) = r.get("connection-state") {
+                        terms.push(format_ct_state(cs)?);
+                    }
+                    if let Some(in_if) = r.get("in-interface") {
+                        let (neg, n) = split_negation(in_if);
+                        validate_iface_name(n)?;
+                        terms.push(format!("iifname {}\"{n}\"", if neg { "!= " } else { "" }));
+                    }
+                    if let Some(out_if) = r.get("out-interface") {
+                        let (neg, n) = split_negation(out_if);
+                        validate_iface_name(n)?;
+                        terms.push(format!("oifname {}\"{n}\"", if neg { "!= " } else { "" }));
+                    }
+                    let mut pp: Option<&'static str> = None;
+                    if let Some(p) = r.get("protocol") {
+                        let (neg, val) = split_negation(p);
+                        let low = val.to_ascii_lowercase();
+                        let np = match low.as_str() {
+                            "icmpv6" | "icmp" | "58" => "icmpv6".to_string(),
+                            "tcp" | "6" => {
+                                if !neg {
+                                    pp = Some("tcp");
+                                }
+                                "tcp".to_string()
+                            }
+                            "udp" | "17" => {
+                                if !neg {
+                                    pp = Some("udp");
+                                }
+                                "udp".to_string()
+                            }
+                            other => other.to_string(),
+                        };
+                        terms.push(format!("meta l4proto {}{np}", if neg { "!= " } else { "" }));
+                    }
+                    if let Some(src) = r.get("src-address") {
+                        let (neg, v) = split_negation(src);
+                        terms.push(format!("ip6 saddr {}{v}", if neg { "!= " } else { "" }));
+                    }
+                    if let Some(dst) = r.get("dst-address") {
+                        let (neg, v) = split_negation(dst);
+                        terms.push(format!("ip6 daddr {}{v}", if neg { "!= " } else { "" }));
+                    }
+                    if let Some(sal) = r.get("src-address-list") {
+                        let (neg, name) = split_negation(sal);
+                        let sid = format!("v6_{}", address_list_set_name(name)?);
+                        if sets6.contains_key(&sid) {
+                            terms.push(format!("ip6 saddr {}@{sid}", if neg { "!= " } else { "" }));
+                        }
+                    }
+                    if let Some(dal) = r.get("dst-address-list") {
+                        let (neg, name) = split_negation(dal);
+                        let sid = format!("v6_{}", address_list_set_name(name)?);
+                        if sets6.contains_key(&sid) {
+                            terms.push(format!("ip6 daddr {}@{sid}", if neg { "!= " } else { "" }));
+                        }
+                    }
+                    if let Some(sp) = r.get("src-port")
+                        && let Some(proto) = pp
+                    {
+                        let (neg, pe) = format_ports(sp)?;
+                        terms.push(format!("{proto} sport {}{pe}", if neg { "!= " } else { "" }));
+                    }
+                    if let Some(dp) = r.get("dst-port")
+                        && let Some(proto) = pp
+                    {
+                        let (neg, pe) = format_ports(dp)?;
+                        terms.push(format!("{proto} dport {}{pe}", if neg { "!= " } else { "" }));
+                    }
+                    terms.push("counter".into());
+                    let act = match r.get("action").map(String::as_str).unwrap_or("accept") {
+                        "drop" => "drop",
+                        "reject" => "reject",
+                        "masquerade" => "masquerade",
+                        "notrack" => "notrack",
+                        _ => "accept",
+                    };
+                    terms.push(act.into());
+                    if let Some(id) = r.get(".id") {
+                        terms.push(format!("comment \"{}\"", id.replace('"', "")));
+                    }
+                    out.push_str(&format!("    {}\n", terms.join(" ")));
+                }
+            }
+            out.push_str("  }\n");
+        }
+        out.push_str("}\n");
+    }
+
+    // 4. Bridge L2 Firewall (`table bridge openros_bridge`) when bridge filter/nat rules exist
+    let has_br_fw = ["interface/bridge/filter", "interface/bridge/nat"]
+        .iter()
+        .any(|t| state.generic_tables.get(*t).is_some_and(|v| !v.is_empty()));
+    if has_br_fw {
+        out.push_str("\ntable bridge openros_bridge\ndelete table bridge openros_bridge\n");
+        out.push_str("table bridge openros_bridge {\n");
+        for &(ch, hook) in &[("input", "input"), ("forward", "forward"), ("output", "output")] {
+            out.push_str(&format!(
+                "  chain {ch} {{\n    type filter hook {hook} priority -200; policy accept;\n"
+            ));
+            if let Some(rows) = state.generic_tables.get("interface/bridge/filter") {
+                for r in rows {
+                    if r.get("disabled").map(String::as_str) == Some("yes")
+                        || r.get("chain").map(String::as_str) != Some(ch)
+                    {
+                        continue;
+                    }
+                    let mut terms: Vec<String> = Vec::new();
+                    if let Some(iif) = r.get("in-interface") {
+                        validate_iface_name(iif)?;
+                        terms.push(format!("iifname \"{iif}\""));
+                    }
+                    if let Some(mp) = r.get("mac-protocol") {
+                        let mp_lc = mp.to_ascii_lowercase();
+                        let eth_t = match mp_lc.as_str() {
+                            "ip" | "ipv4" => "0x0800",
+                            "ipv6" => "0x86dd",
+                            "arp" => "0x0806",
+                            "vlan" => "0x8100",
+                            other => other,
+                        };
+                        terms.push(format!("ether type {eth_t}"));
+                    }
+                    terms.push("counter".into());
+                    let act = match r.get("action").map(String::as_str).unwrap_or("accept") {
+                        "drop" => "drop",
+                        _ => "accept",
+                    };
+                    terms.push(act.into());
+                    out.push_str(&format!("    {}\n", terms.join(" ")));
+                }
+            }
+            out.push_str("  }\n");
+        }
+        out.push_str("}\n");
+    }
+
     Ok(out)
 }
 
@@ -696,7 +894,7 @@ pub fn parse_nft_counters_json(raw_json: &str) -> BTreeMap<String, (u64, u64)> {
             continue;
         };
         let table = rule.get("table").and_then(|v| v.as_str()).unwrap_or("");
-        if table != "openros" && table != "openros_nat" {
+        if table != "openros" && table != "openros_nat" && table != "openros_v6" {
             continue;
         }
         let Some(comment) = rule.get("comment").and_then(|v| v.as_str()) else {
