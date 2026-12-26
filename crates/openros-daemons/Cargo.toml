@@ -1,0 +1,11 @@
+[package]
+name = "openros-daemons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "sync", "time"] }
+
+[lints]
+workspace = true

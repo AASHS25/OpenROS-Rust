@@ -1,0 +1,298 @@
+//! Single multi-call binary for OpenROS-Rust (`cli`, `exec`, `rosapi`, `nft`, `version`).
+
+use std::env;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+use openros_engine::Engine;
+use openros_store::ConfigStore;
+use openros_sys::{MockBackend, SystemBackend};
+
+fn make_engine(
+    config_path: Option<String>,
+    force_mock: bool,
+) -> Result<Engine<Box<dyn SystemBackend>>, String> {
+    let backend: Box<dyn SystemBackend> = select_backend(force_mock)?;
+    if let Some(path) = config_path {
+        Engine::with_store(backend, ConfigStore::new(path))
+    } else if let Ok(env_path) = env::var("OPENROS_CONFIG")
+        && !env_path.trim().is_empty()
+    {
+        Engine::with_store(backend, ConfigStore::new(env_path))
+    } else {
+        Ok(Engine::new(backend))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn select_backend(force_mock: bool) -> Result<Box<dyn SystemBackend>, String> {
+    if force_mock {
+        return Ok(Box::new(MockBackend::new()));
+    }
+    match openros_sys::linux::native::LinuxBackend::new() {
+        Ok(linux) => Ok(Box::new(linux)),
+        Err(e) => {
+            eprintln!("warning: LinuxBackend unavailable ({e}); falling back to MockBackend");
+            Ok(Box::new(MockBackend::new()))
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn select_backend(_force_mock: bool) -> Result<Box<dyn SystemBackend>, String> {
+    Ok(Box::new(MockBackend::new()))
+}
+
+fn parse_global_flags(args: &[String]) -> (Option<String>, bool, Vec<String>) {
+    let mut config_path = None;
+    let mut force_mock = false;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" if i + 1 < args.len() => {
+                config_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--mock" => {
+                force_mock = true;
+                i += 1;
+            }
+            other => {
+                rest.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    (config_path, force_mock, rest)
+}
+
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let (config_path, force_mock, args) = parse_global_flags(&raw_args);
+    let sub = args.first().map(String::as_str).unwrap_or("cli");
+
+    match sub {
+        "cli" => {
+            let mut engine = match make_engine(config_path, force_mock) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = openros_cli::run_interactive(&mut engine, "admin") {
+                eprintln!("cli error: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        "exec" => {
+            let cmd = args[1..].join(" ");
+            if cmd.trim().is_empty() {
+                eprintln!("usage: openrosd [--config <path>] exec <command>");
+                return ExitCode::FAILURE;
+            }
+            let mut engine = match make_engine(config_path, force_mock) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match engine.execute(&cmd, "admin") {
+                Ok(out) => {
+                    if !out.text.is_empty() {
+                        print!("{}", out.text);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "nft" => {
+            let engine = match make_engine(config_path, force_mock) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match openros_firewall::render_nftables(&engine.backend().snapshot()) {
+                Ok(script) => {
+                    print!("{script}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("nft error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "rosapi" => {
+            let mut listen = "127.0.0.1:8728".to_string();
+            let mut password = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--password" if i + 1 < args.len() => {
+                        password = args[i + 1].clone();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let engine = match make_engine(config_path, force_mock) {
+                Ok(e) => Arc::new(Mutex::new(e)),
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = openros_proto_rosapi::serve(&listen, engine, password) {
+                eprintln!("rosapi error: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        "dns-proxy" => {
+            let mut listen = "127.0.0.1:5353".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--listen" && i + 1 < args.len() {
+                    listen = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            let engine = match make_engine(config_path, force_mock) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let snap = engine.backend().snapshot();
+            let mut resolver = openros_daemons::dns_proxy::DnsResolver::default();
+            for rec in &snap.dns_static {
+                if !rec.disabled
+                    && let Ok(ip) = rec.address.parse()
+                {
+                    resolver.add_static(&rec.name, ip);
+                }
+            }
+            for srv in &snap.dns.servers {
+                if let Ok(ip) = srv.parse::<std::net::IpAddr>() {
+                    resolver.upstreams.push(std::net::SocketAddr::new(ip, 53));
+                }
+            }
+            let bind_addr: std::net::SocketAddr = match listen.parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("invalid --listen address '{listen}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            eprintln!("openros-dns-proxy listening on {bind_addr}");
+            if let Err(e) = rt.block_on(openros_daemons::dns_proxy::serve_udp(
+                bind_addr,
+                Arc::new(Mutex::new(resolver)),
+                None,
+            )) {
+                eprintln!("dns-proxy error: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        "mndp" => {
+            let mut listen = "127.0.0.1:5678".to_string();
+            let mut iface = "ether1".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--interface" if i + 1 < args.len() => {
+                        iface = args[i + 1].clone();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let engine = match make_engine(config_path, force_mock) {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!("startup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let bind_addr: std::net::SocketAddr = match listen.parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("invalid --listen address '{listen}': {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let target_addr: std::net::SocketAddr = "255.255.255.255:5678".parse().unwrap();
+            let msg = openros_daemons::mndp::MndpAnnouncement {
+                seq: 0,
+                mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+                identity: engine.identity(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                platform: "OpenROS-Rust".into(),
+                uptime_secs: engine.backend().resources().uptime_secs as u32,
+                software_id: "OROS-RUST".into(),
+                board: std::env::consts::ARCH.into(),
+                interface_name: iface,
+                ipv4: None,
+            };
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            eprintln!("openros-mndp advertising from {bind_addr}");
+            if let Err(e) = rt.block_on(openros_daemons::mndp::run_advertiser(
+                bind_addr,
+                target_addr,
+                msg,
+                std::time::Duration::from_secs(30),
+                None,
+            )) {
+                eprintln!("mndp error: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        "version" | "--version" | "-V" => {
+            println!(
+                "openrosd {} (target: Linux 7.3 LTS)",
+                env!("CARGO_PKG_VERSION")
+            );
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("OpenROS-Rust multi-call daemon");
+            eprintln!("Usage:");
+            eprintln!("  openrosd [--config <path>] [--mock] cli");
+            eprintln!("  openrosd [--config <path>] [--mock] exec <routeros-command>");
+            eprintln!("  openrosd [--config <path>] [--mock] nft");
+            eprintln!(
+                "  openrosd [--config <path>] [--mock] rosapi [--listen 127.0.0.1:8728] [--password <pw>]"
+            );
+            eprintln!("  openrosd [--config <path>] [--mock] dns-proxy [--listen 127.0.0.1:5353]");
+            eprintln!(
+                "  openrosd [--config <path>] [--mock] mndp [--listen 127.0.0.1:5678] [--interface ether1]"
+            );
+            eprintln!("  openrosd version");
+            ExitCode::FAILURE
+        }
+    }
+}

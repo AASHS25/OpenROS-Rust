@@ -1,0 +1,14 @@
+[package]
+name = "openros-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openros-firewall = { path = "../openros-firewall" }
+openros-model = { path = "../openros-model" }
+openros-store = { path = "../openros-store" }
+openros-sys = { path = "../openros-sys" }
+
+[lints]
+workspace = true

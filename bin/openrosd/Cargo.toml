@@ -1,0 +1,18 @@
+[package]
+name = "openrosd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openros-cli = { path = "../../crates/openros-cli" }
+openros-daemons = { path = "../../crates/openros-daemons" }
+openros-engine = { path = "../../crates/openros-engine" }
+openros-firewall = { path = "../../crates/openros-firewall" }
+openros-proto-rosapi = { path = "../../crates/openros-proto-rosapi" }
+openros-store = { path = "../../crates/openros-store" }
+openros-sys = { path = "../../crates/openros-sys" }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time"] }
+
+[lints]
+workspace = true

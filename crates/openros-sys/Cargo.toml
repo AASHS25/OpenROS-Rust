@@ -1,0 +1,19 @@
+[package]
+name = "openros-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openros-model = { path = "../openros-model" }
+serde = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures = { workspace = true }
+netlink-packet-core = { workspace = true }
+netlink-packet-route = { workspace = true }
+rtnetlink = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

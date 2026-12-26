@@ -1,0 +1,12 @@
+[package]
+name = "openros-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openros-engine = { path = "../openros-engine" }
+openros-sys = { path = "../openros-sys" }
+
+[lints]
+workspace = true
