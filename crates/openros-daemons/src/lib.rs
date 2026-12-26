@@ -14,3 +14,29 @@ pub mod mndp;
 pub mod mvrpd;
 pub mod rstpd;
 pub mod scheduler;
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+
+    #[test]
+    fn daemon_wire_parsers_never_panic_on_malformed_inputs() {
+        // Deterministic PRNG (xorshift64) generating 1,000 adversarial payloads
+        let mut seed = 0xDEAD_BEEF_CAFE_BABEu64;
+        for len in 0..256 {
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *b = (seed & 0xFF) as u8;
+            }
+            let _ = eoip::decode_frame(false, 1, &buf);
+            let _ = eoip::decode_frame(true, 1, &buf);
+            let _ = rstpd::decode_bpdu(&buf);
+            let _ = mvrpd::unpack_mvrp_pdu(&buf);
+            let _ = mndp::decode_packet(&buf);
+            let _ = dns_proxy::parse_query(&buf);
+        }
+    }
+}

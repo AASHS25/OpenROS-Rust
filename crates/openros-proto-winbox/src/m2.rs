@@ -278,4 +278,23 @@ mod tests {
         let decoded = M2Message::parse(&encoded).unwrap();
         assert_eq!(decoded, msg);
     }
+
+    #[test]
+    fn m2_parser_never_panics_on_fuzz_inputs() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for len in 0..256 {
+            let mut buf = vec![0u8; len];
+            if len >= 2 {
+                buf[0] = b'M';
+                buf[1] = b'2';
+            }
+            for b in buf.iter_mut().skip(2) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *b = (seed & 0xFF) as u8;
+            }
+            let _ = M2Message::parse(&buf);
+        }
+    }
 }

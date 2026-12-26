@@ -25,7 +25,7 @@ flowchart LR
 | **Fase 3** | Protokol Manajemen & UI | **Selesai** | WinBox 4 (`EC-SRP5` + `M2 TLV`), HTTPS REST API, WebFig UI, Auth/RBAC `/user` & TLS (`rustls`) |
 | **Fase 4** | Routing, VPN & eBPF/XDP FastTrack | **Selesai** | WireGuard native, FRR (BGP/OSPF/BFD), strongSwan IPsec, VRF/VXLAN/MPLS, **eBPF FastTrack (`aya`)** |
 | **Fase 5** | Scripting Engine & Parity 7.24.8 | **Selesai** | `openros-script` (lexer/parser/VM), impor skema `openros_model.json`, `/import` & `/export` penuh, backup terenkripsi |
-| **Fase 6** | Bootable ISO, QA & Hardening | Berikutnya | Hybrid BIOS/UEFI ISO (Linux 7.3 LTS + musl + SquashFS/OverlayFS), QEMU automated test suite, target RAM ≤ 128 MB |
+| **Fase 6** | Bootable ISO, QA & Hardening | **Selesai** | Hybrid BIOS/UEFI ISO (Linux 7.3 LTS + musl + SquashFS/OverlayFS), QEMU automated test suite, target RAM ≤ 128 MB |
 
 ---
 

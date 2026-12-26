@@ -43,6 +43,23 @@ fn select_backend(_force_mock: bool) -> Result<Box<dyn SystemBackend>, String> {
     Ok(Box::new(MockBackend::new()))
 }
 
+/// Secure-by-default perimeter guard: refuse non-loopback plaintext management listeners
+/// unless TLS is configured or `OPENROS_ALLOW_INSECURE_LAN=1` is explicitly set.
+fn check_management_perimeter(listen: &str, has_tls: bool) -> Result<(), String> {
+    let addr: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|e| format!("invalid listen address '{listen}': {e}"))?;
+    if !addr.ip().is_loopback()
+        && !has_tls
+        && env::var("OPENROS_ALLOW_INSECURE_LAN").as_deref() != Ok("1")
+    {
+        return Err(format!(
+            "refusing plaintext listener on non-loopback address '{listen}'; configure --tls-cert/--tls-key or set OPENROS_ALLOW_INSECURE_LAN=1"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_global_flags(args: &[String]) -> (Option<String>, bool, Vec<String>) {
     let mut config_path = None;
     let mut force_mock = false;
@@ -182,6 +199,10 @@ fn main() -> ExitCode {
                 },
                 _ => None,
             };
+            if let Err(e) = check_management_perimeter(&listen, tls.is_some()) {
+                eprintln!("security error: {e}");
+                return ExitCode::FAILURE;
+            }
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             if let Err(e) = rt.block_on(openros_proto_rosapi::serve_async(
                 &listen, engine, auth, tls,
@@ -241,6 +262,10 @@ fn main() -> ExitCode {
                 },
                 _ => None,
             };
+            if let Err(e) = check_management_perimeter(&listen, tls.is_some()) {
+                eprintln!("security error: {e}");
+                return ExitCode::FAILURE;
+            }
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             if let Err(e) = rt.block_on(openros_proto_rest::serve_async(&listen, engine, auth, tls))
             {

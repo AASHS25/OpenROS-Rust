@@ -1,0 +1,59 @@
+#!/bin/sh
+# Minimal BusyBox initramfs init for OpenROS-Rust (Linux 7.3 LTS).
+# Mounts SquashFS + OverlayFS, locates ext4 volume OPENROS-DATA for /rw, and hands off to /sbin/init.
+set -e
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /mnt/iso /mnt/ro /mnt/rw /mnt/overlay /mnt/newroot /run
+
+ROOTFILE="system.sqfs"
+DEBUG_SHELL=""
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        rootfile=*) ROOTFILE="${arg#rootfile=}" ;;
+        debug=initramfs) DEBUG_SHELL=1 ;;
+    esac
+done
+
+if [ -n "$DEBUG_SHELL" ]; then
+    echo "OpenROS-Rust debug initramfs shell"
+    exec /bin/sh
+fi
+
+# Locate boot medium containing system.sqfs
+for dev in /dev/sr0 /dev/cdrom /dev/vda /dev/sda /dev/vdb /dev/sdb; do
+    [ -b "$dev" ] || continue
+    if mount -o ro "$dev" /mnt/iso 2>/dev/null; then
+        if [ -f "/mnt/iso/boot/$ROOTFILE" ]; then
+            break
+        fi
+        umount /mnt/iso 2>/dev/null || true
+    fi
+done
+
+[ -f "/mnt/iso/boot/$ROOTFILE" ] || { echo "ERROR: $ROOTFILE not found"; exec /bin/sh; }
+
+mount -t squashfs -o ro,loop "/mnt/iso/boot/$ROOTFILE" /mnt/ro
+mount -t tmpfs -o size=64M tmpfs /mnt/overlay
+mkdir -p /mnt/overlay/upper /mnt/overlay/work
+mount -t overlay overlay -o lowerdir=/mnt/ro,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work /mnt/newroot
+
+# Discover optional persistent ext4 volume labelled OPENROS-DATA
+mkdir -p /mnt/newroot/rw
+DATA_DEV="$(blkid -L OPENROS-DATA 2>/dev/null || true)"
+if [ -n "$DATA_DEV" ] && mount -t ext4 -o noatime "$DATA_DEV" /mnt/newroot/rw 2>/dev/null; then
+    mkdir -p /mnt/newroot/rw/etc/openros
+else
+    mount -t tmpfs -o size=32M tmpfs /mnt/newroot/rw
+    mkdir -p /mnt/newroot/rw/etc/openros
+fi
+
+mkdir -p /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev /mnt/newroot/run
+mount --move /proc /mnt/newroot/proc
+mount --move /sys /mnt/newroot/sys
+mount --move /dev /mnt/newroot/dev
+mount --move /run /mnt/newroot/run
+
+exec switch_root /mnt/newroot /sbin/init
