@@ -15,7 +15,7 @@ CACHE="${OPENROS_RUST_CACHE:-$HOME/.cache/openros-rust}"
 OUT="${ROOT}/build"
 NPROC="${NPROC:-$(nproc 2>/dev/null || echo 4)}"
 RUST_TARGET="${RUST_TARGET:-x86_64-unknown-linux-musl}"
-ISO_NAME="${ISO_NAME:-openros-rust-0.2-x86_64.iso}"
+ISO_NAME="${ISO_NAME:-openros-rust-0.3.0-x86_64.iso}"
 
 log() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -81,7 +81,7 @@ BUSYBOX="$(command -v busybox)"
 mkdir -p "$INITRD_DIR"/{bin,sbin,proc,sys,dev,mnt,run}
 cp "$BUSYBOX" "$INITRD_DIR/bin/busybox"
 chmod +x "$INITRD_DIR/bin/busybox"
-for cmd in sh mount umount mkdir cat switch_root blkid sleep grep cut head; do
+for cmd in sh mount umount mkdir cat switch_root blkid sleep grep cut head tar sha256sum mv cp rm ls basename sync awk sed touch tr; do
     ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp "$HERE/initramfs-init" "$INITRD_DIR/init"
@@ -484,7 +484,7 @@ export HOME=/root
 export OPENROS_CONFIG=/rw/etc/openros/config.json
 export OPENROS_IPC_SOCKET=/run/openrosd.sock
 
-mkdir -p /dev/pts /rw/etc/openros /rw/etc/dropbear /rw/files /run/frr /var/run/frr /var/tmp/frr /var/lib/frr /etc/frr /etc/swanctl/conf.d /etc/ppp/peers
+mkdir -p /dev/pts /rw/etc/openros /rw/etc/dropbear /rw/files /rw/packages /rw/upgrade /etc/openros/packages.d /run/frr /var/run/frr /var/tmp/frr /var/lib/frr /etc/frr /etc/swanctl/conf.d /etc/ppp/peers
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 hostname OpenROS 2>/dev/null || true
 ip link set lo up 2>/dev/null || true
@@ -527,6 +527,14 @@ if [ -x /sbin/dropbear ]; then
             sleep 2
         done
     ) &
+fi
+
+# Start optional modular extra-package hooks (/etc/openros/packages.d/*.sh)
+if [ -d /etc/openros/packages.d ]; then
+    for pkg_hook in /etc/openros/packages.d/*.sh; do
+        [ -x "$pkg_hook" ] || continue
+        "$pkg_hook" >/run/openros-pkg-hooks.log 2>&1 &
+    done
 fi
 
 # Start unified OpenROS runtime daemon:
@@ -632,7 +640,30 @@ xorriso -as mkisofs \
     -R -J -V "OPENROS-RUST" \
     "$ISO_DIR"
 
-(cd "$OUT" && sha256sum "$ISO_NAME" > SHA256SUMS)
+PKG_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT/Cargo.toml")"
+PKG_VERSION="${PKG_VERSION:-0.2.7}"
+PKG_NAME="openros-rust-${PKG_VERSION}-x86_64.orospkg"
+log "Building in-place upgrade package (${PKG_NAME})..."
+PKG_STAGE="$(mktemp -d)"
+cp "$OUT/system.sqfs" "$PKG_STAGE/system.sqfs"
+cp "$VMLINUZ" "$PKG_STAGE/vmlinuz"
+cp "$OUT/initramfs.cpio.xz" "$PKG_STAGE/initramfs.cpio.xz"
+cat > "$PKG_STAGE/manifest.env" <<EOF
+KIND=system
+NAME=routeros
+VERSION=${PKG_VERSION}
+ARCH=x86_64
+BUILD_TIME=$(date -u +%s)
+KERNEL_VERSION=${KERNEL_VERSION}
+DESCRIPTION="OpenROS-Rust Core System (${PKG_VERSION})"
+EOF
+(cd "$PKG_STAGE" && sha256sum system.sqfs vmlinuz initramfs.cpio.xz manifest.env > SHA256SUMS)
+tar -cf "$OUT/$PKG_NAME" -C "$PKG_STAGE" manifest.env SHA256SUMS system.sqfs vmlinuz initramfs.cpio.xz
+rm -rf "$PKG_STAGE"
+
+(cd "$OUT" && sha256sum "$ISO_NAME" "$PKG_NAME" > SHA256SUMS)
 ISO_MB="$(du -m "$OUT/$ISO_NAME" | awk '{print $1}')"
+PKG_MB="$(du -m "$OUT/$PKG_NAME" | awk '{print $1}')"
 log "ISO built: $OUT/$ISO_NAME (${ISO_MB} MiB)"
-ls -lh "$OUT/$ISO_NAME" "$OUT/SHA256SUMS"
+log "Upgrade package built: $OUT/$PKG_NAME (${PKG_MB} MiB)"
+ls -lh "$OUT/$ISO_NAME" "$OUT/$PKG_NAME" "$OUT/SHA256SUMS"

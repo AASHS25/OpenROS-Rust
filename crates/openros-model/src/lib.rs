@@ -454,6 +454,28 @@ pub const MENUS: &[MenuSpec] = &[
         description: "Initialize persistent storage disk (OPENROS-DATA ext4) and sync config",
     },
     MenuSpec {
+        path: "system/package",
+        singleton: false,
+        columns: &["name", "version", "build-time", "size", "scheduled", "disabled"],
+        verbs: &[
+            "print",
+            "enable",
+            "disable",
+            "uninstall",
+            "unschedule",
+            "downgrade",
+            "find",
+        ],
+        description: "Installed base and modular extra packages (.orospkg)",
+    },
+    MenuSpec {
+        path: "system/package/update",
+        singleton: true,
+        columns: &["channel", "installed-version", "latest-version", "status"],
+        verbs: &["print", "set", "check-for-updates", "download", "install"],
+        description: "Online and staged package upgrade manager",
+    },
+    MenuSpec {
         path: "log",
         singleton: false,
         columns: &["time", "topics", "message"],

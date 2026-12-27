@@ -1,13 +1,17 @@
 #!/bin/sh
 # Minimal BusyBox initramfs init for OpenROS-Rust (Linux 7.3 LTS).
-# Mounts SquashFS + OverlayFS, locates ext4 volume OPENROS-DATA for /rw, and hands off to /sbin/init.
+# - Locates boot medium (CD/USB/installed FAT32 partition p1) & persistent ext4 volume OPENROS-DATA (p2)
+# - Applies atomic in-place system/package upgrades (.orospkg or raw system.sqfs) & downgrades before mount
+# - Rolls back automatically to system.sqfs.bak if a newly upgraded rootfs fails to mount
+# - Stacks enabled modular extra packages (/rw/packages/*.sqfs) via OverlayFS multi-lowerdir
 set -e
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-mkdir -p /mnt/iso /mnt/ro /mnt/rw /mnt/overlay /mnt/newroot /run
+mkdir -p /mnt/iso /mnt/ro /mnt/rw /mnt/overlay /mnt/newroot /mnt/pkgs /run /tmp
 mount -t tmpfs -o mode=0755 tmpfs /run
+mount -t tmpfs -o size=96M tmpfs /tmp
 
 ROOTFILE="system.sqfs"
 DEBUG_SHELL=""
@@ -23,14 +27,16 @@ if [ -n "$DEBUG_SHELL" ]; then
     exec /bin/sh
 fi
 
-# Locate boot medium containing system.sqfs (retry briefly for slow CD/USB/disk probes)
+# 1. Locate boot medium containing /boot/$ROOTFILE (retry briefly for slow CD/USB/disk probes)
 FOUND_ISO=0
+BOOT_DEV=""
 for attempt in 1 2 3 4 5; do
     for dev in /dev/sr0 /dev/cdrom /dev/vda1 /dev/sda1 /dev/nvme0n1p1 /dev/vdb1 /dev/sdb1 /dev/vda /dev/sda /dev/vdb /dev/sdb; do
         [ -b "$dev" ] || continue
         if mount -o ro "$dev" /mnt/iso 2>/dev/null; then
             if [ -f "/mnt/iso/boot/$ROOTFILE" ]; then
                 FOUND_ISO=1
+                BOOT_DEV="$dev"
                 break
             fi
             umount /mnt/iso 2>/dev/null || true
@@ -42,30 +48,206 @@ done
 
 [ -f "/mnt/iso/boot/$ROOTFILE" ] || { echo "ERROR: $ROOTFILE not found"; exec /bin/sh; }
 
-mount -t squashfs -o ro,loop "/mnt/iso/boot/$ROOTFILE" /mnt/ro
-mount -t tmpfs -o size=64M tmpfs /mnt/overlay
-mkdir -p /mnt/overlay/upper /mnt/overlay/work
-mount -t overlay overlay -o lowerdir=/mnt/ro,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work /mnt/newroot
-
-# Discover optional persistent ext4 volume initialized by OpenROS (/system install)
-mkdir -p /mnt/newroot/rw
+# 2. Discover optional persistent ext4 volume initialized by OpenROS (/system install)
 DATA_DEV=""
 for dev in /dev/vda2 /dev/sda2 /dev/nvme0n1p2 /dev/vdb2 /dev/sdb2 /dev/vda1 /dev/sda1 /dev/nvme0n1p1 /dev/vda /dev/sda /dev/vdb /dev/sdb /dev/nvme0n1; do
     [ -b "$dev" ] || continue
-    if mount -t ext4 -o noatime "$dev" /mnt/newroot/rw 2>/dev/null; then
-        if [ -f /mnt/newroot/rw/.openros-data ] || [ -f /mnt/newroot/rw/etc/openros/config.json ]; then
+    [ "$dev" = "$BOOT_DEV" ] && continue
+    if mount -t ext4 -o noatime "$dev" /mnt/rw 2>/dev/null; then
+        if [ -f /mnt/rw/.openros-data ] || [ -f /mnt/rw/etc/openros/config.json ]; then
             DATA_DEV="$dev"
             break
         fi
-        umount /mnt/newroot/rw 2>/dev/null || true
+        umount /mnt/rw 2>/dev/null || true
     fi
 done
+
+is_writable_boot_dev() {
+    case "$BOOT_DEV" in
+        /dev/sr*|/dev/cdrom) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+apply_system_file() {
+    src="$1"
+    dst_name="$2"
+    dst="/mnt/iso/boot/$dst_name"
+    [ -f "$src" ] || return 0
+    if [ -f "$dst" ]; then
+        cp "$dst" "${dst}.bak" 2>/dev/null || true
+    fi
+    cp "$src" "${dst}.new" && sync && mv "${dst}.new" "$dst" && sync
+}
+
+# 3. Apply scheduled extra package operations, downgrades, and staged/drop-in .orospkg updates
 if [ -n "$DATA_DEV" ]; then
-    mkdir -p /mnt/newroot/rw/etc/openros /mnt/newroot/rw/files
+    mkdir -p /mnt/rw/etc/openros /mnt/rw/files /mnt/rw/packages /mnt/rw/upgrade
     echo "$DATA_DEV" > /run/openros-persistent
+
+    # 3a. Scheduled extra package enable / disable / uninstall
+    for sched in /mnt/rw/packages/*.schedule; do
+        [ -f "$sched" ] || continue
+        PNAME="$(basename "$sched" .schedule)"
+        ACT="$(cat "$sched" 2>/dev/null | tr -d '\r\n ')"
+        case "$ACT" in
+            uninstall)
+                rm -f "/mnt/rw/packages/${PNAME}.sqfs" "/mnt/rw/packages/${PNAME}.meta" \
+                      "/mnt/rw/packages/${PNAME}.disabled" "$sched"
+                echo "Removed extra package ${PNAME}" > /mnt/rw/upgrade/last-status.txt
+                ;;
+            disable)
+                touch "/mnt/rw/packages/${PNAME}.disabled"
+                rm -f "$sched"
+                ;;
+            enable)
+                rm -f "/mnt/rw/packages/${PNAME}.disabled" "$sched"
+                ;;
+            *)
+                rm -f "$sched"
+                ;;
+        esac
+    done
+
+    # 3b. Requested rollback / downgrade to previous system.sqfs.bak
+    if [ -f /mnt/rw/upgrade/downgrade.flag ]; then
+        if is_writable_boot_dev && [ -f "/mnt/iso/boot/${ROOTFILE}.bak" ]; then
+            echo "OpenROS-Rust: applying requested system downgrade..."
+            if mount -o remount,rw /mnt/iso 2>/dev/null; then
+                mv "/mnt/iso/boot/${ROOTFILE}" "/mnt/iso/boot/${ROOTFILE}.prev" 2>/dev/null || true
+                mv "/mnt/iso/boot/${ROOTFILE}.bak" "/mnt/iso/boot/${ROOTFILE}"
+                mv "/mnt/iso/boot/${ROOTFILE}.prev" "/mnt/iso/boot/${ROOTFILE}.bak" 2>/dev/null || true
+                if [ -f /mnt/iso/boot/vmlinuz.bak ]; then
+                    mv /mnt/iso/boot/vmlinuz /mnt/iso/boot/vmlinuz.prev 2>/dev/null || true
+                    mv /mnt/iso/boot/vmlinuz.bak /mnt/iso/boot/vmlinuz
+                    mv /mnt/iso/boot/vmlinuz.prev /mnt/iso/boot/vmlinuz.bak 2>/dev/null || true
+                fi
+                sync
+                mount -o remount,ro /mnt/iso 2>/dev/null || true
+                echo "Downgraded base system from backup" > /mnt/rw/upgrade/last-status.txt
+            fi
+        fi
+        rm -f /mnt/rw/upgrade/downgrade.flag
+    fi
+
+    # 3c. Staged online upgrades (/mnt/rw/upgrade/*.orospkg) & offline drop-ins (/mnt/rw/files/*.orospkg)
+    for pkg in /mnt/rw/upgrade/*.orospkg /mnt/rw/files/*.orospkg; do
+        [ -f "$pkg" ] || continue
+        echo "OpenROS-Rust: processing package $(basename "$pkg")..."
+        rm -rf /tmp/pkg-stage
+        mkdir -p /tmp/pkg-stage
+        if ! tar -xf "$pkg" -C /tmp/pkg-stage 2>/dev/null; then
+            echo "ERROR: corrupt package $(basename "$pkg")" > /mnt/rw/upgrade/last-status.txt
+            rm -rf /tmp/pkg-stage
+            continue
+        fi
+        if [ -f /tmp/pkg-stage/SHA256SUMS ]; then
+            if ! (cd /tmp/pkg-stage && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+                echo "ERROR: SHA256 verification failed for $(basename "$pkg")" > /mnt/rw/upgrade/last-status.txt
+                rm -rf /tmp/pkg-stage
+                continue
+            fi
+        fi
+        KIND=""
+        NAME=""
+        VERSION=""
+        if [ -f /tmp/pkg-stage/manifest.env ]; then
+            . /tmp/pkg-stage/manifest.env
+        fi
+        if [ "$KIND" = "system" ] && [ -f /tmp/pkg-stage/system.sqfs ]; then
+            if is_writable_boot_dev && mount -o remount,rw /mnt/iso 2>/dev/null; then
+                if apply_system_file /tmp/pkg-stage/system.sqfs "$ROOTFILE"; then
+                    [ -f /tmp/pkg-stage/vmlinuz ] && apply_system_file /tmp/pkg-stage/vmlinuz vmlinuz || true
+                    [ -f /tmp/pkg-stage/initramfs.cpio.xz ] && apply_system_file /tmp/pkg-stage/initramfs.cpio.xz initramfs.cpio.xz || true
+                    sync
+                    mount -o remount,ro /mnt/iso 2>/dev/null || true
+                    rm -f "$pkg"
+                    echo "Upgraded base system to ${VERSION:-unknown}" > /mnt/rw/upgrade/last-status.txt
+                else
+                    mount -o remount,ro /mnt/iso 2>/dev/null || true
+                    echo "ERROR: failed writing upgraded system.sqfs" > /mnt/rw/upgrade/last-status.txt
+                fi
+            else
+                echo "ERROR: boot medium $BOOT_DEV is read-only (install to disk first)" > /mnt/rw/upgrade/last-status.txt
+            fi
+        elif [ "$KIND" = "extra" ] && [ -n "$NAME" ]; then
+            SQ_SRC=""
+            if [ -f "/tmp/pkg-stage/${NAME}.sqfs" ]; then
+                SQ_SRC="/tmp/pkg-stage/${NAME}.sqfs"
+            elif [ -f /tmp/pkg-stage/package.sqfs ]; then
+                SQ_SRC="/tmp/pkg-stage/package.sqfs"
+            fi
+            if [ -n "$SQ_SRC" ]; then
+                cp "$SQ_SRC" "/mnt/rw/packages/${NAME}.sqfs.new" && sync && \
+                    mv "/mnt/rw/packages/${NAME}.sqfs.new" "/mnt/rw/packages/${NAME}.sqfs"
+                [ -f /tmp/pkg-stage/manifest.env ] && cp /tmp/pkg-stage/manifest.env "/mnt/rw/packages/${NAME}.meta"
+                rm -f "/mnt/rw/packages/${NAME}.disabled" "/mnt/rw/packages/${NAME}.schedule" "$pkg"
+                sync
+                echo "Installed extra package ${NAME} ${VERSION}" > /mnt/rw/upgrade/last-status.txt
+            fi
+        fi
+        rm -rf /tmp/pkg-stage
+    done
+
+    # 3d. Raw system.sqfs drop-in convenience (/mnt/rw/files/system.sqfs)
+    if [ -f /mnt/rw/files/system.sqfs ]; then
+        if is_writable_boot_dev && mount -o remount,rw /mnt/iso 2>/dev/null; then
+            echo "OpenROS-Rust: applying raw system.sqfs upgrade..."
+            if apply_system_file /mnt/rw/files/system.sqfs "$ROOTFILE"; then
+                sync
+                mount -o remount,ro /mnt/iso 2>/dev/null || true
+                rm -f /mnt/rw/files/system.sqfs
+                echo "Upgraded base system from raw system.sqfs" > /mnt/rw/upgrade/last-status.txt
+            else
+                mount -o remount,ro /mnt/iso 2>/dev/null || true
+            fi
+        fi
+    fi
+fi
+
+# 4. Mount base SquashFS with automatic rollback to .bak if corrupted
+if ! mount -t squashfs -o ro,loop "/mnt/iso/boot/$ROOTFILE" /mnt/ro 2>/dev/null; then
+    if is_writable_boot_dev && [ -f "/mnt/iso/boot/${ROOTFILE}.bak" ]; then
+        echo "WARNING: $ROOTFILE failed to mount; rolling back to ${ROOTFILE}.bak..."
+        if mount -o remount,rw /mnt/iso 2>/dev/null; then
+            mv "/mnt/iso/boot/${ROOTFILE}.bak" "/mnt/iso/boot/$ROOTFILE"
+            sync
+            mount -o remount,ro /mnt/iso 2>/dev/null || true
+        fi
+        mount -t squashfs -o ro,loop "/mnt/iso/boot/$ROOTFILE" /mnt/ro
+        [ -n "$DATA_DEV" ] && echo "Rolled back to previous working system image" > /mnt/rw/upgrade/last-status.txt
+    else
+        echo "ERROR: failed to mount $ROOTFILE"
+        exec /bin/sh
+    fi
+fi
+
+# 5. Mount enabled modular extra packages (/mnt/rw/packages/*.sqfs) and stack via OverlayFS
+LOWERDIRS=""
+if [ -n "$DATA_DEV" ] && [ -d /mnt/rw/packages ]; then
+    for sq in /mnt/rw/packages/*.sqfs; do
+        [ -f "$sq" ] || continue
+        PNAME="$(basename "$sq" .sqfs)"
+        [ -f "/mnt/rw/packages/${PNAME}.disabled" ] && continue
+        mkdir -p "/mnt/pkgs/${PNAME}"
+        if mount -t squashfs -o ro,loop "$sq" "/mnt/pkgs/${PNAME}" 2>/dev/null; then
+            LOWERDIRS="/mnt/pkgs/${PNAME}:${LOWERDIRS}"
+            echo "$PNAME" >> /run/openros-extra-packages
+        fi
+    done
+fi
+
+mount -t tmpfs -o size=64M tmpfs /mnt/overlay
+mkdir -p /mnt/overlay/upper /mnt/overlay/work
+mount -t overlay overlay -o "lowerdir=${LOWERDIRS}/mnt/ro,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work" /mnt/newroot
+
+# 6. Attach persistent /rw or fallback tmpfs
+mkdir -p /mnt/newroot/rw
+if [ -n "$DATA_DEV" ]; then
+    mount --move /mnt/rw /mnt/newroot/rw
 else
     mount -t tmpfs -o size=32M tmpfs /mnt/newroot/rw
-    mkdir -p /mnt/newroot/rw/etc/openros /mnt/newroot/rw/files
+    mkdir -p /mnt/newroot/rw/etc/openros /mnt/newroot/rw/files /mnt/newroot/rw/packages /mnt/newroot/rw/upgrade
 fi
 
 mkdir -p /mnt/newroot/proc /mnt/newroot/sys /mnt/newroot/dev /mnt/newroot/run /mnt/newroot/mnt/iso

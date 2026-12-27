@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
+pub mod packages;
+
 use openros_model::{MENUS, MenuSpec, Value, resolve_prefix};
 use openros_store::{ChangeHistory, ConfigStore};
 use openros_sys::{
@@ -145,6 +147,30 @@ impl<B: SystemBackend> Engine<B> {
 
     pub fn files_dir(&self) -> &std::path::Path {
         &self.files_dir
+    }
+
+    pub fn package_paths(&self) -> packages::PackagePaths {
+        packages::PackagePaths::from_files_dir(&self.files_dir)
+    }
+
+    pub fn package_update_state(&self) -> packages::PackageUpdateState {
+        let paths = self.package_paths();
+        let existing = self.backend.list_generic(packages::UPDATE_TABLE);
+        packages::PackageUpdateState::from_row(existing.first(), &paths)
+    }
+
+    pub fn save_package_update_state(
+        &mut self,
+        st: &packages::PackageUpdateState,
+    ) -> Result<(), String> {
+        let existing = self.backend.list_generic(packages::UPDATE_TABLE);
+        let row = st.to_row();
+        if let Some(id) = existing.first().and_then(|r| r.get(".id")).cloned() {
+            self.backend.set_generic(packages::UPDATE_TABLE, &id, row)?;
+        } else {
+            let _ = self.backend.add_generic(packages::UPDATE_TABLE, row)?;
+        }
+        Ok(())
     }
 
     pub fn revision(&self) -> u64 {
@@ -434,7 +460,15 @@ impl<B: SystemBackend> Engine<B> {
             Some(v) => {
                 let is_mutation = matches!(
                     v.as_str(),
-                    "add" | "remove" | "set" | "enable" | "disable" | "comment" | "move"
+                    "add"
+                        | "remove"
+                        | "set"
+                        | "enable"
+                        | "disable"
+                        | "comment"
+                        | "move"
+                        | "uninstall"
+                        | "unschedule"
                 ) && menu_path != "safe-mode";
                 let is_firewall_related = menu_path.starts_with("ip/firewall/")
                     || menu_path.starts_with("ipv6/firewall/")
@@ -2404,6 +2438,267 @@ impl<B: SystemBackend> Engine<B> {
                 self.record_log("system,warning", format!("system shutdown initiated by {actor}"));
                 trigger_linux_power(false);
                 Ok(CommandOutput::message("System is shutting down...\n"))
+            }
+            ("system/package", "print") => {
+                let paths = self.package_paths();
+                let pkgs = packages::list_system_packages(&paths);
+                let mut rows = Vec::new();
+                let mut lines = vec![
+                    "Flags: X - DISABLED, A - AVAILABLE (STAGED)".to_string(),
+                    " #    NAME             VERSION          SIZE        SCHEDULED                             BUNDLE".to_string(),
+                ];
+                for (i, p) in pkgs.iter().enumerate() {
+                    let mut flags = String::new();
+                    if p.disabled {
+                        flags.push('X');
+                    }
+                    if !p.installed {
+                        flags.push('A');
+                    }
+                    let size_str = if p.size_bytes > 0 {
+                        format_disk_size(p.size_bytes)
+                    } else {
+                        "-".into()
+                    };
+                    let bundle_str = p.bundle.as_deref().unwrap_or("");
+                    lines.push(format!(
+                        " {:<2} {:<2} {:<16} {:<16} {:<11} {:<37} {}",
+                        i, flags, p.name, p.version, size_str, p.scheduled, bundle_str
+                    ));
+                    let mut row = BTreeMap::new();
+                    row.insert(".id".into(), format!("*P{:X}", i + 1));
+                    row.insert("name".into(), p.name.clone());
+                    row.insert("version".into(), p.version.clone());
+                    row.insert("size".into(), size_str);
+                    row.insert("disabled".into(), if p.disabled { "true" } else { "false" }.into());
+                    row.insert("installed".into(), if p.installed { "true" } else { "false" }.into());
+                    row.insert("scheduled".into(), p.scheduled.clone());
+                    row.insert("bundle".into(), bundle_str.into());
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("system/package", "find") => {
+                let paths = self.package_paths();
+                let pkgs = packages::list_system_packages(&paths);
+                let mut ids = Vec::new();
+                for (i, p) in pkgs.iter().enumerate() {
+                    if let Some(name_f) = kv.get("name")
+                        && &p.name != name_f
+                    {
+                        continue;
+                    }
+                    ids.push(format!("*P{:X}", i + 1));
+                }
+                Ok(CommandOutput::message(format!("{}\n", ids.join(";"))))
+            }
+            ("system/package", "enable" | "disable" | "uninstall" | "unschedule") => {
+                let paths = self.package_paths();
+                let pkgs = packages::list_system_packages(&paths);
+                let raw_targets: Vec<String> = if let Some(nums) = kv.get("numbers") {
+                    nums.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                } else {
+                    positional.clone()
+                };
+                if raw_targets.is_empty() {
+                    return Err(format!("usage: /system package {verb} <package-name|number>"));
+                }
+                let mut msgs = Vec::new();
+                for tok in raw_targets {
+                    let target_name = if let Ok(idx) = tok.parse::<usize>() {
+                        pkgs.get(idx)
+                            .map(|p| p.name.clone())
+                            .ok_or_else(|| format!("package index '{idx}' out of range"))?
+                    } else if let Some(hex) = tok.strip_prefix("*P") {
+                        let idx = usize::from_str_radix(hex, 16)
+                            .ok()
+                            .and_then(|n| n.checked_sub(1))
+                            .ok_or_else(|| format!("invalid package id '{tok}'"))?;
+                        pkgs.get(idx)
+                            .map(|p| p.name.clone())
+                            .ok_or_else(|| format!("package id '{tok}' not found"))?
+                    } else {
+                        tok
+                    };
+                    let m = packages::schedule_package_action(&paths, &target_name, verb)?;
+                    self.record_log("system,info", format!("{actor}: {m}"));
+                    msgs.push(m);
+                }
+                Ok(CommandOutput::message(format!("{}\n", msgs.join("\n"))))
+            }
+            ("system/package", "downgrade") => {
+                let paths = self.package_paths();
+                packages::prepare_downgrade(&paths)?;
+                self.record_log(
+                    "system,warning",
+                    format!("system package downgrade initiated by {actor}"),
+                );
+                let _ = self.persist_if_enabled();
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(
+                        "Downgrade scheduled (mock reboot)...\n",
+                    ));
+                }
+                trigger_linux_power(true);
+                Ok(CommandOutput::message(
+                    "Downgrade scheduled. System is rebooting to previous system.sqfs.bak...\n",
+                ))
+            }
+            ("system/package/update", "print") => {
+                let st = self.package_update_state();
+                let mut text = format!(
+                    "            channel: {}\n  installed-version: {}\n     latest-version: {}\n             status: {}\n               mode: {}\n  check-certificate: {}\n         ip-version: {}\n",
+                    st.channel,
+                    st.installed_version,
+                    st.latest_version,
+                    st.status,
+                    st.mode,
+                    st.check_certificate,
+                    st.ip_version,
+                );
+                if !st.changelog.trim().is_empty() {
+                    text.push_str("\nChangelog:\n");
+                    text.push_str(st.changelog.trim());
+                    text.push('\n');
+                }
+                let mut row = st.to_row();
+                row.insert(".id".into(), "*PU1".into());
+                Ok(CommandOutput {
+                    text,
+                    rows: vec![row],
+                })
+            }
+            ("system/package/update", "set") => {
+                let mut st = self.package_update_state();
+                if let Some(ch) = kv.get("channel") {
+                    match ch.as_str() {
+                        "long-term" | "stable" | "testing" | "development" => {
+                            st.channel = ch.clone();
+                        }
+                        other => {
+                            return Err(format!(
+                                "invalid channel '{other}' (expected: long-term, stable, testing, development)"
+                            ));
+                        }
+                    }
+                }
+                if let Some(m) = kv.get("mode") {
+                    match m.as_str() {
+                        "https" | "http" => st.mode = m.clone(),
+                        other => {
+                            return Err(format!("invalid mode '{other}' (expected: https, http)"));
+                        }
+                    }
+                }
+                if let Some(cc) = kv.get("check-certificate") {
+                    match cc.as_str() {
+                        "yes" | "no" | "yes-without-crl" => st.check_certificate = cc.clone(),
+                        other => {
+                            return Err(format!(
+                                "invalid check-certificate '{other}' (expected: yes, no, yes-without-crl)"
+                            ));
+                        }
+                    }
+                }
+                if let Some(iv) = kv.get("ip-version") {
+                    match iv.as_str() {
+                        "auto" | "ipv4" | "ipv6" => st.ip_version = iv.clone(),
+                        other => {
+                            return Err(format!(
+                                "invalid ip-version '{other}' (expected: auto, ipv4, ipv6)"
+                            ));
+                        }
+                    }
+                }
+                self.save_package_update_state(&st)?;
+                Ok(CommandOutput::empty())
+            }
+            ("system/package/update", "check-for-updates") => {
+                let mut st = self.package_update_state();
+                let res = packages::check_for_updates(&mut st);
+                let _ = self.save_package_update_state(&st);
+                let _ = self.persist_if_enabled();
+                match res {
+                    Ok(_) => {
+                        let mut text = format!(
+                            "            channel: {}\n  installed-version: {}\n     latest-version: {}\n             status: {}\n",
+                            st.channel, st.installed_version, st.latest_version, st.status
+                        );
+                        if !st.changelog.trim().is_empty() {
+                            text.push_str("\nChangelog:\n");
+                            text.push_str(st.changelog.trim());
+                            text.push('\n');
+                        }
+                        Ok(CommandOutput {
+                            text,
+                            rows: vec![st.to_row()],
+                        })
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            ("system/package/update", "download") => {
+                let paths = self.package_paths();
+                let mut st = self.package_update_state();
+                let res = packages::download_update(&paths, &mut st);
+                let _ = self.save_package_update_state(&st);
+                let _ = self.persist_if_enabled();
+                match res {
+                    Ok(saved) => {
+                        self.record_log(
+                            "system,info",
+                            format!(
+                                "{actor} downloaded update {} -> {}",
+                                st.latest_version,
+                                saved.display()
+                            ),
+                        );
+                        Ok(CommandOutput::message(format!(
+                            "            channel: {}\n  installed-version: {}\n     latest-version: {}\n             status: {}\n               file: {}\n",
+                            st.channel,
+                            st.installed_version,
+                            st.latest_version,
+                            st.status,
+                            saved.display()
+                        )))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            ("system/package/update", "install") => {
+                let paths = self.package_paths();
+                let mut st = self.package_update_state();
+                // Check if an upgrade package is already staged in upgrade_dir or files_dir
+                let has_staged = packages::list_system_packages(&paths)
+                    .iter()
+                    .any(|p| !p.installed && p.staged_path.is_some());
+                if !has_staged {
+                    if let Err(e) = packages::download_update(&paths, &mut st) {
+                        let _ = self.save_package_update_state(&st);
+                        return Err(e);
+                    }
+                    let _ = self.save_package_update_state(&st);
+                }
+                let _ = self.persist_if_enabled();
+                self.record_log(
+                    "system,warning",
+                    format!("system package upgrade install reboot initiated by {actor}"),
+                );
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(
+                        "Package update staged; rebooting (mock)...\n",
+                    ));
+                }
+                trigger_linux_power(true);
+                Ok(CommandOutput::message(
+                    "Update staged. System is rebooting to apply package upgrade...\n",
+                ))
             }
             ("disk", "print") => {
                 let disks = if self.backend.backend_name() == "mock" {
@@ -7067,6 +7362,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ip/route" => &["blackhole", "interface"],
         "system/script" => &["source"],
         "system/scheduler" => &["start-time", "start-date", "policy"],
+        "system/package/update" => &["channel", "mode", "check-certificate", "ip-version"],
         "ipv6/firewall/filter"
         | "ipv6/firewall/nat"
         | "ipv6/firewall/mangle"
@@ -9642,6 +9938,19 @@ mod tests {
         assert!(tr.text.contains("8.8.8.8"));
         let log_out = engine.execute("/log print", "admin").unwrap();
         assert!(log_out.text.contains("saved backup 'snap1.backup'"));
+
+        // System package & update CLI commands
+        let pkg_out = engine.execute("/system package print", "admin").unwrap();
+        assert!(pkg_out.text.contains("routeros"));
+        assert!(pkg_out.text.contains("snmp"));
+        assert!(engine.execute("/system package disable routeros", "admin").is_err());
+        engine
+            .execute("/system package update set channel=testing", "admin")
+            .unwrap();
+        let upd_out = engine
+            .execute("/system package update print", "admin")
+            .unwrap();
+        assert!(upd_out.text.contains("channel: testing"));
 
         let _ = std::fs::remove_dir_all(&tmp_files);
     }

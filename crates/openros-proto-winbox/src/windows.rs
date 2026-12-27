@@ -12,8 +12,9 @@ use openros_sys::SystemBackend;
 use crate::m2::{
     ERR_FAILED, ERR_NO_ITEM, ERR_UNSUPPORTED, M2Message, STD_ADD, STD_CANCEL, STD_COMMENT,
     STD_CURSOR, STD_DEFAULT, STD_DISABLED, STD_DYNAMIC, STD_FINISHED, STD_GET, STD_ID,
-    STD_ITEM_GET, STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_NEXT, STD_OBJECTS, STD_REMOVE,
-    STD_SET, STD_SETUP, STD_SETUP_PAGE, STD_SETUP_STATE, STD_START, STD_SUBSCRIBE, STD_UNSUBSCRIBE,
+    STD_ITEM_GET, STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_NEXT, STD_OBJECTS, STD_POLL,
+    STD_REMOVE, STD_SET, STD_SETUP, STD_SETUP_PAGE, STD_SETUP_STATE, STD_START, STD_SUBSCRIBE,
+    STD_UNSUBSCRIBE,
 };
 use crate::{
     SessionState, base_reply, error_reply, ipv4_to_le_u32, le_u32_to_ipv4, list_reply,
@@ -10204,6 +10205,301 @@ pub(crate) fn handle_pppoe_servers<B: SystemBackend>(
                 rep.add_u32(STD_ID, first);
             }
             rep
+        }
+        _ => base_reply(msg),
+    }
+}
+
+// ---- System -> Packages ([24, 23]) & Check For Updates ([24, 24]) ----
+
+fn pkg_obj_id(p: &openros_engine::packages::PackageEntry) -> u32 {
+    let kind = if p.installed { "inst" } else { "staged" };
+    stable_obj_id(&format!("pkg:{}:{}:{}", p.name, kind, p.version))
+}
+
+fn encode_package_obj(
+    p: &openros_engine::packages::PackageEntry,
+    bundle_ids: &std::collections::BTreeMap<String, u32>,
+) -> M2Message {
+    let mut o = M2Message::new();
+    o.add_u32(STD_ID, pkg_obj_id(p));
+    o.add_string(0x01, &p.name);
+    o.add_string(0x02, &p.version);
+    o.add_u32(0x03, p.build_time);
+    if let Some(ref b) = p.bundle
+        && let Some(&bid) = bundle_ids.get(b)
+    {
+        o.add_u32(0x06, bid);
+    }
+    o.add_u32(0x07, p.scheduled_code());
+    o.add_u32(0x0A, p.size_bytes.min(u32::MAX as u64) as u32);
+    o.add_bool(0x0B, p.installed);
+    o.add_bool(STD_DISABLED, p.disabled);
+    o
+}
+
+pub(crate) fn handle_system_packages<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let paths = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .package_paths();
+            let pkgs = openros_engine::packages::list_system_packages(&paths);
+            let mut bundle_ids = std::collections::BTreeMap::new();
+            for p in &pkgs {
+                if p.installed && p.bundle.is_none() {
+                    bundle_ids.insert(p.name.clone(), pkg_obj_id(p));
+                }
+            }
+            let objs: Vec<M2Message> = pkgs
+                .iter()
+                .map(|p| encode_package_obj(p, &bundle_ids))
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            let paths = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .package_paths();
+            let pkgs = openros_engine::packages::list_system_packages(&paths);
+            let mut bundle_ids = std::collections::BTreeMap::new();
+            for p in &pkgs {
+                if p.installed && p.bundle.is_none() {
+                    bundle_ids.insert(p.name.clone(), pkg_obj_id(p));
+                }
+            }
+            if let Some(p) = pkgs.iter().find(|p| ids.contains(&pkg_obj_id(p))) {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(encode_package_obj(p, &bundle_ids).fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Package not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        1 | 2 | 3 | 4 => {
+            let action = match cmd {
+                1 => "unschedule",
+                2 => "uninstall",
+                3 => "disable",
+                4 => "enable",
+                _ => "unschedule",
+            };
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let paths = g.package_paths();
+            let pkgs = openros_engine::packages::list_system_packages(&paths);
+            for id in &ids {
+                if let Some(p) = pkgs.iter().find(|p| pkg_obj_id(p) == *id) {
+                    match openros_engine::packages::schedule_package_action(
+                        &paths, &p.name, action,
+                    ) {
+                        Ok(note) => {
+                            g.record_log("system,info", format!("{}: {note}", session.username));
+                        }
+                        Err(e) => return error_reply(msg, ERR_FAILED, &e),
+                    }
+                }
+            }
+            base_reply(msg)
+        }
+        STD_START | STD_POLL => {
+            let paths = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .package_paths();
+            let status = openros_engine::packages::check_installation(&paths);
+            let mut rep = base_reply(msg);
+            rep.add_string(0x01, status);
+            rep.add_bool(STD_FINISHED, true);
+            rep
+        }
+        STD_CANCEL => base_reply(msg),
+        _ => base_reply(msg),
+    }
+}
+
+fn channel_to_code(ch: &str) -> u32 {
+    match ch {
+        "long-term" => 0,
+        "stable" => 1,
+        "testing" => 2,
+        "development" => 3,
+        _ => 1,
+    }
+}
+
+fn code_to_channel(code: u32) -> &'static str {
+    match code {
+        0 => "long-term",
+        1 => "stable",
+        2 => "testing",
+        3 => "development",
+        _ => "stable",
+    }
+}
+
+fn encode_package_update_reply(
+    msg: &M2Message,
+    st: &openros_engine::packages::PackageUpdateState,
+) -> M2Message {
+    let mut rep = base_reply(msg);
+    rep.add_u32(0x0A, channel_to_code(&st.channel));
+    rep.add_u32(0x0C, if st.mode == "http" { 1 } else { 0 });
+    rep.add_u32(
+        0x0D,
+        match st.check_certificate.as_str() {
+            "no" => 0,
+            "yes-without-crl" => 2,
+            _ => 1,
+        },
+    );
+    rep.add_u32(
+        0x0E,
+        match st.ip_version.as_str() {
+            "ipv4" => 1,
+            "ipv6" => 2,
+            _ => 0,
+        },
+    );
+    rep.add_string(0x01, &st.installed_version);
+    rep.add_string(0x02, &st.latest_version);
+    rep.add_string(0x03, &st.status);
+    rep.add_string(0x04, &st.changelog);
+    rep.add_u32(0x05, st.state);
+    rep
+}
+
+fn apply_update_fields_from_msg(
+    msg: &M2Message,
+    st: &mut openros_engine::packages::PackageUpdateState,
+) {
+    if let Some(c) = msg.get_u32(0x0A) {
+        st.channel = code_to_channel(c).into();
+    }
+    if let Some(m) = msg.get_u32(0x0C) {
+        st.mode = if m == 1 { "http" } else { "https" }.into();
+    }
+    if let Some(cc) = msg.get_u32(0x0D) {
+        st.check_certificate = match cc {
+            0 => "no",
+            2 => "yes-without-crl",
+            _ => "yes",
+        }
+        .into();
+    }
+    if let Some(iv) = msg.get_u32(0x0E) {
+        st.ip_version = match iv {
+            1 => "ipv4",
+            2 => "ipv6",
+            _ => "auto",
+        }
+        .into();
+    }
+}
+
+pub(crate) fn handle_system_package_update<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_ITEM_GET | STD_GET => {
+            let st = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .package_update_state();
+            encode_package_update_reply(msg, &st)
+        }
+        STD_ITEM_SET | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut st = g.package_update_state();
+            apply_update_fields_from_msg(msg, &mut st);
+            if let Err(e) = g.save_package_update_state(&st) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            encode_package_update_reply(msg, &st)
+        }
+        4 => {
+            // Check For Updates
+            let mut st = {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let mut st = g.package_update_state();
+                apply_update_fields_from_msg(msg, &mut st);
+                let _ = g.save_package_update_state(&st);
+                st
+            };
+            let _ = openros_engine::packages::check_for_updates(&mut st);
+            {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let _ = g.save_package_update_state(&st);
+            }
+            encode_package_update_reply(msg, &st)
+        }
+        1 => {
+            // Download
+            let (paths, mut st) = {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let mut st = g.package_update_state();
+                apply_update_fields_from_msg(msg, &mut st);
+                let _ = g.save_package_update_state(&st);
+                (g.package_paths(), st)
+            };
+            let res = openros_engine::packages::download_update(&paths, &mut st);
+            {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let _ = g.save_package_update_state(&st);
+            }
+            match res {
+                Ok(_) => encode_package_update_reply(msg, &st),
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        2 => {
+            // Cancel
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut st = g.package_update_state();
+            st.state = 0;
+            st.status = "Cancelled".into();
+            let _ = g.save_package_update_state(&st);
+            encode_package_update_reply(msg, &st)
+        }
+        3 => {
+            // Download & Install
+            let (paths, mut st) = {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let mut st = g.package_update_state();
+                apply_update_fields_from_msg(msg, &mut st);
+                let _ = g.save_package_update_state(&st);
+                (g.package_paths(), st)
+            };
+            let res = openros_engine::packages::download_update(&paths, &mut st);
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let _ = g.save_package_update_state(&st);
+            match res {
+                Ok(_) => match g.execute("/system package update install", &session.username) {
+                    Ok(_) => encode_package_update_reply(msg, &st),
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                },
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        5 => {
+            // Apply Changes (reboot to apply staged .orospkg and scheduled enable/disable/uninstall)
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            match g.execute("/system reboot", &session.username) {
+                Ok(_) => base_reply(msg),
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
         }
         _ => base_reply(msg),
     }

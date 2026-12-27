@@ -28,9 +28,9 @@ use crate::m2::{
     ERR_FAILED, ERR_NO_ITEM, ERR_UNSUPPORTED, M2Message, MEPTY_DATA, MEPTY_LOGIN, MEPTY_LOGOUT,
     MEPTY_RESIZE, STD_ADD, STD_CANCEL, STD_CAPABILITIES, STD_COMMENT, STD_COUNT, STD_DEAD,
     STD_DISABLED, STD_DYNAMIC, STD_FINISHED, STD_FLAGS, STD_FRESH, STD_GET, STD_ID, STD_ITEM_GET,
-    STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_OBJECTS, STD_REMOVE, STD_SET, STD_SETUP,
-    STD_START, STD_SUBSCRIBE, STD_UNSUBSCRIBE, SYS_BANNER, SYS_CMD, SYS_ERRNO, SYS_ERRSTR,
-    SYS_FROM,
+    STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_OBJECTS, STD_POLL, STD_REMOVE, STD_SET,
+    STD_SETUP, STD_START, STD_SUBSCRIBE, STD_UNSUBSCRIBE, SYS_BANNER, SYS_CMD, SYS_ERRNO,
+    SYS_ERRSTR, SYS_FROM,
     SYS_REQID, SYS_STATUS, SYS_TO, SYS_TYPE,
 };
 use crate::transport::{decrypt_frame, encrypt_wire};
@@ -373,6 +373,9 @@ async fn handle_client<B: SystemBackend>(
                         | 1
                         | 2
                         | 3
+                        | 4
+                        | 5
+                        | 9
                         | 10
                 ) || (to == [76] && cmd == MEPTY_DATA)
                     || (to == [17] && (0x80001..=0x80005).contains(&cmd));
@@ -557,6 +560,22 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
     } else if is_singleton {
         cmds.push((STD_ITEM_GET, false));
         cmds.push((STD_ITEM_SET, true));
+        if to == [24, 24] {
+            cmds.push((1, true)); // Download
+            cmds.push((2, true)); // Cancel
+            cmds.push((3, true)); // Download&Install
+            cmds.push((4, false)); // Check For Updates
+            cmds.push((5, true)); // Apply Changes
+        }
+    } else if to == [24, 23] {
+        // System -> Packages (ro: 1 map with schedule actions + Check Installation)
+        cmds.push((1, true)); // Unschedule
+        cmds.push((2, true)); // Uninstall
+        cmds.push((3, true)); // Disable
+        cmds.push((4, true)); // Enable
+        cmds.push((STD_START, false)); // Check Installation Start
+        cmds.push((STD_POLL, false)); // Check Installation Poll
+        cmds.push((STD_CANCEL, false)); // Check Installation Cancel
     } else if is_removable_only {
         cmds.push((STD_REMOVE, true));
     } else if !is_readonly {
@@ -577,6 +596,7 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         if to == [24] {
             cmds.push((5, true)); // System Reboot
             cmds.push((6, true)); // System Shutdown
+            cmds.push((9, true)); // System Downgrade
         }
         if to == [14, 1] {
             cmds.push((1, true)); // DNS Flush Cache
@@ -834,13 +854,10 @@ fn dispatch_message<B: SystemBackend>(
             rep.add_raw(0x1F5, Vec::new());
             vec![rep]
         }
-        // Check For Updates ([24, 24])
-        ([24, 24], STD_ITEM_GET) => {
-            let mut rep = base_reply(msg);
-            rep.add_string(0x03, "OpenROS-Rust ISO (up to date)");
-            vec![rep]
-        }
-        // System Reboot ([24] cmd=5) & Shutdown ([24] cmd=6)
+        // System -> Packages ([24, 23]) & Check For Updates ([24, 24])
+        ([24, 23], _) => vec![windows::handle_system_packages(session, msg, cmd, engine)],
+        ([24, 24], _) => vec![windows::handle_system_package_update(session, msg, cmd, engine)],
+        // System Reboot ([24] cmd=5), Shutdown ([24] cmd=6), & Downgrade ([24] cmd=9)
         ([24], 5) => {
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.execute("/system reboot", &session.username) {
@@ -851,6 +868,13 @@ fn dispatch_message<B: SystemBackend>(
         ([24], 6) => {
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.execute("/system shutdown", &session.username) {
+                Ok(_) => vec![base_reply(msg)],
+                Err(e) => vec![error_reply(msg, ERR_FAILED, &e)],
+            }
+        }
+        ([24], 9) => {
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            match guard.execute("/system package downgrade", &session.username) {
                 Ok(_) => vec![base_reply(msg)],
                 Err(e) => vec![error_reply(msg, ERR_FAILED, &e)],
             }
@@ -5271,5 +5295,128 @@ mod tests {
         let la_rep = dispatch_message(&mut session, &lease_add, &engine);
         assert!(la_rep[0].get_u32(SYS_ERRNO).is_none());
         assert_eq!(engine.lock().unwrap().backend().list_dhcp_leases().len(), 1);
+    }
+
+    #[test]
+    fn winbox_system_packages_and_update_flow() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "openros-wb-pkg-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("packages")).unwrap();
+        std::fs::write(tmp_dir.join("packages/extra-tools.sqfs"), b"fake-sqfs").unwrap();
+        std::fs::write(
+            tmp_dir.join("packages/extra-tools.meta"),
+            "NAME=extra-tools\nVERSION=0.2.6\nDESCRIPTION=Extra CLI tools\n",
+        )
+        .unwrap();
+
+        let mut eng = Engine::new(openros_sys::MockBackend::new());
+        eng.set_files_dir(tmp_dir.clone());
+        let engine = Arc::new(Mutex::new(eng));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Capabilities on [24, 23] (Packages) & [24, 24] (Check For Updates)
+        let mut cap_pkg = M2Message::new();
+        cap_pkg.add_u32_array(SYS_TO, vec![24, 23]);
+        cap_pkg.add_u32(SYS_CMD, STD_CAPABILITIES);
+        let cap_pkg_rep = dispatch_message(&mut session, &cap_pkg, &engine);
+        let pkg_cmds: Vec<u32> = cap_pkg_rep[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                crate::m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => {
+                    Some(arr.iter().filter_map(|m| m.get_u32(STD_ID)).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(pkg_cmds.contains(&1));
+        assert!(pkg_cmds.contains(&2));
+        assert!(pkg_cmds.contains(&3));
+        assert!(pkg_cmds.contains(&4));
+        assert!(pkg_cmds.contains(&STD_START));
+        assert!(pkg_cmds.contains(&STD_POLL));
+
+        let mut cap_upd = M2Message::new();
+        cap_upd.add_u32_array(SYS_TO, vec![24, 24]);
+        cap_upd.add_u32(SYS_CMD, STD_CAPABILITIES);
+        let cap_upd_rep = dispatch_message(&mut session, &cap_upd, &engine);
+        let upd_cmds: Vec<u32> = cap_upd_rep[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                crate::m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => {
+                    Some(arr.iter().filter_map(|m| m.get_u32(STD_ID)).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(upd_cmds.contains(&4)); // Check For Updates
+        assert!(upd_cmds.contains(&5)); // Apply Changes
+
+        // 2. List [24, 23] must contain routeros, sub-packages, and extra-tools
+        let mut list_req = M2Message::new();
+        list_req.add_u32_array(SYS_TO, vec![24, 23]);
+        list_req.add_u32(SYS_CMD, STD_LIST);
+        let list_rep = dispatch_message(&mut session, &list_req, &engine);
+        let objs = list_rep[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                crate::m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => {
+                    Some(arr.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let routeros_obj = objs
+            .iter()
+            .find(|o| o.get_text(0x01).as_deref() == Some("routeros"))
+            .expect("routeros package missing");
+        let extra_obj = objs
+            .iter()
+            .find(|o| o.get_text(0x01).as_deref() == Some("extra-tools"))
+            .expect("extra-tools package missing");
+        let routeros_id = routeros_obj.get_u32(STD_ID).unwrap();
+        let extra_id = extra_obj.get_u32(STD_ID).unwrap();
+
+        // 3. Disabling core 'routeros' must fail cleanly; disabling 'extra-tools' schedules it
+        let mut dis_core = M2Message::new();
+        dis_core.add_u32_array(SYS_TO, vec![24, 23]);
+        dis_core.add_u32(SYS_CMD, 3);
+        dis_core.add_u32(STD_ID, routeros_id);
+        let dis_core_rep = dispatch_message(&mut session, &dis_core, &engine);
+        assert!(dis_core_rep[0].get_u32(SYS_ERRNO).is_some());
+
+        let mut dis_extra = M2Message::new();
+        dis_extra.add_u32_array(SYS_TO, vec![24, 23]);
+        dis_extra.add_u32(SYS_CMD, 3);
+        dis_extra.add_u32(STD_ID, extra_id);
+        let dis_extra_rep = dispatch_message(&mut session, &dis_extra, &engine);
+        assert!(dis_extra_rep[0].get_u32(SYS_ERRNO).is_none());
+
+        // 4. Check Installation ([24, 23] STD_START)
+        let mut chk_req = M2Message::new();
+        chk_req.add_u32_array(SYS_TO, vec![24, 23]);
+        chk_req.add_u32(SYS_CMD, STD_START);
+        let chk_rep = dispatch_message(&mut session, &chk_req, &engine);
+        assert_eq!(chk_rep[0].get_bool(STD_FINISHED), Some(true));
+        assert!(chk_rep[0].get_text(0x01).unwrap_or_default().contains("extra packages: 1"));
+
+        // 5. Check For Updates [24, 24] GET + SET channel=testing
+        let mut upd_set = M2Message::new();
+        upd_set.add_u32_array(SYS_TO, vec![24, 24]);
+        upd_set.add_u32(SYS_CMD, STD_ITEM_SET);
+        upd_set.add_u32(0x0A, 2); // testing
+        let upd_set_rep = dispatch_message(&mut session, &upd_set, &engine);
+        assert_eq!(upd_set_rep[0].get_u32(0x0A), Some(2));
+        assert_eq!(
+            upd_set_rep[0].get_text(0x01).as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

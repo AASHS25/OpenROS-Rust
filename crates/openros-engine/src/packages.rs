@@ -1,0 +1,988 @@
+//! System package manager & in-place updater (`/system package` & `/system package update`).
+//!
+//! Supports:
+//! - Base OS atomic in-place upgrades via `.orospkg` archives (staged in `/rw/upgrade/` or `/rw/files/`)
+//!   or raw drop-in `/rw/files/system.sqfs`, applied on reboot by `initramfs-init` with automatic
+//!   rollback to `system.sqfs.bak`.
+//! - Modular optional extra packages (`/rw/packages/*.sqfs`) stacked via Linux OverlayFS
+//!   multi-lowerdir, with `enable`, `disable`, `uninstall`, and `unschedule`.
+//! - Online update checks and downloads from GitHub Releases (`dionipe/OpenROS-Rust`) or a
+//!   custom mirror (`OPENROS_UPDATE_URL`), preserving `/rw` configuration 100%.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const GITHUB_REPO: &str = "dionipe/OpenROS-Rust";
+pub const UPDATE_TABLE: &str = "system/package/update";
+
+#[derive(Debug, Clone)]
+pub struct PackagePaths {
+    pub files_dir: PathBuf,
+    pub packages_dir: PathBuf,
+    pub upgrade_dir: PathBuf,
+    pub boot_dir: PathBuf,
+}
+
+impl PackagePaths {
+    pub fn from_files_dir(files_dir: &Path) -> Self {
+        if files_dir == Path::new("/rw/files") {
+            Self {
+                files_dir: files_dir.to_path_buf(),
+                packages_dir: PathBuf::from("/rw/packages"),
+                upgrade_dir: PathBuf::from("/rw/upgrade"),
+                boot_dir: PathBuf::from("/mnt/iso/boot"),
+            }
+        } else {
+            Self {
+                files_dir: files_dir.to_path_buf(),
+                packages_dir: files_dir.join("packages"),
+                upgrade_dir: files_dir.join("upgrade"),
+                boot_dir: files_dir.join("_boot"),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageEntry {
+    pub name: String,
+    pub version: String,
+    pub build_time: u32,
+    pub size_bytes: u64,
+    pub installed: bool,
+    pub disabled: bool,
+    pub scheduled: String,
+    pub bundle: Option<String>,
+    pub is_core: bool,
+    pub description: String,
+    pub staged_path: Option<PathBuf>,
+}
+
+impl PackageEntry {
+    pub fn scheduled_code(&self) -> u32 {
+        match self.scheduled.as_str() {
+            "scheduled for uninstall" => 1,
+            "scheduled for disable" => 2,
+            "scheduled for enable" => 3,
+            "waiting for Apply Changes to install" => 4,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageUpdateState {
+    pub channel: String,
+    pub mode: String,
+    pub check_certificate: String,
+    pub ip_version: String,
+    pub installed_version: String,
+    pub latest_version: String,
+    pub status: String,
+    pub changelog: String,
+    pub download_url: String,
+    pub asset_name: String,
+    pub sha256_url: String,
+    /// 0 = latest/idle, 1 = new version available, 2 = downloading
+    pub state: u32,
+}
+
+impl Default for PackageUpdateState {
+    fn default() -> Self {
+        let ver = env!("CARGO_PKG_VERSION").to_string();
+        Self {
+            channel: "stable".into(),
+            mode: "https".into(),
+            check_certificate: "yes".into(),
+            ip_version: "auto".into(),
+            installed_version: ver.clone(),
+            latest_version: ver,
+            status: "System is up to date".into(),
+            changelog: String::new(),
+            download_url: String::new(),
+            asset_name: String::new(),
+            sha256_url: String::new(),
+            state: 0,
+        }
+    }
+}
+
+impl PackageUpdateState {
+    pub fn from_row(row: Option<&BTreeMap<String, String>>, paths: &PackagePaths) -> Self {
+        let mut s = Self::default();
+        if let Some(r) = row {
+            if let Some(v) = r.get("channel")
+                && !v.is_empty()
+            {
+                s.channel = v.clone();
+            }
+            if let Some(v) = r.get("mode")
+                && !v.is_empty()
+            {
+                s.mode = v.clone();
+            }
+            if let Some(v) = r.get("check-certificate")
+                && !v.is_empty()
+            {
+                s.check_certificate = v.clone();
+            }
+            if let Some(v) = r.get("ip-version")
+                && !v.is_empty()
+            {
+                s.ip_version = v.clone();
+            }
+            if let Some(v) = r.get("latest-version")
+                && !v.is_empty()
+            {
+                s.latest_version = v.clone();
+            }
+            if let Some(v) = r.get("status")
+                && !v.is_empty()
+            {
+                s.status = v.clone();
+            }
+            if let Some(v) = r.get("changelog") {
+                s.changelog = v.clone();
+            }
+            if let Some(v) = r.get("download-url") {
+                s.download_url = v.clone();
+            }
+            if let Some(v) = r.get("asset-name") {
+                s.asset_name = v.clone();
+            }
+            if let Some(v) = r.get("sha256-url") {
+                s.sha256_url = v.clone();
+            }
+            if let Some(v) = r.get("state")
+                && let Ok(n) = v.parse::<u32>()
+            {
+                s.state = n;
+            }
+        }
+        // Always reflect actual running binary version
+        s.installed_version = env!("CARGO_PKG_VERSION").to_string();
+        if s.latest_version.is_empty() || !is_newer_version(&s.latest_version, &s.installed_version)
+        {
+            if s.state == 1 {
+                s.state = 0;
+                s.status = "System is already up to date".into();
+            }
+            if s.latest_version.is_empty() {
+                s.latest_version = s.installed_version.clone();
+            }
+        }
+        if s.status == "System is up to date"
+            && let Ok(last) = fs::read_to_string(paths.upgrade_dir.join("last-status.txt"))
+        {
+            let trimmed = last.trim();
+            if !trimmed.is_empty() {
+                s.status = trimmed.to_string();
+            }
+        }
+        s
+    }
+
+    pub fn to_row(&self) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        m.insert("channel".into(), self.channel.clone());
+        m.insert("mode".into(), self.mode.clone());
+        m.insert("check-certificate".into(), self.check_certificate.clone());
+        m.insert("ip-version".into(), self.ip_version.clone());
+        m.insert("installed-version".into(), self.installed_version.clone());
+        m.insert("latest-version".into(), self.latest_version.clone());
+        m.insert("status".into(), self.status.clone());
+        m.insert("changelog".into(), self.changelog.clone());
+        m.insert("download-url".into(), self.download_url.clone());
+        m.insert("asset-name".into(), self.asset_name.clone());
+        m.insert("sha256-url".into(), self.sha256_url.clone());
+        m.insert("state".into(), self.state.to_string());
+        m
+    }
+}
+
+/// Parse a semver string like `"v0.2.7"` or `"0.2.7-rc1"` into `((major, minor, patch), is_prerelease)`.
+fn parse_semver(raw: &str) -> Option<((u64, u64, u64), bool)> {
+    let s = raw.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, !p.is_empty()),
+        None => (s, false),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some(((major, minor, patch), pre))
+}
+
+/// Returns `true` if `candidate` is strictly newer than `installed`.
+pub fn is_newer_version(candidate: &str, installed: &str) -> bool {
+    match (parse_semver(candidate), parse_semver(installed)) {
+        (Some((c_ver, c_pre)), Some((i_ver, i_pre))) => {
+            if c_ver != i_ver {
+                c_ver > i_ver
+            } else {
+                // Stable release (pre=false) is newer than prerelease (pre=true) of same x.y.z
+                !c_pre && i_pre
+            }
+        }
+        _ => candidate.trim().trim_start_matches(['v', 'V'])
+            != installed.trim().trim_start_matches(['v', 'V']),
+    }
+}
+
+fn file_mtime_u32(p: &Path) -> Option<u32> {
+    fs::metadata(p)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+}
+
+fn parse_env_kv(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=') {
+            let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            map.insert(k.trim().to_string(), val);
+        }
+    }
+    map
+}
+
+/// Inspect an uncompressed POSIX tar `.orospkg` file and extract `manifest.env` plus list of entry names.
+pub fn inspect_orospkg_tar(path: &Path) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut header = [0u8; 512];
+    let mut manifest = BTreeMap::new();
+    let mut entries = Vec::new();
+
+    for _ in 0..256 {
+        let n = f
+            .read(&mut header)
+            .map_err(|e| format!("read tar header: {e}"))?;
+        if n < 512 || header.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = header[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&header[..name_end])
+            .trim_start_matches("./")
+            .to_string();
+        let size_end = header[124..136]
+            .iter()
+            .position(|&b| b == 0 || b == b' ')
+            .unwrap_or(12);
+        let size_str = String::from_utf8_lossy(&header[124..124 + size_end]).trim().to_string();
+        let size = u64::from_str_radix(&size_str, 8).unwrap_or(0);
+        if !name.is_empty() {
+            entries.push(name.clone());
+        }
+        let padded = (size + 511) & !511;
+        if name == "manifest.env" && size <= 65_536 {
+            let mut buf = vec![0u8; size as usize];
+            f.read_exact(&mut buf)
+                .map_err(|e| format!("read manifest.env: {e}"))?;
+            manifest = parse_env_kv(&String::from_utf8_lossy(&buf));
+            let rem = padded - size;
+            if rem > 0 {
+                f.seek(SeekFrom::Current(rem as i64))
+                    .map_err(|e| format!("seek tar padding: {e}"))?;
+            }
+        } else if padded > 0 {
+            f.seek(SeekFrom::Current(padded as i64))
+                .map_err(|e| format!("seek tar entry: {e}"))?;
+        }
+    }
+    Ok((manifest, entries))
+}
+
+fn read_schedule_label(path: &Path) -> String {
+    match fs::read_to_string(path).ok().map(|s| s.trim().to_string()) {
+        Some(ref s) if s == "uninstall" => "scheduled for uninstall".into(),
+        Some(ref s) if s == "disable" => "scheduled for disable".into(),
+        Some(ref s) if s == "enable" => "scheduled for enable".into(),
+        _ => String::new(),
+    }
+}
+
+pub fn list_system_packages(paths: &PackagePaths) -> Vec<PackageEntry> {
+    let ver = env!("CARGO_PKG_VERSION").to_string();
+    let sqfs_path = paths.boot_dir.join("system.sqfs");
+    let sqfs_meta = fs::metadata(&sqfs_path).ok();
+    let base_size = sqfs_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let base_time = file_mtime_u32(&sqfs_path)
+        .or_else(|| std::env::current_exe().ok().and_then(|p| file_mtime_u32(&p)))
+        .unwrap_or(1_735_000_000);
+
+    let mut out = Vec::new();
+    // 1. Base OS bundle (`routeros`)
+    let downgrade_flagged = paths.upgrade_dir.join("downgrade.flag").exists();
+    out.push(PackageEntry {
+        name: "routeros".into(),
+        version: ver.clone(),
+        build_time: base_time,
+        size_bytes: base_size,
+        installed: true,
+        disabled: false,
+        scheduled: if downgrade_flagged {
+            "scheduled for downgrade".into()
+        } else {
+            String::new()
+        },
+        bundle: None,
+        is_core: true,
+        description: "OpenROS-Rust Base System".into(),
+        staged_path: None,
+    });
+
+    // 2. Built-in core sub-packages inside the base `routeros` bundle
+    for (sub_name, desc) in [
+        ("system", "CLI, WinBox, REST API, WebFig, Backup & Logging"),
+        ("routing", "BGP, OSPF, RIP, Static Routes & Policy Routing"),
+        ("security", "Firewall, NAT, Mangle, Raw, IPsec, WireGuard & Certs"),
+        ("ppp", "PPPoE, PPTP, L2TP, SSTP & OpenVPN"),
+        ("dhcp", "DHCP Server, Client, Relay & Address Pools"),
+        ("snmp", "SNMPv1/v2c Monitoring Agent & MikroTik/IF/HOST MIBs"),
+    ] {
+        out.push(PackageEntry {
+            name: sub_name.into(),
+            version: ver.clone(),
+            build_time: base_time,
+            size_bytes: 0,
+            installed: true,
+            disabled: false,
+            scheduled: String::new(),
+            bundle: Some("routeros".into()),
+            is_core: true,
+            description: desc.into(),
+            staged_path: None,
+        });
+    }
+
+    // 3. Installed modular optional extra packages (`/rw/packages/*.sqfs`)
+    if let Ok(rd) = fs::read_dir(&paths.packages_dir) {
+        let mut sqfs_files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("sqfs"))
+            .collect();
+        sqfs_files.sort();
+        for p in sqfs_files {
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let meta_map = fs::read_to_string(paths.packages_dir.join(format!("{stem}.meta")))
+                .map(|t| parse_env_kv(&t))
+                .unwrap_or_default();
+            let pkg_ver = meta_map
+                .get("VERSION")
+                .cloned()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| ver.clone());
+            let pkg_desc = meta_map
+                .get("DESCRIPTION")
+                .cloned()
+                .unwrap_or_else(|| format!("Optional package {stem}"));
+            let pkg_time = meta_map
+                .get("BUILD_TIME")
+                .and_then(|v| v.parse::<u32>().ok())
+                .or_else(|| file_mtime_u32(&p))
+                .unwrap_or(base_time);
+            let pkg_size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let disabled = paths.packages_dir.join(format!("{stem}.disabled")).exists();
+            let scheduled =
+                read_schedule_label(&paths.packages_dir.join(format!("{stem}.schedule")));
+            out.push(PackageEntry {
+                name: stem.to_string(),
+                version: pkg_ver,
+                build_time: pkg_time,
+                size_bytes: pkg_size,
+                installed: true,
+                disabled,
+                scheduled,
+                bundle: None,
+                is_core: false,
+                description: pkg_desc,
+                staged_path: None,
+            });
+        }
+    }
+
+    // 4. Staged `.orospkg` archives waiting in `/rw/upgrade/` or `/rw/files/`
+    for dir in [&paths.upgrade_dir, &paths.files_dir] {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut pkgs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("orospkg"))
+            .collect();
+        pkgs.sort();
+        for p in pkgs {
+            let fname = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("package")
+                .to_string();
+            let (manifest, _) = inspect_orospkg_tar(&p).unwrap_or_default();
+            let kind = manifest.get("KIND").map(String::as_str).unwrap_or("system");
+            let name = manifest.get("NAME").cloned().unwrap_or_else(|| {
+                if kind == "system" {
+                    "routeros".into()
+                } else {
+                    fname.clone()
+                }
+            });
+            let pkg_ver = manifest
+                .get("VERSION")
+                .cloned()
+                .unwrap_or_else(|| fname.clone());
+            let desc = manifest
+                .get("DESCRIPTION")
+                .cloned()
+                .unwrap_or_else(|| format!("Staged {kind} package"));
+            let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let bt = file_mtime_u32(&p).unwrap_or(base_time);
+            out.push(PackageEntry {
+                name,
+                version: pkg_ver,
+                build_time: bt,
+                size_bytes: sz,
+                installed: false,
+                disabled: false,
+                scheduled: "waiting for Apply Changes to install".into(),
+                bundle: None,
+                is_core: false,
+                description: desc,
+                staged_path: Some(p),
+            });
+        }
+    }
+
+    // 5. Raw drop-in `/rw/files/system.sqfs`
+    let raw_sqfs = paths.files_dir.join("system.sqfs");
+    if raw_sqfs.is_file() {
+        let sz = fs::metadata(&raw_sqfs).map(|m| m.len()).unwrap_or(0);
+        let bt = file_mtime_u32(&raw_sqfs).unwrap_or(base_time);
+        out.push(PackageEntry {
+            name: "routeros".into(),
+            version: "staged-system.sqfs".into(),
+            build_time: bt,
+            size_bytes: sz,
+            installed: false,
+            disabled: false,
+            scheduled: "waiting for Apply Changes to install".into(),
+            bundle: None,
+            is_core: false,
+            description: "Raw SquashFS system image staged for upgrade".into(),
+            staged_path: Some(raw_sqfs),
+        });
+    }
+
+    out
+}
+
+pub fn schedule_package_action(
+    paths: &PackagePaths,
+    target_name: &str,
+    action: &str,
+) -> Result<String, String> {
+    let pkgs = list_system_packages(paths);
+    let matching: Vec<&PackageEntry> = pkgs.iter().filter(|p| p.name == target_name).collect();
+    if matching.is_empty() {
+        return Err(format!("package '{target_name}' not found"));
+    }
+
+    match action {
+        "unschedule" => {
+            let mut cleared = false;
+            // Remove staged `.orospkg` / `system.sqfs` if present
+            for m in &matching {
+                if let Some(ref sp) = m.staged_path
+                    && sp.exists()
+                {
+                    let _ = fs::remove_file(sp);
+                    cleared = true;
+                }
+            }
+            if target_name == "routeros" {
+                let dg = paths.upgrade_dir.join("downgrade.flag");
+                if dg.exists() {
+                    let _ = fs::remove_file(dg);
+                    cleared = true;
+                }
+            }
+            let sched = paths.packages_dir.join(format!("{target_name}.schedule"));
+            if sched.exists() {
+                fs::remove_file(&sched)
+                    .map_err(|e| format!("failed to unschedule '{target_name}': {e}"))?;
+                cleared = true;
+            }
+            if cleared {
+                Ok(format!("Unscheduled pending action for '{target_name}'"))
+            } else {
+                Ok(format!("No pending action scheduled for '{target_name}'"))
+            }
+        }
+        "enable" | "disable" | "uninstall" => {
+            let installed_pkg = matching.iter().find(|p| p.installed);
+            let Some(pkg) = installed_pkg else {
+                return Err(format!(
+                    "package '{target_name}' is staged (not yet installed); reboot to install or run 'unschedule'"
+                ));
+            };
+            if pkg.is_core {
+                return Err(format!(
+                    "core system package '{target_name}' cannot be {action}d"
+                ));
+            }
+            fs::create_dir_all(&paths.packages_dir)
+                .map_err(|e| format!("create packages dir failed: {e}"))?;
+            let sched = paths.packages_dir.join(format!("{target_name}.schedule"));
+            fs::write(&sched, format!("{action}\n"))
+                .map_err(|e| format!("failed to write schedule for '{target_name}': {e}"))?;
+            Ok(format!(
+                "Package '{target_name}' scheduled for {action} (reboot or Apply Changes to complete)"
+            ))
+        }
+        other => Err(format!("unknown package action '{other}'")),
+    }
+}
+
+pub fn prepare_downgrade(paths: &PackagePaths) -> Result<(), String> {
+    let bak = paths.boot_dir.join("system.sqfs.bak");
+    if !bak.is_file() {
+        return Err(
+            "no previous system image (system.sqfs.bak) found on boot partition; downgrade requires a prior in-place upgrade"
+                .into(),
+        );
+    }
+    if is_live_iso_boot() && paths.boot_dir == Path::new("/mnt/iso/boot") {
+        return Err("cannot downgrade read-only Live ISO boot medium".into());
+    }
+    fs::create_dir_all(&paths.upgrade_dir)
+        .map_err(|e| format!("create upgrade dir failed: {e}"))?;
+    fs::write(paths.upgrade_dir.join("downgrade.flag"), "downgrade\n")
+        .map_err(|e| format!("write downgrade.flag failed: {e}"))?;
+    Ok(())
+}
+
+pub fn is_live_iso_boot() -> bool {
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for line in mounts.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 && cols[1] == "/mnt/iso" {
+                return cols[2] == "iso9660" || cols[2] == "udf";
+            }
+        }
+    }
+    false
+}
+
+pub fn check_installation(paths: &PackagePaths) -> String {
+    let mut parts = Vec::new();
+    let sqfs = paths.boot_dir.join("system.sqfs");
+    if let Ok(m) = fs::metadata(&sqfs) {
+        parts.push(format!(
+            "system.sqfs OK ({:.1} MiB)",
+            m.len() as f64 / (1024.0 * 1024.0)
+        ));
+    } else {
+        parts.push("system.sqfs: not mounted (host/mock mode)".into());
+    }
+
+    if is_live_iso_boot() {
+        parts.push("boot: Live ISO (read-only; install to disk for in-place upgrades)".into());
+    } else if sqfs.is_file() {
+        parts.push("boot: writable disk partition (in-place upgrade ready)".into());
+    }
+
+    if paths.boot_dir.join("system.sqfs.bak").is_file() {
+        parts.push("rollback backup: available".into());
+    }
+
+    if let Ok(p) = fs::read_to_string("/run/openros-persistent") {
+        let dev = p.trim();
+        if !dev.is_empty() {
+            parts.push(format!("storage: persistent ({dev})"));
+        }
+    }
+
+    if let Ok(rd) = fs::read_dir(&paths.packages_dir) {
+        let count = rd
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sqfs"))
+            .count();
+        if count > 0 {
+            parts.push(format!("extra packages: {count}"));
+        }
+    }
+
+    if let Ok(last) = fs::read_to_string(paths.upgrade_dir.join("last-status.txt")) {
+        let t = last.trim();
+        if !t.is_empty() {
+            parts.push(format!("last upgrade: {t}"));
+        }
+    }
+
+    parts.join("; ")
+}
+
+fn find_curl() -> Option<&'static str> {
+    for p in ["/usr/bin/curl", "/bin/curl", "curl"] {
+        if p == "curl" || Path::new(p).exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn build_curl_common_args(state: &PackageUpdateState) -> Vec<String> {
+    let mut args = vec![
+        "-fsSL".into(),
+        "--connect-timeout".into(),
+        "15".into(),
+        "-H".into(),
+        format!("User-Agent: OpenROS-Rust/{}", env!("CARGO_PKG_VERSION")),
+        "-H".into(),
+        "Accept: application/vnd.github+json".into(),
+    ];
+    if state.check_certificate == "no" {
+        args.push("-k".into());
+    }
+    match state.ip_version.as_str() {
+        "ipv4" => args.push("-4".into()),
+        "ipv6" => args.push("-6".into()),
+        _ => {}
+    }
+    args
+}
+
+/// Query GitHub Releases (or `OPENROS_UPDATE_URL`) and update `state` in place.
+pub fn check_for_updates(state: &mut PackageUpdateState) -> Result<String, String> {
+    let curl = find_curl().ok_or("curl binary not found")?;
+    let include_pre = matches!(state.channel.as_str(), "testing" | "development");
+    let url = if let Ok(custom) = std::env::var("OPENROS_UPDATE_URL")
+        && !custom.trim().is_empty()
+    {
+        custom.trim().to_string()
+    } else if include_pre {
+        format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=10")
+    } else {
+        format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
+    };
+
+    let mut args = build_curl_common_args(state);
+    args.push("--max-time".into());
+    args.push("30".into());
+    args.push(url.clone());
+
+    let out = Command::new(curl)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        state.status = format!("ERROR: could not check for updates ({stderr})");
+        state.state = 0;
+        return Err(state.status.clone());
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("invalid JSON from update server: {e}"))?;
+    let release = if let Some(arr) = val.as_array() {
+        arr.iter()
+            .find(|r| !r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false))
+            .ok_or("no published releases found")?
+    } else {
+        &val
+    };
+
+    let tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    if tag.is_empty() {
+        return Err("release metadata missing tag_name".into());
+    }
+    let body = release
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let arch = std::env::consts::ARCH;
+    let mut pkg_url = String::new();
+    let mut pkg_name = String::new();
+    let mut sha_url = String::new();
+    if let Some(assets) = release.get("assets").and_then(|v| v.as_array()) {
+        for a in assets {
+            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let dl = a
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if name.ends_with(".orospkg") {
+                if pkg_url.is_empty() || name.contains(arch) {
+                    pkg_url = dl.to_string();
+                    pkg_name = name.to_string();
+                }
+            } else if name == "SHA256SUMS" {
+                sha_url = dl.to_string();
+            }
+        }
+    }
+
+    state.installed_version = env!("CARGO_PKG_VERSION").to_string();
+    state.latest_version = tag.clone();
+    state.changelog = body;
+    state.download_url = pkg_url;
+    state.asset_name = pkg_name;
+    state.sha256_url = sha_url;
+
+    if is_newer_version(&tag, &state.installed_version) {
+        if state.download_url.is_empty() {
+            state.state = 0;
+            state.status = format!(
+                "New version {tag} found, but no .orospkg asset is attached to that release"
+            );
+        } else {
+            state.state = 1;
+            state.status = "New version is available".into();
+        }
+    } else {
+        state.state = 0;
+        state.status = "System is already up to date".into();
+    }
+    Ok(state.status.clone())
+}
+
+/// Download the `.orospkg` archive referenced by `state` into `paths.upgrade_dir`, verify its
+/// SHA256 (when `SHA256SUMS` is available) and tar manifest, and stage it for next reboot.
+pub fn download_update(
+    paths: &PackagePaths,
+    state: &mut PackageUpdateState,
+) -> Result<PathBuf, String> {
+    if state.download_url.is_empty() {
+        check_for_updates(state)?;
+    }
+    if state.download_url.is_empty() {
+        return Err(
+            "no .orospkg download URL available (run 'check-for-updates' or upload .orospkg to /rw/files/)"
+                .into(),
+        );
+    }
+
+    let curl = find_curl().ok_or("curl binary not found")?;
+    fs::create_dir_all(&paths.upgrade_dir)
+        .map_err(|e| format!("create upgrade dir failed: {e}"))?;
+
+    let asset_name = if state.asset_name.is_empty() {
+        format!("openros-rust-{}-x86_64.orospkg", state.latest_version)
+    } else {
+        state.asset_name.clone()
+    };
+    let final_path = paths.upgrade_dir.join(&asset_name);
+    let part_path = paths.upgrade_dir.join(format!("{asset_name}.part"));
+
+    let mut args = build_curl_common_args(state);
+    args.push("--max-time".into());
+    args.push("600".into());
+    args.push("-o".into());
+    args.push(part_path.to_string_lossy().to_string());
+    args.push(state.download_url.clone());
+
+    let out = Command::new(curl)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("failed to run curl download: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&part_path);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        state.status = format!("ERROR: download failed ({stderr})");
+        state.state = 1;
+        return Err(state.status.clone());
+    }
+
+    // Verify tar structure before finalizing
+    let (manifest, entries) = inspect_orospkg_tar(&part_path).map_err(|e| {
+        let _ = fs::remove_file(&part_path);
+        format!("downloaded file is not a valid .orospkg archive: {e}")
+    })?;
+    if manifest.is_empty() || !entries.iter().any(|e| e == "manifest.env") {
+        let _ = fs::remove_file(&part_path);
+        return Err("downloaded .orospkg is missing manifest.env".into());
+    }
+
+    // Verify SHA256 against SHA256SUMS if provided by the release
+    if !state.sha256_url.is_empty() {
+        let mut s_args = build_curl_common_args(state);
+        s_args.push("--max-time".into());
+        s_args.push("30".into());
+        s_args.push(state.sha256_url.clone());
+        if let Ok(s_out) = Command::new(curl).args(&s_args).output()
+            && s_out.status.success()
+        {
+            let sums = String::from_utf8_lossy(&s_out.stdout);
+            if let Some(expected) = sums.lines().find_map(|line| {
+                let mut cols = line.split_whitespace();
+                let hash = cols.next()?;
+                let fname = cols.next()?.trim_start_matches('*');
+                if fname == asset_name {
+                    Some(hash.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            }) {
+                let sha_cmd = Command::new("sha256sum").arg(&part_path).output();
+                if let Ok(h_out) = sha_cmd
+                    && h_out.status.success()
+                {
+                    let actual = String::from_utf8_lossy(&h_out.stdout)
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !actual.is_empty() && actual != expected {
+                        let _ = fs::remove_file(&part_path);
+                        state.status = "ERROR: SHA256 checksum mismatch".into();
+                        state.state = 1;
+                        return Err(format!(
+                            "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Clear older staged system `.orospkg` files in upgrade_dir so only the latest applies
+    if let Ok(rd) = fs::read_dir(&paths.upgrade_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("orospkg") && p != final_path {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    fs::rename(&part_path, &final_path)
+        .map_err(|e| format!("failed to finalize {}: {e}", final_path.display()))?;
+
+    state.state = 0;
+    state.status = if is_live_iso_boot() && paths.boot_dir == Path::new("/mnt/iso/boot") {
+        "Downloaded (Live ISO is read-only; run '/system install' to a disk first)".into()
+    } else {
+        "Downloaded, please reboot router to upgrade it".into()
+    };
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_and_prerelease() {
+        assert!(is_newer_version("v0.2.7", "0.2.6"));
+        assert!(is_newer_version("0.3.0", "0.2.9"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("v0.2.6", "0.2.6"));
+        assert!(!is_newer_version("0.2.5", "0.2.6"));
+        assert!(is_newer_version("0.2.7", "0.2.7-rc1"));
+        assert!(!is_newer_version("0.2.7-rc1", "0.2.7"));
+    }
+
+    #[test]
+    fn package_lifecycle_and_tar_manifest_inspection() {
+        let root = std::env::temp_dir().join(format!(
+            "openros-pkg-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = PackagePaths::from_files_dir(&root);
+        fs::create_dir_all(&paths.packages_dir).unwrap();
+        fs::create_dir_all(&paths.upgrade_dir).unwrap();
+        fs::create_dir_all(&paths.boot_dir).unwrap();
+
+        // Simulate an installed extra package
+        fs::write(paths.packages_dir.join("zerotier.sqfs"), b"sqfs-bytes").unwrap();
+        fs::write(
+            paths.packages_dir.join("zerotier.meta"),
+            "NAME=zerotier\nVERSION=1.14.0\nDESCRIPTION=ZeroTier SD-WAN\n",
+        )
+        .unwrap();
+
+        // Build a minimal valid POSIX tar containing manifest.env in upgrade_dir
+        let manifest_bytes = b"KIND=system\nNAME=routeros\nVERSION=0.2.7\nDESCRIPTION=Upgrade\n";
+        let mut tar_buf = vec![0u8; 512 + 512 + 1024];
+        tar_buf[..12].copy_from_slice(b"manifest.env");
+        let oct_size = format!("{:011o}\0", manifest_bytes.len());
+        tar_buf[124..136].copy_from_slice(oct_size.as_bytes());
+        tar_buf[512..512 + manifest_bytes.len()].copy_from_slice(manifest_bytes);
+        let staged = paths.upgrade_dir.join("openros-rust-0.2.7-x86_64.orospkg");
+        fs::write(&staged, &tar_buf).unwrap();
+
+        let (m, entries) = inspect_orospkg_tar(&staged).unwrap();
+        assert_eq!(m.get("VERSION").map(String::as_str), Some("0.2.7"));
+        assert!(entries.iter().any(|e| e == "manifest.env"));
+
+        let list = list_system_packages(&paths);
+        assert!(list.iter().any(|p| p.name == "routeros" && p.installed));
+        assert!(list.iter().any(|p| p.name == "zerotier" && p.installed));
+        assert!(
+            list.iter()
+                .any(|p| p.name == "routeros" && !p.installed && p.version == "0.2.7")
+        );
+
+        // Core cannot be uninstalled/disabled
+        assert!(schedule_package_action(&paths, "routeros", "uninstall").is_err());
+        assert!(schedule_package_action(&paths, "snmp", "disable").is_err());
+
+        // Extra package can be scheduled & unscheduled
+        assert!(schedule_package_action(&paths, "zerotier", "disable").is_ok());
+        assert_eq!(
+            list_system_packages(&paths)
+                .into_iter()
+                .find(|p| p.name == "zerotier")
+                .unwrap()
+                .scheduled,
+            "scheduled for disable"
+        );
+        assert!(schedule_package_action(&paths, "zerotier", "unschedule").is_ok());
+        assert_eq!(
+            list_system_packages(&paths)
+                .into_iter()
+                .find(|p| p.name == "zerotier")
+                .unwrap()
+                .scheduled,
+            ""
+        );
+
+        // Downgrade requires system.sqfs.bak
+        assert!(prepare_downgrade(&paths).is_err());
+        fs::write(paths.boot_dir.join("system.sqfs.bak"), b"old-sqfs").unwrap();
+        assert!(prepare_downgrade(&paths).is_ok());
+        assert!(paths.upgrade_dir.join("downgrade.flag").is_file());
+
+        // Unscheduling routeros removes both staged .orospkg and downgrade.flag
+        assert!(schedule_package_action(&paths, "routeros", "unschedule").is_ok());
+        assert!(!staged.exists());
+        assert!(!paths.upgrade_dir.join("downgrade.flag").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
