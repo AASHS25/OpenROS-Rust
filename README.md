@@ -119,6 +119,40 @@ Outputs are written to `build/` with verified checksums in `build/SHA256SUMS`:
 - `build/<extra>-<version>-x86_64.orospkg` — Individual modular extra packages
 - `build/all-extra-packages-<version>-x86_64.tar.gz` — Combined extra packages bundle
 
+## Sponsors
+
+Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <a href="https://idve.cloud" target="_blank">
+        <img src="sponsor/idve.png" alt="IDVE Cloud" height="60" />
+      </a>
+      <br />
+      <strong>IDVE</strong><br />
+      <a href="https://idve.cloud">idve.cloud</a>
+    </td>
+    <td align="center" width="33%">
+      <a href="https://idbsd.com" target="_blank">
+        <img src="sponsor/indobsd.png" alt="IndoBSD" height="60" />
+      </a>
+      <br />
+      <strong>IndoBSD</strong><br />
+      <a href="https://idbsd.com">idbsd.com</a> &middot; <a href="https://indobsd.id">indobsd.id</a>
+    </td>
+    <td align="center" width="33%">
+      <a href="https://nocs-system.com" target="_blank">
+        <img src="sponsor/noc-system.png" alt="NOCS System" height="72" />
+      </a>
+      <br />
+      <strong>NOCS</strong><br />
+      <a href="https://nocs-system.com">nocs-system.com</a>
+    </td>
+  </tr>
+</table>
+
+
 See [image/build.sh](image/build.sh), [image/build-all-extra-pkgs.sh](image/build-all-extra-pkgs.sh), and [image/kernel.config](image/kernel.config) for build options.
 
 ## Development Plan
