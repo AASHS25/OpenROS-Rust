@@ -565,6 +565,7 @@ dependencies = [
  "openros-store",
  "openros-sys",
  "openros-vpn",
+ "serde",
  "serde_json",
 ]
 
@@ -590,6 +591,7 @@ version = "0.2.0"
 dependencies = [
  "base64",
  "openros-auth",
+ "openros-daemons",
  "openros-engine",
  "openros-sys",
  "rustls",
@@ -673,6 +675,7 @@ dependencies = [
  "openros-model",
  "rtnetlink",
  "serde",
+ "serde_json",
  "tokio",
 ]
 

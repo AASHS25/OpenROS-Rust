@@ -49,6 +49,7 @@ pub const STD_COMMENT: u32 = 0x00FE_0009;
 pub const STD_DISABLED: u32 = 0x00FE_000A;
 pub const STD_FINISHED: u32 = 0x00FE_000B;
 pub const STD_FLAGS: u32 = 0x00FE_000C;
+pub const STD_DEFAULT: u32 = 0x00FE_000D;
 pub const STD_ITEM_GET: u32 = 0x00FE_000D;
 pub const STD_ITEM_SET: u32 = 0x00FE_000E;
 pub const STD_START: u32 = 0x00FE_000F;

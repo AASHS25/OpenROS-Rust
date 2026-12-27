@@ -22,6 +22,7 @@ pub mod rstpd;
 pub mod scheduler;
 pub mod snmp;
 pub mod sntp;
+pub mod sstp;
 pub mod vrrp;
 
 #[cfg(test)]

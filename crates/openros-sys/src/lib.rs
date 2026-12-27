@@ -674,6 +674,205 @@ pub struct IpPoolRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolUsedRecord {
+    pub id: String,
+    pub pool: String,
+    pub address: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub info: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    pub total: u32,
+    pub used: u32,
+    pub available: u32,
+}
+
+pub const POOL_USED_STATE_PATH: &str = "/run/openros-pool-used.json";
+
+/// Parse all ranges of a pool (and optionally follow `next-pool` chain without cycles).
+pub fn expand_pool_ranges(
+    pools: &[IpPoolRecord],
+    pool_name: &str,
+    follow_next: bool,
+) -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
+    let mut out = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
+    let mut cur = pool_name.trim().to_string();
+    while !cur.is_empty() && cur != "none" && visited.insert(cur.clone()) {
+        let Some(p) = pools.iter().find(|p| p.name == cur) else {
+            break;
+        };
+        for part in p.ranges.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok((s, e)) = linux::parse_pool_range(part) {
+                out.push((p.name.clone(), s, e));
+            }
+        }
+        if !follow_next {
+            break;
+        }
+        cur = p.next_pool.trim().to_string();
+    }
+    out
+}
+
+/// Count total usable addresses in a single pool (not counting next-pool).
+pub fn pool_total_count(pool: &IpPoolRecord) -> u32 {
+    let mut total: u64 = 0;
+    for part in pool.ranges.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok((s, e)) = linux::parse_pool_range(part) {
+            total = total.saturating_add((u32::from(e) as u64) - (u32::from(s) as u64) + 1);
+        }
+    }
+    total.min(u32::MAX as u64) as u32
+}
+
+/// Read persisted runtime IP Pool allocations (VPN/PPP sessions) from `/run/openros-pool-used.json`.
+pub fn read_runtime_pool_used() -> Vec<PoolUsedRecord> {
+    std::fs::read_to_string(POOL_USED_STATE_PATH)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<PoolUsedRecord>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persist runtime IP Pool allocations to `/run/openros-pool-used.json`.
+pub fn write_runtime_pool_used(records: &[PoolUsedRecord]) {
+    if let Ok(json) = serde_json::to_string_pretty(records) {
+        let _ = std::fs::write(POOL_USED_STATE_PATH, json);
+    }
+}
+
+/// Combined live pool allocations: runtime VPN/PPP allocations + DHCP leases that fall inside pools.
+pub fn list_all_pool_used(
+    pools: &[IpPoolRecord],
+    dhcp_leases: &[DhcpLeaseRecord],
+) -> Vec<PoolUsedRecord> {
+    let mut out = read_runtime_pool_used();
+    let mut seen_ips: std::collections::BTreeSet<String> =
+        out.iter().map(|r| r.address.clone()).collect();
+    for lease in dhcp_leases {
+        if lease.disabled || lease.address.is_empty() || seen_ips.contains(&lease.address) {
+            continue;
+        }
+        let Ok(ip) = Ipv4Addr::from_str(&lease.address) else {
+            continue;
+        };
+        let ip_u32 = u32::from(ip);
+        for p in pools {
+            let mut matched = false;
+            for part in p.ranges.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok((s, e)) = linux::parse_pool_range(part)
+                    && ip_u32 >= u32::from(s)
+                    && ip_u32 <= u32::from(e)
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                seen_ips.insert(lease.address.clone());
+                out.push(PoolUsedRecord {
+                    id: format!("*PU{}", out.len() + 1),
+                    pool: p.name.clone(),
+                    address: lease.address.clone(),
+                    owner: if lease.server.is_empty() {
+                        "dhcp".into()
+                    } else {
+                        lease.server.clone()
+                    },
+                    info: lease.mac_address.clone(),
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Compute `Total`, `Used`, `Available` counts for a pool.
+pub fn compute_pool_stats(pool: &IpPoolRecord, used_records: &[PoolUsedRecord]) -> PoolStats {
+    let total = pool_total_count(pool);
+    let used = used_records
+        .iter()
+        .filter(|u| u.pool == pool.name)
+        .count() as u32;
+    let available = total.saturating_sub(used);
+    PoolStats {
+        total,
+        used,
+        available,
+    }
+}
+
+/// Allocate the next free IPv4 address from `pool_name` (following `next-pool` chain if exhausted).
+pub fn allocate_from_pool(
+    pools: &[IpPoolRecord],
+    dhcp_leases: &[DhcpLeaseRecord],
+    pool_name: &str,
+    owner: &str,
+    info: &str,
+) -> Option<(String, Ipv4Addr)> {
+    let existing = list_all_pool_used(pools, dhcp_leases);
+    let used_ips: std::collections::BTreeSet<Ipv4Addr> = existing
+        .iter()
+        .filter_map(|u| Ipv4Addr::from_str(&u.address).ok())
+        .collect();
+    let ranges = expand_pool_ranges(pools, pool_name, true);
+    for (pname, start, end) in ranges {
+        let mut cur = u32::from(start);
+        let end_u = u32::from(end);
+        while cur <= end_u {
+            let ip = Ipv4Addr::from(cur);
+            if !used_ips.contains(&ip) {
+                let mut runtime = read_runtime_pool_used();
+                runtime.retain(|r| !(r.owner == owner && r.info == info));
+                let next_idx = runtime.len() + 1;
+                runtime.push(PoolUsedRecord {
+                    id: format!("*PU{next_idx}"),
+                    pool: pname.clone(),
+                    address: ip.to_string(),
+                    owner: owner.to_string(),
+                    info: info.to_string(),
+                });
+                write_runtime_pool_used(&runtime);
+                return Some((pname, ip));
+            }
+            if cur == u32::MAX {
+                break;
+            }
+            cur += 1;
+        }
+    }
+    None
+}
+
+/// Release a runtime pool allocation by IP address or owner/info.
+pub fn release_pool_allocation(address: Option<&str>, owner: Option<&str>, info: Option<&str>) {
+    let mut runtime = read_runtime_pool_used();
+    let before = runtime.len();
+    runtime.retain(|r| {
+        if let Some(a) = address
+            && r.address == a
+        {
+            return false;
+        }
+        if let (Some(o), Some(i)) = (owner, info)
+            && r.owner == o
+            && r.info == i
+        {
+            return false;
+        }
+        true
+    });
+    if runtime.len() != before {
+        write_runtime_pool_used(&runtime);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DhcpClientRecord {
     pub id: String,
     pub interface: String,
@@ -1017,6 +1216,14 @@ pub trait SystemBackend: Send {
         next_pool: String,
         comment: String,
     ) -> Result<String, String>;
+    fn set_pool(
+        &mut self,
+        id_or_name: &str,
+        name: Option<String>,
+        ranges: Option<String>,
+        next_pool: Option<String>,
+        comment: Option<String>,
+    ) -> Result<(), String>;
     fn remove_pool(&mut self, id_or_name: &str) -> Result<(), String>;
 
     fn list_dhcp_clients(&self) -> Vec<DhcpClientRecord>;
@@ -1438,6 +1645,16 @@ impl SystemBackend for Box<dyn SystemBackend> {
     ) -> Result<String, String> {
         (**self).add_pool(name, ranges, next_pool, comment)
     }
+    fn set_pool(
+        &mut self,
+        id_or_name: &str,
+        name: Option<String>,
+        ranges: Option<String>,
+        next_pool: Option<String>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_pool(id_or_name, name, ranges, next_pool, comment)
+    }
     fn remove_pool(&mut self, id_or_name: &str) -> Result<(), String> {
         (**self).remove_pool(id_or_name)
     }
@@ -1690,12 +1907,137 @@ fn default_users() -> Vec<BTreeMap<String, String>> {
     vec![row]
 }
 
+pub fn default_ppp_profiles() -> Vec<BTreeMap<String, String>> {
+    let make = |id: &str, name: &str, enc: &str| {
+        let mut r = BTreeMap::new();
+        r.insert(".id".into(), id.into());
+        r.insert("name".into(), name.into());
+        r.insert("default".into(), "yes".into());
+        r.insert("local-address".into(), String::new());
+        r.insert("remote-address".into(), String::new());
+        r.insert("dns-server".into(), String::new());
+        r.insert("wins-server".into(), String::new());
+        r.insert("change-tcp-mss".into(), "yes".into());
+        r.insert("use-compression".into(), "default".into());
+        r.insert("use-encryption".into(), enc.into());
+        r.insert("use-mpls".into(), "default".into());
+        r.insert("use-ipv6".into(), "yes".into());
+        r.insert("use-upnp".into(), "default".into());
+        r.insert("only-one".into(), "default".into());
+        r.insert("rate-limit".into(), String::new());
+        r.insert("session-timeout".into(), "0".into());
+        r.insert("idle-timeout".into(), "0".into());
+        r.insert("comment".into(), String::new());
+        r
+    };
+    vec![
+        make("*0", "default", "default"),
+        make("*FFFFFFFE", "default-encryption", "yes"),
+    ]
+}
+
+pub fn default_ppp_aaa() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*A1".into());
+    r.insert("use-radius".into(), "no".into());
+    r.insert("accounting".into(), "yes".into());
+    r.insert("interim-update".into(), "0s".into());
+    vec![r]
+}
+
+pub fn default_pptp_server() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*PPTP1".into());
+    r.insert("enabled".into(), "no".into());
+    r.insert("max-mtu".into(), "1450".into());
+    r.insert("max-mru".into(), "1450".into());
+    r.insert("mrru".into(), "disabled".into());
+    r.insert("keepalive-timeout".into(), "30".into());
+    r.insert("default-profile".into(), "default-encryption".into());
+    r.insert("authentication".into(), "mschap1,mschap2".into());
+    vec![r]
+}
+
+pub fn default_l2tp_server() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*L2TP1".into());
+    r.insert("enabled".into(), "no".into());
+    r.insert("protocol".into(), "l2tpv2".into());
+    r.insert("max-mtu".into(), "1450".into());
+    r.insert("max-mru".into(), "1450".into());
+    r.insert("mrru".into(), "disabled".into());
+    r.insert("keepalive-timeout".into(), "30".into());
+    r.insert("default-profile".into(), "default-encryption".into());
+    r.insert("authentication".into(), "pap,chap,mschap1,mschap2".into());
+    r.insert("use-ipsec".into(), "no".into());
+    r.insert("ipsec-secret".into(), String::new());
+    r.insert("caller-id-type".into(), "ip-address".into());
+    r.insert("one-session-per-host".into(), "no".into());
+    r.insert("allow-fast-path".into(), "no".into());
+    r.insert("max-sessions".into(), "unlimited".into());
+    vec![r]
+}
+
+pub fn default_sstp_server() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*SSTP1".into());
+    r.insert("enabled".into(), "no".into());
+    r.insert("port".into(), "443".into());
+    r.insert("max-mtu".into(), "1500".into());
+    r.insert("max-mru".into(), "1500".into());
+    r.insert("mrru".into(), "disabled".into());
+    r.insert("keepalive-timeout".into(), "60".into());
+    r.insert("default-profile".into(), "default".into());
+    r.insert("authentication".into(), "pap,chap,mschap1,mschap2".into());
+    r.insert("certificate".into(), "none".into());
+    r.insert("tls-version".into(), "any".into());
+    r.insert("verify-client-certificate".into(), "no".into());
+    r.insert("pfs".into(), "no".into());
+    r.insert("ciphers".into(), "aes256-sha,aes256-gcm".into());
+    vec![r]
+}
+
+fn ensure_builtin_ppp_and_vpn_tables(
+    generic_tables: &mut BTreeMap<String, Vec<BTreeMap<String, String>>>,
+) {
+    let profiles = generic_tables
+        .entry("ppp/profile".to_string())
+        .or_default();
+    for builtin in default_ppp_profiles() {
+        let bname = builtin.get("name").cloned().unwrap_or_default();
+        if !profiles
+            .iter()
+            .any(|r| r.get("name").map(String::as_str) == Some(bname.as_str()))
+        {
+            profiles.push(builtin);
+        }
+    }
+    // Keep built-in defaults first in canonical RouterOS order
+    profiles.sort_by_key(|r| match r.get("name").map(String::as_str) {
+        Some("default") => 0u8,
+        Some("default-encryption") => 1u8,
+        _ => 2u8,
+    });
+    for (table, defaults) in [
+        ("ppp/aaa", default_ppp_aaa()),
+        ("interface/pptp-server/server", default_pptp_server()),
+        ("interface/l2tp-server/server", default_l2tp_server()),
+        ("interface/sstp-server/server", default_sstp_server()),
+    ] {
+        let entry = generic_tables.entry(table.to_string()).or_default();
+        if entry.is_empty() {
+            *entry = defaults;
+        }
+    }
+}
+
 impl MockBackend {
     pub fn new() -> Self {
         let mut generic_tables = BTreeMap::new();
         generic_tables.insert("ip/service".to_string(), default_ip_services());
         generic_tables.insert("user/group".to_string(), default_user_groups());
         generic_tables.insert("user".to_string(), default_users());
+        ensure_builtin_ppp_and_vpn_tables(&mut generic_tables);
         Self {
             identity: "OpenROS-Rust".to_string(),
             interfaces: vec![
@@ -3021,6 +3363,53 @@ impl SystemBackend for MockBackend {
         Ok(id)
     }
 
+    fn set_pool(
+        &mut self,
+        id_or_name: &str,
+        name: Option<String>,
+        ranges: Option<String>,
+        next_pool: Option<String>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index_or_name(&self.pools, id_or_name, |p| &p.id, |p| &p.name)?;
+        if let Some(ref new_name) = name {
+            if new_name.trim().is_empty() {
+                return Err("pool name cannot be empty".into());
+            }
+            if self
+                .pools
+                .iter()
+                .enumerate()
+                .any(|(i, p)| i != idx && p.name == *new_name)
+            {
+                return Err(format!("pool '{new_name}' already exists"));
+            }
+        }
+        if let Some(ref new_ranges) = ranges {
+            for part in new_ranges
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                linux::parse_pool_range(part)?;
+            }
+        }
+        let rec = &mut self.pools[idx];
+        if let Some(n) = name {
+            rec.name = n;
+        }
+        if let Some(r) = ranges {
+            rec.ranges = r;
+        }
+        if let Some(np) = next_pool {
+            rec.next_pool = if np == "none" { String::new() } else { np };
+        }
+        if let Some(c) = comment {
+            rec.comment = c;
+        }
+        Ok(())
+    }
+
     fn remove_pool(&mut self, id_or_name: &str) -> Result<(), String> {
         let idx = Self::resolve_index_or_name(&self.pools, id_or_name, |p| &p.id, |p| &p.name)?;
         self.pools.remove(idx);
@@ -3327,6 +3716,13 @@ impl SystemBackend for MockBackend {
             |r| r.get(".id").map(String::as_str).unwrap_or(""),
             |r| r.get("name").map(String::as_str).unwrap_or(""),
         )?;
+        if table == "ppp/profile"
+            && rows[idx].get("default").map(String::as_str) == Some("yes")
+            && let Some(new_name) = fields.get("name")
+            && rows[idx].get("name").map(String::as_str) != Some(new_name.as_str())
+        {
+            return Err("cannot rename default PPP profile".into());
+        }
         for (k, v) in fields {
             if k != ".id" {
                 rows[idx].insert(k, v);
@@ -3346,6 +3742,9 @@ impl SystemBackend for MockBackend {
             |r| r.get(".id").map(String::as_str).unwrap_or(""),
             |r| r.get("name").map(String::as_str).unwrap_or(""),
         )?;
+        if table == "ppp/profile" && rows[idx].get("default").map(String::as_str) == Some("yes") {
+            return Err("cannot remove default PPP profile".into());
+        }
         rows.remove(idx);
         Ok(())
     }
@@ -3414,6 +3813,7 @@ impl SystemBackend for MockBackend {
             self.generic_tables
                 .insert("user".to_string(), default_users());
         }
+        ensure_builtin_ppp_and_vpn_tables(&mut self.generic_tables);
         Ok(())
     }
 }

@@ -721,8 +721,130 @@ fn parse_json_attrs(body: &[u8]) -> Result<Vec<String>, ()> {
     Ok(args)
 }
 
+/// Authenticate an SSTP user against `/ppp/secret` + allocate an IP from `/ip/pool`
+/// and handle the MS-SSTP duplex tunnel over an already TLS-terminated stream.
+pub async fn handle_sstp_connection<S, B>(
+    mut stream: S,
+    initial_trailing: &[u8],
+    peer_addr: String,
+    engine: Arc<Mutex<Engine<B>>>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    B: SystemBackend,
+{
+    let (enabled, default_profile, mtu) = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        let row = g
+            .backend()
+            .list_generic("interface/sstp-server/server")
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        (
+            row.get("enabled").map(String::as_str) == Some("yes"),
+            row.get("default-profile")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "default".into()),
+            row.get("max-mtu")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(1500),
+        )
+    };
+    if !enabled {
+        stream
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        stream.flush().await?;
+        return Ok(());
+    }
+
+    let eng_auth = Arc::clone(&engine);
+    let eng_clean = Arc::clone(&engine);
+    openros_daemons::sstp::serve_sstp_session(
+        stream,
+        initial_trailing,
+        peer_addr,
+        mtu,
+        move |user, pass, caller| {
+            let snap = {
+                let g = eng_auth.lock().expect("engine mutex poisoned");
+                g.backend().snapshot()
+            };
+            let secrets = snap
+                .generic_tables
+                .get("ppp/secret")
+                .cloned()
+                .unwrap_or_default();
+            let valid = secrets.iter().any(|s| {
+                s.get("disabled").map(String::as_str) != Some("yes")
+                    && s.get("name").map(String::as_str) == Some(user)
+                    && s.get("password").map(String::as_str).unwrap_or("") == pass
+                    && matches!(
+                        s.get("service").map(String::as_str).unwrap_or("any"),
+                        "any" | "" | "sstp"
+                    )
+            });
+            if !valid {
+                return Err("authentication failed".into());
+            }
+            let (local_ip, remote_ip, pool_name, dns_servers) =
+                openros_engine::allocate_ppp_session_ips(&snap, user, "sstp", &default_profile)?;
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let sid = format!("*SSTP_{user}_{now_epoch}");
+            openros_engine::register_active_ppp_session(openros_engine::PppActiveSession {
+                id: sid.clone(),
+                name: user.to_string(),
+                service: "sstp".into(),
+                caller_id: caller.to_string(),
+                encoding: "TLS1.2-AES256-GCM".into(),
+                address: remote_ip.to_string(),
+                local_address: local_ip.to_string(),
+                interface: format!("<sstp-{user}>"),
+                pool: pool_name.unwrap_or_default(),
+                started_epoch: now_epoch,
+                session_id: (now_epoch & 0xFFFF_FFFF) as u32,
+                pid: 0,
+                radius: false,
+                comment: String::new(),
+            });
+            if let Ok(mut g) = eng_auth.lock() {
+                g.record_log(
+                    "ppp,info",
+                    format!("sstp user '{user}' logged in from {caller}, assigned {remote_ip}"),
+                );
+            }
+            Ok(openros_daemons::sstp::SstpAuthLease {
+                username: user.to_string(),
+                local_ip,
+                remote_ip,
+                dns_servers,
+                session_id: sid,
+            })
+        },
+        move |lease| {
+            let _ = openros_engine::disconnect_active_ppp_session(&lease.session_id);
+            if let Ok(mut g) = eng_clean.lock() {
+                g.record_log(
+                    "ppp,info",
+                    format!(
+                        "sstp user '{}' logged out, released {}",
+                        lease.username, lease.remote_ip
+                    ),
+                );
+            }
+        },
+    )
+    .await
+}
+
 async fn handle_conn<S, B>(
     mut stream: S,
+    peer_addr: String,
     engine: Arc<Mutex<Engine<B>>>,
     auth: Arc<Mutex<AuthStore>>,
 ) -> io::Result<()>
@@ -743,6 +865,10 @@ where
         if expected_total.is_none()
             && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
         {
+            if raw.starts_with(b"SSTP_DUPLEX_POST ") {
+                let trailing = raw[hdr_end + 4..].to_vec();
+                return handle_sstp_connection(stream, &trailing, peer_addr, engine).await;
+            }
             let head = String::from_utf8_lossy(&raw[..hdr_end]);
             let clen = head
                 .lines()
@@ -791,17 +917,18 @@ pub async fn serve_async<B: SystemBackend + 'static>(
         if acceptor.is_some() { "HTTPS" } else { "HTTP" }
     );
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        let peer_ip = peer.ip().to_string();
         let engine = Arc::clone(&engine);
         let auth = Arc::clone(&auth);
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
             if let Some(acc) = acceptor {
                 if let Ok(tls_stream) = acc.accept(stream).await {
-                    let _ = handle_conn(tls_stream, engine, auth).await;
+                    let _ = handle_conn(tls_stream, peer_ip, engine, auth).await;
                 }
             } else {
-                let _ = handle_conn(stream, engine, auth).await;
+                let _ = handle_conn(stream, peer_ip, engine, auth).await;
             }
         });
     }

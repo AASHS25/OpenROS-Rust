@@ -192,7 +192,8 @@ fi
 # Bundle strongSwan swanctl, charon daemon & plugins, pppd, and mkfs.ext4
 if [ -x /usr/sbin/swanctl ]; then
     log "Bundling strongSwan swanctl + charon daemon into SquashFS rootfs..."
-    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/etc/swanctl/conf.d" "$ROOTFS_DIR/usr/lib/ipsec/plugins" "$ROOTFS_DIR/etc/strongswan.d"
+    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/usr/lib/ipsec/plugins" "$ROOTFS_DIR/etc/strongswan.d" \
+        "$ROOTFS_DIR/etc/swanctl"/{conf.d,x509,x509ca,x509ocsp,x509aa,x509ac,x509crl,pubkey,private,rsa,ecdsa,pkcs8,pkcs12}
     bundle_bin_with_libs /usr/sbin/swanctl "$ROOTFS_DIR/usr/sbin/swanctl"
     if [ -f /lib/x86_64-linux-gnu/libgcc_s.so.1 ]; then
         mkdir -p "$ROOTFS_DIR/lib/x86_64-linux-gnu"
@@ -262,17 +263,70 @@ elif [ -x /sbin/bridge ]; then
 fi
 if [ -x /usr/sbin/pppd ]; then
     log "Bundling pppd + rp-pppoe plugin into SquashFS rootfs..."
-    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/etc/ppp/peers"
+    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/etc/ppp/peers" "$ROOTFS_DIR/etc/xl2tpd" "$ROOTFS_DIR/var/run/xl2tpd"
     bundle_bin_with_libs /usr/sbin/pppd "$ROOTFS_DIR/usr/sbin/pppd"
     if [ -d /usr/lib/pppd ]; then
         mkdir -p "$ROOTFS_DIR/usr/lib"
         cp -a /usr/lib/pppd "$ROOTFS_DIR/usr/lib/pppd"
     fi
+    cat > "$ROOTFS_DIR/etc/ppp/ip-up" <<'EOF'
+#!/bin/sh
+# pppd ip-up hook: interface=$1 tty=$2 speed=$3 local=$4 remote=$5 ipparam=$6
+IFACE="$1"
+LOCAL="$4"
+REMOTE="$5"
+SVC="${6:-ppp}"
+USER="${PEERNAME:-$IFACE}"
+NOW="$(date +%s 2>/dev/null || echo 0)"
+mkdir -p /run/openros-ppp-sessions
+cat > "/run/openros-ppp-sessions/${IFACE}.env" <<EOV
+ID=*PPP_${IFACE}
+NAME=${USER}
+SERVICE=${SVC}
+LOCAL=${LOCAL}
+REMOTE=${REMOTE}
+IFACE=${IFACE}
+STARTED=${NOW}
+EOV
+EOF
+    cat > "$ROOTFS_DIR/etc/ppp/ip-down" <<'EOF'
+#!/bin/sh
+rm -f "/run/openros-ppp-sessions/${1}.env"
+EOF
+    chmod +x "$ROOTFS_DIR/etc/ppp/ip-up" "$ROOTFS_DIR/etc/ppp/ip-down"
+fi
+if [ -x /usr/sbin/pptpd ]; then
+    log "Bundling pptpd + pptpctrl (PPTP VPN server) into SquashFS rootfs..."
+    mkdir -p "$ROOTFS_DIR/usr/sbin"
+    bundle_bin_with_libs /usr/sbin/pptpd "$ROOTFS_DIR/usr/sbin/pptpd"
+    [ -x /usr/sbin/pptpctrl ] && bundle_bin_with_libs /usr/sbin/pptpctrl "$ROOTFS_DIR/usr/sbin/pptpctrl"
+fi
+if [ -x /usr/sbin/xl2tpd ]; then
+    log "Bundling xl2tpd (L2TP VPN server) into SquashFS rootfs..."
+    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/etc/xl2tpd" "$ROOTFS_DIR/var/run/xl2tpd"
+    bundle_bin_with_libs /usr/sbin/xl2tpd "$ROOTFS_DIR/usr/sbin/xl2tpd"
+fi
+if [ -x /usr/sbin/openvpn ]; then
+    log "Bundling openvpn (OpenVPN server/client) into SquashFS rootfs..."
+    mkdir -p "$ROOTFS_DIR/usr/sbin"
+    bundle_bin_with_libs /usr/sbin/openvpn "$ROOTFS_DIR/usr/sbin/openvpn"
+fi
+if [ -x /usr/sbin/pppoe-server ]; then
+    log "Bundling rp-pppoe (pppoe-server + pppoe) into SquashFS rootfs..."
+    mkdir -p "$ROOTFS_DIR/usr/sbin"
+    bundle_bin_with_libs /usr/sbin/pppoe-server "$ROOTFS_DIR/usr/sbin/pppoe-server"
+    [ -x /usr/sbin/pppoe ] && bundle_bin_with_libs /usr/sbin/pppoe "$ROOTFS_DIR/usr/sbin/pppoe"
 fi
 if [ -x /usr/bin/openssl ]; then
-    log "Bundling openssl for X.509 /certificate PKI signing & export..."
+    log "Bundling openssl + OpenSSL 3 legacy provider (for pppd MS-CHAPv2/MPPE)..."
     mkdir -p "$ROOTFS_DIR/usr/bin" "$ROOTFS_DIR/etc/ssl" "$ROOTFS_DIR/usr/lib/ssl"
     bundle_bin_with_libs /usr/bin/openssl "$ROOTFS_DIR/usr/bin/openssl"
+    if [ -d /usr/lib/x86_64-linux-gnu/ossl-modules ]; then
+        mkdir -p "$ROOTFS_DIR/usr/lib/x86_64-linux-gnu/ossl-modules"
+        for m in /usr/lib/x86_64-linux-gnu/ossl-modules/*.so; do
+            [ -f "$m" ] && bundle_bin_with_libs "$m" "$ROOTFS_DIR$m"
+        done
+    fi
     if [ -f /etc/ssl/openssl.cnf ]; then
         cp -L /etc/ssl/openssl.cnf "$ROOTFS_DIR/etc/ssl/openssl.cnf"
         ln -sf /etc/ssl/openssl.cnf "$ROOTFS_DIR/usr/lib/ssl/openssl.cnf"
@@ -321,7 +375,11 @@ cat > "$ROOTFS_DIR/etc/nsswitch.conf" <<'EOF'
 passwd: files
 group: files
 hosts: files dns
+protocols: files
+services: files
 EOF
+[ -f /etc/protocols ] && cp -L /etc/protocols "$ROOTFS_DIR/etc/protocols"
+[ -f /etc/services ] && cp -L /etc/services "$ROOTFS_DIR/etc/services"
 
 cat > "$ROOTFS_DIR/bin/openrosd-ssh-shell" <<'EOF'
 #!/bin/sh

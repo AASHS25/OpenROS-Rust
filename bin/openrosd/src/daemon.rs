@@ -562,8 +562,12 @@ pub fn run_unified_daemon(
     engine: Engine<Box<dyn SystemBackend>>,
     socket_path: &Path,
 ) -> Result<(), String> {
-    // Apply firewall rules on daemon startup
-    let _ = openros_firewall::apply_nftables(&engine.backend().snapshot());
+    // Apply firewall rules and VPN/PPP services on daemon startup
+    {
+        let boot_snap = engine.backend().snapshot();
+        let _ = openros_firewall::apply_nftables(&boot_snap);
+        let _ = openros_engine::apply_vpn_and_ppp_from_snapshot(&boot_snap);
+    }
 
     let shared = Arc::new(SharedRuntime {
         engine: Arc::new(Mutex::new(engine)),
@@ -754,6 +758,68 @@ pub fn run_unified_daemon(
                 let bind: SocketAddr = "0.0.0.0:123".parse().unwrap();
                 if let Err(e) = openros_daemons::sntp::serve_ntp_udp(bind, ntp_on, None).await {
                     eprintln!("warning: ntp-server on {bind} unavailable: {e}");
+                }
+            });
+        }
+
+        // 7a-2b. Dedicated SSTP Server TLS listener when configured on a port != www-ssl
+        {
+            let eng = Arc::clone(&shared.engine);
+            let auth = Arc::clone(&shared.auth);
+            tokio::spawn(async move {
+                let mut active_port: Option<u16> = None;
+                let mut active_handle: Option<tokio::task::JoinHandle<()>> = None;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let (enabled, port, cert_name) = {
+                        let g = eng.lock().expect("engine mutex poisoned");
+                        let row = g
+                            .backend()
+                            .list_generic("interface/sstp-server/server")
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default();
+                        (
+                            row.get("enabled").map(String::as_str) == Some("yes"),
+                            row.get("port")
+                                .and_then(|s| s.parse::<u16>().ok())
+                                .unwrap_or(443),
+                            row.get("certificate")
+                                .cloned()
+                                .unwrap_or_else(|| "none".into()),
+                        )
+                    };
+                    let desired = if enabled && port != www_ssl_port {
+                        Some(port)
+                    } else {
+                        None
+                    };
+                    if desired != active_port {
+                        if let Some(h) = active_handle.take() {
+                            h.abort();
+                        }
+                        active_port = desired;
+                        if let Some(p) = desired {
+                            let (cpath, kpath) = openros_engine::resolve_vpn_cert_paths(&cert_name);
+                            if let Ok(tls_cfg) = openros_proto_rosapi::load_tls_config(
+                                Path::new(&cpath),
+                                Path::new(&kpath),
+                            ) {
+                                let e2 = Arc::clone(&eng);
+                                let a2 = Arc::clone(&auth);
+                                let addr = format!("0.0.0.0:{p}");
+                                active_handle = Some(tokio::spawn(async move {
+                                    let _ = openros_proto_rest::serve_async(
+                                        &addr,
+                                        e2,
+                                        a2,
+                                        Some(tls_cfg),
+                                    )
+                                    .await;
+                                }));
+                            }
+                        }
+                    }
                 }
             });
         }

@@ -60,7 +60,7 @@ pub fn deterministic_port_names(raw_ports: &[(String, String, u32)]) -> Vec<(Str
         .collect()
 }
 
-/// Expand a pool range string like `"192.168.88.100-192.168.88.199"` into `(start, end)`.
+/// Expand a pool range string like `"192.168.88.100-192.168.88.199"`, `"10.10.0.0/24"`, or `"10.10.0.5"` into `(start, end)`.
 pub fn parse_pool_range(range: &str) -> Result<(std::net::Ipv4Addr, std::net::Ipv4Addr), String> {
     let trimmed = range.trim();
     if let Some((start_s, end_s)) = trimmed.split_once('-') {
@@ -76,6 +76,29 @@ pub fn parse_pool_range(range: &str) -> Result<(std::net::Ipv4Addr, std::net::Ip
             return Err(format!("pool range '{trimmed}' ends before it starts"));
         }
         Ok((start, end))
+    } else if let Some((ip_s, pfx_s)) = trimmed.split_once('/') {
+        let ip: std::net::Ipv4Addr = ip_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid pool CIDR IP '{ip_s}'"))?;
+        let pfx: u32 = pfx_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid pool CIDR prefix '{pfx_s}'"))?;
+        if pfx > 32 {
+            return Err(format!("pool CIDR prefix '{pfx}' out of range"));
+        }
+        let mask = if pfx == 0 { 0u32 } else { !0u32 << (32 - pfx) };
+        let net = u32::from(ip) & mask;
+        let bcast = net | !mask;
+        if pfx >= 31 {
+            Ok((std::net::Ipv4Addr::from(net), std::net::Ipv4Addr::from(bcast)))
+        } else {
+            Ok((
+                std::net::Ipv4Addr::from(net + 1),
+                std::net::Ipv4Addr::from(bcast - 1),
+            ))
+        }
     } else {
         let ip: std::net::Ipv4Addr = trimmed
             .parse()
@@ -213,6 +236,8 @@ pub mod native {
     pub fn boot_init() -> Result<Vec<(String, String)>, String> {
         let sysctls = [
             ("/proc/sys/net/ipv4/conf/all/promote_secondaries", "1\n"),
+            ("/proc/sys/net/ipv4/conf/all/rp_filter", "0\n"),
+            ("/proc/sys/net/ipv4/conf/default/rp_filter", "0\n"),
             ("/proc/sys/net/ipv6/conf/all/keep_addr_on_down", "1\n"),
             ("/proc/sys/net/ipv4/ip_forward", "1\n"),
             ("/proc/sys/net/ipv6/conf/all/forwarding", "1\n"),
@@ -1328,6 +1353,11 @@ pub mod native {
             }
             let parent = self.resolve_interface_name(&interface)?;
             let parent_idx = self.find_ifindex(&parent)?;
+            // Ensure parent interface is UP so the VLAN interface immediately attains LOWER_UP
+            if !disabled {
+                let handle = self.handle.clone();
+                let _ = self.run_nl(async move { handle.link().set(parent_idx).up().execute().await });
+            }
             let handle = self.handle.clone();
             let vname = name.clone();
             self.run_nl(async move {
@@ -2217,6 +2247,17 @@ pub mod native {
         ) -> Result<String, String> {
             self.shadow.add_pool(name, ranges, next_pool, comment)
         }
+        fn set_pool(
+            &mut self,
+            id_or_name: &str,
+            name: Option<String>,
+            ranges: Option<String>,
+            next_pool: Option<String>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            self.shadow
+                .set_pool(id_or_name, name, ranges, next_pool, comment)
+        }
         fn remove_pool(&mut self, id_or_name: &str) -> Result<(), String> {
             self.shadow.remove_pool(id_or_name)
         }
@@ -2687,10 +2728,13 @@ pub mod native {
             let ip = Self::ip_bin();
             let vf = if br.vlan_filtering { "1" } else { "0" };
             let mcast = if br.igmp_snooping { "1" } else { "0" };
-            let stp = if br.protocol_mode.eq_ignore_ascii_case("none") {
-                "0"
-            } else {
+            // Only enable legacy Linux kernel 802.1D STP (15s+15s forwarding delay) when explicitly
+            // set to "stp"; for "none", "rstp", and "mstp", keep kernel stp_state=0 so ports enter
+            // FORWARDING immediately (matching OpenROS / userspace rstpd behavior).
+            let stp = if br.protocol_mode.eq_ignore_ascii_case("stp") {
                 "1"
+            } else {
+                "0"
             };
             Self::run_cmd_best_effort(
                 ip,
@@ -2711,6 +2755,9 @@ pub mod native {
                     stp,
                 ],
             );
+            if !br.disabled {
+                Self::run_cmd_best_effort(ip, &["link", "set", "dev", bridge_name, "up"]);
+            }
 
             let br_bin = Self::bridge_bin();
             if !Path::new(br_bin).exists() {

@@ -16,6 +16,8 @@ use openros_sys::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
+    pub id: u32,
+    pub epoch: u32,
     pub time: String,
     pub topics: String,
     pub message: String,
@@ -56,6 +58,8 @@ pub struct Engine<B: SystemBackend> {
     store: Option<ConfigStore>,
     history: ChangeHistory,
     logs: VecDeque<LogEntry>,
+    next_log_id: u32,
+    boot_epoch: u32,
     files_dir: PathBuf,
     revision: u64,
 }
@@ -82,6 +86,13 @@ fn utc_hms() -> String {
     )
 }
 
+fn now_epoch_u32() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+        .unwrap_or(1_700_000_000)
+}
+
 impl<B: SystemBackend> Engine<B> {
     pub fn new(backend: B) -> Self {
         let mut e = Self {
@@ -91,6 +102,8 @@ impl<B: SystemBackend> Engine<B> {
             store: None,
             history: ChangeHistory::default(),
             logs: VecDeque::with_capacity(512),
+            next_log_id: 1,
+            boot_epoch: now_epoch_u32(),
             files_dir: default_files_dir(),
             revision: 1,
         };
@@ -113,6 +126,8 @@ impl<B: SystemBackend> Engine<B> {
             store: Some(store),
             history: ChangeHistory::default(),
             logs: VecDeque::with_capacity(512),
+            next_log_id: 1,
+            boot_epoch: now_epoch_u32(),
             files_dir: default_files_dir(),
             revision: 1,
         };
@@ -136,6 +151,44 @@ impl<B: SystemBackend> Engine<B> {
         self.revision
     }
 
+    /// Structured log entries with stable monotonic IDs and UTC epoch timestamps (for WinBox 4 `[3,4]`).
+    pub fn log_entries_structured(&self) -> Vec<(u32, u32, String, String)> {
+        let mut out = Vec::new();
+        for entry in &self.logs {
+            out.push((
+                entry.id,
+                entry.epoch,
+                entry.topics.clone(),
+                entry.message.clone(),
+            ));
+        }
+        if self.backend.backend_name() != "mock"
+            && let Ok(raw) = std::fs::read_to_string("/run/openrosd.log")
+        {
+            let all_lines: Vec<(usize, &str)> = raw
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| !l.trim().is_empty())
+                .collect();
+            let skip = all_lines.len().saturating_sub(40);
+            for (line_no, line) in all_lines.into_iter().skip(skip) {
+                let msg = line.trim();
+                let topic = if msg.contains("winbox") {
+                    "winbox,info"
+                } else {
+                    "system,info"
+                };
+                out.push((
+                    100_001u32.saturating_add(line_no as u32),
+                    self.boot_epoch,
+                    topic.to_string(),
+                    msg.to_string(),
+                ));
+            }
+        }
+        out
+    }
+
     pub fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
@@ -145,7 +198,11 @@ impl<B: SystemBackend> Engine<B> {
         if self.logs.len() >= 500 {
             self.logs.pop_front();
         }
+        let id = self.next_log_id;
+        self.next_log_id = self.next_log_id.saturating_add(1).max(1);
         self.logs.push_back(LogEntry {
+            id,
+            epoch: now_epoch_u32(),
             time: utc_hms(),
             topics: topics.to_string(),
             message: msg_str.clone(),
@@ -389,8 +446,13 @@ impl<B: SystemBackend> Engine<B> {
                 let is_routing_related =
                     menu_path.starts_with("routing/") || menu_path.starts_with("mpls/");
                 let is_ipsec_related = menu_path.starts_with("ip/ipsec/");
-                let is_pppoe_related =
-                    menu_path == "interface/pppoe-client" || menu_path.starts_with("ppp/");
+                let is_pppoe_related = menu_path.starts_with("ppp/")
+                    || menu_path == "ip/pool"
+                    || menu_path.starts_with("interface/pppoe-")
+                    || menu_path.starts_with("interface/pptp-")
+                    || menu_path.starts_with("interface/l2tp-")
+                    || menu_path.starts_with("interface/sstp-")
+                    || menu_path.starts_with("interface/ovpn-");
 
                 // Enforce RouterOS 7.24.8 explicit refusal registry (zero silent ignores)
                 if matches!(v.as_str(), "add" | "set") {
@@ -497,7 +559,7 @@ impl<B: SystemBackend> Engine<B> {
                     if is_live_backend
                         && is_pppoe_related
                         && let Err(ppp_err) =
-                            apply_pppoe_from_tables(&self.backend.snapshot().generic_tables)
+                            apply_vpn_and_ppp_from_snapshot(&self.backend.snapshot())
                     {
                         if let Some(snap) = before {
                             let _ = self.backend.restore(snap);
@@ -2376,6 +2438,48 @@ impl<B: SystemBackend> Engine<B> {
                             }
                         }
                     }
+                    if let Ok(raw) = std::fs::read_to_string("/run/openros-ipsec.log") {
+                        let tail: Vec<&str> = raw.lines().rev().take(30).collect();
+                        for line in tail.into_iter().rev() {
+                            let msg = line.trim();
+                            if !msg.is_empty() {
+                                lines.push(format!(" ipsec    {:<20} {}", "ipsec,info", msg));
+                                let mut row = BTreeMap::new();
+                                row.insert("time".into(), "ipsec".into());
+                                row.insert("topics".into(), "ipsec,info".into());
+                                row.insert("message".into(), msg.to_string());
+                                rows.push(row);
+                            }
+                        }
+                    }
+                    if let Ok(raw) = std::fs::read_to_string("/run/openros-syslog.log") {
+                        let tail: Vec<&str> = raw.lines().rev().take(30).collect();
+                        for line in tail.into_iter().rev() {
+                            let msg = line.trim();
+                            if !msg.is_empty()
+                                && (msg.contains("pppd")
+                                    || msg.contains("xl2tpd")
+                                    || msg.contains("pptpd")
+                                    || msg.contains("pptpctrl")
+                                    || msg.contains("pppoe")
+                                    || msg.contains("openvpn"))
+                            {
+                                let topic = if msg.contains("xl2tpd") {
+                                    "l2tp,info"
+                                } else if msg.contains("pptp") {
+                                    "pptp,info"
+                                } else {
+                                    "ppp,info"
+                                };
+                                lines.push(format!(" vpn      {:<20} {}", topic, msg));
+                                let mut row = BTreeMap::new();
+                                row.insert("time".into(), "vpn".into());
+                                row.insert("topics".into(), topic.into());
+                                row.insert("message".into(), msg.to_string());
+                                rows.push(row);
+                            }
+                        }
+                    }
                     if let Ok(out) = std::process::Command::new("dmesg").output() {
                         let raw = String::from_utf8_lossy(&out.stdout);
                         let tail: Vec<&str> = raw.lines().rev().take(15).collect();
@@ -3907,18 +4011,28 @@ impl<B: SystemBackend> Engine<B> {
             // ---- IP Pool, DHCP Client/Server/Network/Lease, DNS ----
             ("ip/pool", "print") => {
                 let pools = self.backend.list_pools();
+                let leases = self.backend.list_dhcp_leases();
+                let used_all = openros_sys::list_all_pool_used(&pools, &leases);
                 let mut rows = Vec::new();
-                let mut lines =
-                    vec![" #  NAME          RANGES                         COMMENT".to_string()];
+                let mut lines = vec![
+                    " #  NAME          RANGES                         NEXT-POOL    USED/TOTAL  COMMENT"
+                        .to_string(),
+                ];
                 for (i, p) in pools.iter().enumerate() {
+                    let st = openros_sys::compute_pool_stats(p, &used_all);
                     lines.push(format!(
-                        " {:<2} {:<13} {:<30} {}",
-                        i, p.name, p.ranges, p.comment
+                        " {:<2} {:<13} {:<30} {:<12} {}/{:<9} {}",
+                        i, p.name, p.ranges, p.next_pool, st.used, st.total, p.comment
                     ));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), p.id.clone());
                     row.insert("name".into(), p.name.clone());
                     row.insert("ranges".into(), p.ranges.clone());
+                    row.insert("next-pool".into(), p.next_pool.clone());
+                    row.insert("total".into(), st.total.to_string());
+                    row.insert("used".into(), st.used.to_string());
+                    row.insert("available".into(), st.available.to_string());
+                    row.insert("comment".into(), p.comment.clone());
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -3932,14 +4046,64 @@ impl<B: SystemBackend> Engine<B> {
                     .get("ranges")
                     .ok_or("missing parameter 'ranges'")?
                     .clone();
-                let next_pool = kv.get("next-pool").cloned().unwrap_or_default();
+                let next_pool = kv
+                    .get("next-pool")
+                    .cloned()
+                    .filter(|s| s != "none")
+                    .unwrap_or_default();
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self.backend.add_pool(name, ranges, next_pool, comment)?;
                 Ok(ret_output(id))
             }
+            ("ip/pool", "set") => {
+                let sel = sel_arg()?;
+                let name = kv.get("name").cloned();
+                let ranges = kv.get("ranges").cloned();
+                let next_pool = kv.get("next-pool").cloned();
+                let comment = kv.get("comment").cloned();
+                self.backend
+                    .set_pool(sel, name, ranges, next_pool, comment)?;
+                Ok(CommandOutput::empty())
+            }
+            ("ip/pool", "comment") => {
+                let sel = sel_arg()?;
+                let comment = kv
+                    .get("comment")
+                    .or_else(|| positional.get(1))
+                    .ok_or("missing parameter 'comment'")?
+                    .clone();
+                self.backend
+                    .set_pool(sel, None, None, None, Some(comment))?;
+                Ok(CommandOutput::empty())
+            }
             ("ip/pool", "remove") => {
                 self.backend.remove_pool(sel_arg()?)?;
                 Ok(CommandOutput::empty())
+            }
+            ("ip/pool/used", "print") => {
+                let pools = self.backend.list_pools();
+                let leases = self.backend.list_dhcp_leases();
+                let used = openros_sys::list_all_pool_used(&pools, &leases);
+                let mut rows = Vec::new();
+                let mut lines =
+                    vec![" #  POOL          ADDRESS          OWNER          INFO".to_string()];
+                for (i, u) in used.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<13} {:<16} {:<14} {}",
+                        i, u.pool, u.address, u.owner, u.info
+                    ));
+                    let mut row = BTreeMap::new();
+                    row.insert(".id".into(), u.id.clone());
+                    row.insert("pool".into(), u.pool.clone());
+                    row.insert("address".into(), u.address.clone());
+                    row.insert("owner".into(), u.owner.clone());
+                    row.insert("info".into(), u.info.clone());
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
             }
             ("ip/dhcp-client", "print") => {
                 let clients = self.backend.list_dhcp_clients();
@@ -4980,15 +5144,16 @@ impl<B: SystemBackend> Engine<B> {
             ("ppp/active", "print") => {
                 let rows = read_active_ppp_sessions();
                 let mut lines = vec![
-                    " #  NAME            SERVICE   INTERFACE  ADDRESS          UPTIME".to_string(),
+                    " #  NAME            SERVICE   CALLER-ID        ADDRESS          UPTIME"
+                        .to_string(),
                 ];
                 for (i, r) in rows.iter().enumerate() {
                     lines.push(format!(
-                        " {:<2} {:<15} {:<9} {:<10} {:<16} {}",
+                        " {:<2} {:<15} {:<9} {:<16} {:<16} {}",
                         i,
                         r.get("name").map(String::as_str).unwrap_or(""),
                         r.get("service").map(String::as_str).unwrap_or("pppoe"),
-                        r.get("interface").map(String::as_str).unwrap_or(""),
+                        r.get("caller-id").map(String::as_str).unwrap_or(""),
                         r.get("address").map(String::as_str).unwrap_or(""),
                         r.get("uptime").map(String::as_str).unwrap_or(""),
                     ));
@@ -4997,6 +5162,437 @@ impl<B: SystemBackend> Engine<B> {
                     text: format!("{}\n", lines.join("\n")),
                     rows,
                 })
+            }
+            ("ppp/active", "remove") => {
+                let sel = sel_arg()?;
+                disconnect_active_ppp_session(sel)?;
+                Ok(CommandOutput::empty())
+            }
+            ("ppp/profile", "print") => {
+                let rows = self.backend.list_generic("ppp/profile");
+                let mut lines = vec![
+                    "Flags: * - DEFAULT".to_string(),
+                    " #   NAME                LOCAL-ADDRESS    REMOTE-ADDRESS   DNS-SERVER      USE-ENCRYPTION".to_string(),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    let flag = if r.get("default").map(String::as_str) == Some("yes") {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    lines.push(format!(
+                        " {:<2} {} {:<19} {:<16} {:<16} {:<15} {}",
+                        i,
+                        flag,
+                        r.get("name").map(String::as_str).unwrap_or(""),
+                        r.get("local-address").map(String::as_str).unwrap_or(""),
+                        r.get("remote-address").map(String::as_str).unwrap_or(""),
+                        r.get("dns-server").map(String::as_str).unwrap_or(""),
+                        r.get("use-encryption")
+                            .map(String::as_str)
+                            .unwrap_or("default"),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("ppp/profile", "add") => {
+                let name = kv
+                    .get("name")
+                    .ok_or("missing parameter 'name'")?
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    return Err("profile name cannot be empty".into());
+                }
+                if self
+                    .backend
+                    .list_generic("ppp/profile")
+                    .iter()
+                    .any(|r| r.get("name").map(String::as_str) == Some(name.as_str()))
+                {
+                    return Err(format!("PPP profile '{name}' already exists"));
+                }
+                let pools = self.backend.list_pools();
+                for key in ["local-address", "remote-address"] {
+                    if let Some(val) = kv.get(key) {
+                        validate_ip_or_pool(val, &pools, key)?;
+                    }
+                }
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("default".into(), "no".into());
+                fields
+                    .entry("local-address".into())
+                    .or_insert_with(String::new);
+                fields
+                    .entry("remote-address".into())
+                    .or_insert_with(String::new);
+                fields
+                    .entry("dns-server".into())
+                    .or_insert_with(String::new);
+                fields
+                    .entry("change-tcp-mss".into())
+                    .or_insert_with(|| "default".into());
+                fields
+                    .entry("use-compression".into())
+                    .or_insert_with(|| "default".into());
+                fields
+                    .entry("use-encryption".into())
+                    .or_insert_with(|| "default".into());
+                fields
+                    .entry("use-mpls".into())
+                    .or_insert_with(|| "default".into());
+                fields
+                    .entry("use-ipv6".into())
+                    .or_insert_with(|| "yes".into());
+                fields
+                    .entry("only-one".into())
+                    .or_insert_with(|| "default".into());
+                let id = self.backend.add_generic("ppp/profile", fields)?;
+                Ok(ret_output(id))
+            }
+            ("ppp/profile", "set") => {
+                let rows = self.backend.list_generic("ppp/profile");
+                let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
+                let pools = self.backend.list_pools();
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                for key in ["local-address", "remote-address"] {
+                    if let Some(val) = updates.get(key).cloned() {
+                        if val.eq_ignore_ascii_case("none") {
+                            updates.insert(key.into(), String::new());
+                        } else {
+                            validate_ip_or_pool(&val, &pools, key)?;
+                        }
+                    }
+                }
+                for t in targets {
+                    self.backend.set_generic("ppp/profile", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("ppp/secret", "add") => {
+                let name = kv
+                    .get("name")
+                    .ok_or("missing parameter 'name'")?
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    return Err("secret name cannot be empty".into());
+                }
+                let service = kv
+                    .get("service")
+                    .cloned()
+                    .unwrap_or_else(|| "any".into());
+                if !matches!(
+                    service.as_str(),
+                    "any" | "async" | "l2tp" | "ovpn" | "pppoe" | "pptp" | "sstp"
+                ) {
+                    return Err(format!("invalid PPP service '{service}'"));
+                }
+                let profile = kv
+                    .get("profile")
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "default".into());
+                let profiles = self.backend.list_generic("ppp/profile");
+                if !profiles
+                    .iter()
+                    .any(|p| p.get("name").map(String::as_str) == Some(profile.as_str()))
+                {
+                    return Err(format!("PPP profile '{profile}' does not exist"));
+                }
+                let pools = self.backend.list_pools();
+                for key in ["local-address", "remote-address"] {
+                    if let Some(val) = kv.get(key) {
+                        validate_ip_or_pool(val, &pools, key)?;
+                    }
+                }
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("service".into(), service);
+                fields.insert("profile".into(), profile);
+                fields.entry("password".into()).or_insert_with(String::new);
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("ppp/secret", fields)?;
+                Ok(ret_output(id))
+            }
+            ("ppp/secret", "set") => {
+                let rows = self.backend.list_generic("ppp/secret");
+                let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
+                let pools = self.backend.list_pools();
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                if let Some(profile) = updates.get("profile")
+                    && !profile.is_empty()
+                {
+                    let profiles = self.backend.list_generic("ppp/profile");
+                    if !profiles
+                        .iter()
+                        .any(|p| p.get("name").map(String::as_str) == Some(profile.as_str()))
+                    {
+                        return Err(format!("PPP profile '{profile}' does not exist"));
+                    }
+                }
+                for key in ["local-address", "remote-address"] {
+                    if let Some(val) = updates.get(key).cloned() {
+                        if val.eq_ignore_ascii_case("none") {
+                            updates.insert(key.into(), String::new());
+                        } else {
+                            validate_ip_or_pool(&val, &pools, key)?;
+                        }
+                    }
+                }
+                for t in targets {
+                    self.backend.set_generic("ppp/secret", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            (
+                path @ ("ppp/aaa"
+                | "interface/pptp-server/server"
+                | "interface/l2tp-server/server"
+                | "interface/sstp-server/server"),
+                "print",
+            ) => {
+                let row = self
+                    .backend
+                    .list_generic(path)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let mut text = String::new();
+                for col in menu.columns {
+                    let v = row.get(*col).map(String::as_str).unwrap_or("");
+                    text.push_str(&format!("  {col}: {v}\n"));
+                }
+                Ok(CommandOutput {
+                    text,
+                    rows: vec![row],
+                })
+            }
+            (
+                path @ ("ppp/aaa"
+                | "interface/pptp-server/server"
+                | "interface/l2tp-server/server"
+                | "interface/sstp-server/server"),
+                "set",
+            ) => {
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                if let Some(dp) = updates.get("default-profile")
+                    && !dp.is_empty()
+                {
+                    let profiles = self.backend.list_generic("ppp/profile");
+                    if !profiles
+                        .iter()
+                        .any(|p| p.get("name").map(String::as_str) == Some(dp.as_str()))
+                    {
+                        return Err(format!("PPP profile '{dp}' does not exist"));
+                    }
+                }
+                for bkey in [
+                    "enabled",
+                    "use-radius",
+                    "accounting",
+                    "verify-client-certificate",
+                    "one-session-per-host",
+                    "allow-fast-path",
+                ] {
+                    if let Some(v) = updates.get(bkey).cloned()
+                        && let Some(b) = Value::parse_bool(&v)
+                    {
+                        updates.insert(bkey.into(), if b { "yes" } else { "no" }.into());
+                    }
+                }
+                if self.backend.list_generic(path).is_empty() {
+                    self.backend.add_generic(path, updates)?;
+                } else {
+                    self.backend.set_generic(path, "0", updates)?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/ovpn-server/server", "add") => {
+                let name = kv
+                    .get("name")
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let n = self.backend.list_generic("interface/ovpn-server/server").len() + 1;
+                        format!("ovpn-server{n}")
+                    });
+                let dp = kv
+                    .get("default-profile")
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "default".into());
+                let profiles = self.backend.list_generic("ppp/profile");
+                if !profiles
+                    .iter()
+                    .any(|p| p.get("name").map(String::as_str) == Some(dp.as_str()))
+                {
+                    return Err(format!("PPP profile '{dp}' does not exist"));
+                }
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.insert("default-profile".into(), dp);
+                fields.entry("port".into()).or_insert_with(|| "1194".into());
+                fields.entry("mode".into()).or_insert_with(|| "ip".into());
+                fields
+                    .entry("protocol".into())
+                    .or_insert_with(|| "tcp".into());
+                fields
+                    .entry("netmask".into())
+                    .or_insert_with(|| "24".into());
+                fields
+                    .entry("max-mtu".into())
+                    .or_insert_with(|| "1500".into());
+                fields
+                    .entry("keepalive-timeout".into())
+                    .or_insert_with(|| "60".into());
+                fields
+                    .entry("certificate".into())
+                    .or_insert_with(|| "none".into());
+                fields
+                    .entry("require-client-certificate".into())
+                    .or_insert_with(|| "no".into());
+                fields
+                    .entry("tls-version".into())
+                    .or_insert_with(|| "any".into());
+                fields.entry("auth".into()).or_insert_with(|| "sha256".into());
+                fields
+                    .entry("cipher".into())
+                    .or_insert_with(|| "aes256-gcm".into());
+                fields
+                    .entry("redirect-gateway".into())
+                    .or_insert_with(|| "disabled".into());
+                fields.entry("vrf".into()).or_insert_with(|| "main".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self
+                    .backend
+                    .add_generic("interface/ovpn-server/server", fields)?;
+                Ok(ret_output(id))
+            }
+            ("interface/ovpn-server/server", "set") => {
+                let rows = self.backend.list_generic("interface/ovpn-server/server");
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                if let Some(dp) = updates.get("default-profile")
+                    && !dp.is_empty()
+                {
+                    let profiles = self.backend.list_generic("ppp/profile");
+                    if !profiles
+                        .iter()
+                        .any(|p| p.get("name").map(String::as_str) == Some(dp.as_str()))
+                    {
+                        return Err(format!("PPP profile '{dp}' does not exist"));
+                    }
+                }
+                // Support RouterOS v6-style singleton `set enabled=yes` convenience when no selector given
+                if positional.is_empty() && !kv.contains_key("numbers") && rows.is_empty() {
+                    if let Some(en) = updates.remove("enabled")
+                        && let Some(b) = Value::parse_bool(&en)
+                    {
+                        updates.insert("disabled".into(), if b { "no" } else { "yes" }.into());
+                    }
+                    updates
+                        .entry("name".into())
+                        .or_insert_with(|| "ovpn-server1".into());
+                    updates
+                        .entry("port".into())
+                        .or_insert_with(|| "1194".into());
+                    updates
+                        .entry("mode".into())
+                        .or_insert_with(|| "ip".into());
+                    updates
+                        .entry("protocol".into())
+                        .or_insert_with(|| "tcp".into());
+                    updates
+                        .entry("netmask".into())
+                        .or_insert_with(|| "24".into());
+                    updates
+                        .entry("default-profile".into())
+                        .or_insert_with(|| "default".into());
+                    self.backend
+                        .add_generic("interface/ovpn-server/server", updates)?;
+                    return Ok(CommandOutput::empty());
+                }
+                let targets = if positional.is_empty() && !kv.contains_key("numbers") && rows.len() == 1 {
+                    vec!["0".to_string()]
+                } else {
+                    self.resolve_targets(&positional, &kv, &rows, false)?
+                };
+                if let Some(en) = updates.remove("enabled")
+                    && let Some(b) = Value::parse_bool(&en)
+                {
+                    updates.insert("disabled".into(), if b { "no" } else { "yes" }.into());
+                }
+                for t in targets {
+                    self.backend
+                        .set_generic("interface/ovpn-server/server", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/pppoe-server/server", "add") => {
+                let service_name = kv
+                    .get("service-name")
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let n = self.backend.list_generic("interface/pppoe-server/server").len() + 1;
+                        format!("service{n}")
+                    });
+                let interface = kv
+                    .get("interface")
+                    .ok_or("missing parameter 'interface'")?
+                    .clone();
+                let dp = kv
+                    .get("default-profile")
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "default".into());
+                let profiles = self.backend.list_generic("ppp/profile");
+                if !profiles
+                    .iter()
+                    .any(|p| p.get("name").map(String::as_str) == Some(dp.as_str()))
+                {
+                    return Err(format!("PPP profile '{dp}' does not exist"));
+                }
+                let mut fields = kv.clone();
+                fields.insert("service-name".into(), service_name.clone());
+                fields.insert("name".into(), service_name);
+                fields.insert("interface".into(), interface);
+                fields.insert("default-profile".into(), dp);
+                fields
+                    .entry("max-mtu".into())
+                    .or_insert_with(|| "1480".into());
+                fields
+                    .entry("max-mru".into())
+                    .or_insert_with(|| "1480".into());
+                fields
+                    .entry("keepalive-timeout".into())
+                    .or_insert_with(|| "10".into());
+                fields
+                    .entry("authentication".into())
+                    .or_insert_with(|| "pap,chap,mschap1,mschap2".into());
+                fields
+                    .entry("one-session-per-host".into())
+                    .or_insert_with(|| "no".into());
+                fields
+                    .entry("max-sessions".into())
+                    .or_insert_with(|| "0".into());
+                fields
+                    .entry("accept-empty-service".into())
+                    .or_insert_with(|| "no".into());
+                fields
+                    .entry("accept-untagged".into())
+                    .or_insert_with(|| "yes".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self
+                    .backend
+                    .add_generic("interface/pppoe-server/server", fields)?;
+                Ok(ret_output(id))
             }
             ("system/install", "print") => {
                 let persistent = std::fs::read_to_string("/run/openros-persistent")
@@ -6041,8 +6637,16 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ip/dhcp-server/network" => &["dns"],
         "interface/wireguard" => &["private-key"],
         "interface/wireguard/peers" => &["name", "endpoint-port", "persistent-keepalive"],
-        "interface/pppoe-client" => &["password"],
-        "ppp/secret" => &["password"],
+        "interface/pppoe-client" => &["password", "profile", "service-name", "max-mtu", "max-mru", "mrru", "keepalive-timeout", "allow", "dial-on-demand", "default-route-distance"],
+        "interface/pppoe-server/server" => &["service-name", "interface", "max-mtu", "max-mru", "mrru", "keepalive-timeout", "default-profile", "authentication", "one-session-per-host", "max-sessions", "accept-empty-service", "accept-untagged"],
+        "interface/pptp-server/server" => &["enabled", "max-mtu", "max-mru", "mrru", "keepalive-timeout", "default-profile", "authentication"],
+        "interface/l2tp-server/server" => &["enabled", "protocol", "max-mtu", "max-mru", "mrru", "keepalive-timeout", "default-profile", "authentication", "use-ipsec", "ipsec-secret", "caller-id-type", "one-session-per-host", "allow-fast-path", "max-sessions"],
+        "interface/sstp-server/server" => &["enabled", "port", "max-mtu", "max-mru", "mrru", "keepalive-timeout", "default-profile", "authentication", "certificate", "tls-version", "verify-client-certificate", "pfs", "ciphers"],
+        "interface/ovpn-server/server" => &["enabled", "name", "port", "mode", "protocol", "netmask", "mac-address", "max-mtu", "keepalive-timeout", "default-profile", "certificate", "require-client-certificate", "tls-version", "auth", "authentication", "cipher", "key-renegotiate-sec", "redirect-gateway", "push-routes", "vrf", "user-authentication-method"],
+        "interface/pptp-client" | "interface/l2tp-client" | "interface/sstp-client" | "interface/ovpn-client" => &["name", "connect-to", "port", "mode", "protocol", "user", "password", "profile", "use-ipsec", "ipsec-secret", "add-default-route", "use-peer-dns", "max-mtu", "max-mru", "keepalive-timeout", "allow", "cipher", "auth", "certificate"],
+        "ppp/secret" => &["password", "profile", "service", "caller-id", "local-address", "remote-address", "routes", "limit-bytes-in", "limit-bytes-out"],
+        "ppp/profile" => &["name", "local-address", "remote-address", "dns-server", "wins-server", "change-tcp-mss", "use-compression", "use-encryption", "use-mpls", "use-ipv6", "use-upnp", "only-one", "rate-limit", "session-timeout", "idle-timeout", "incoming-filter", "outgoing-filter", "address-list", "interface-list", "on-up", "on-down", "default"],
+        "ppp/aaa" => &["use-radius", "accounting", "interim-update"],
         "user" => &["password"],
         "queue/simple" => &["limit-at"],
         "queue/type" => &["cake-diffserv", "cake-flowmode", "cake-rtt"],
@@ -6853,15 +7457,320 @@ fn apply_swanctl_from_tables(
     Ok(conf)
 }
 
-fn apply_pppoe_from_tables(
-    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+pub const PPP_ACTIVE_STATE_PATH: &str = "/run/openros-ppp-active.json";
+pub const SSTP_CONFIG_STATE_PATH: &str = "/run/openros-sstp-server.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PppActiveSession {
+    pub id: String,
+    pub name: String,
+    pub service: String,
+    #[serde(default)]
+    pub caller_id: String,
+    #[serde(default)]
+    pub encoding: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub local_address: String,
+    #[serde(default)]
+    pub interface: String,
+    #[serde(default)]
+    pub pool: String,
+    #[serde(default)]
+    pub started_epoch: u64,
+    #[serde(default)]
+    pub session_id: u32,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub radius: bool,
+    #[serde(default)]
+    pub comment: String,
+}
+
+fn validate_ip_or_pool(
+    val: &str,
+    pools: &[openros_sys::IpPoolRecord],
+    field: &str,
 ) -> Result<(), String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(());
+    }
+    if trimmed.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+    if pools.iter().any(|p| p.name == trimmed) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid {field} '{trimmed}': expected IPv4 address or existing IP Pool name"
+    ))
+}
+
+/// Resolve a PPP profile's `(local_ip, remote_ranges, remote_pool_name, dns_servers, use_encryption)`
+/// from a `StateSnapshot`, expanding IP Pool names into concrete IPv4 ranges!
+pub fn resolve_ppp_profile_network(
+    snap: &openros_sys::StateSnapshot,
+    profile_name: &str,
+) -> (
+    std::net::Ipv4Addr,
+    Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
+    Option<String>,
+    Vec<std::net::Ipv4Addr>,
+    String,
+) {
+    let profiles = snap
+        .generic_tables
+        .get("ppp/profile")
+        .cloned()
+        .unwrap_or_default();
+    let prof = profiles
+        .iter()
+        .find(|p| p.get("name").map(String::as_str) == Some(profile_name))
+        .or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.get("name").map(String::as_str) == Some("default"))
+        });
+
+    let local_raw = prof
+        .and_then(|p| p.get("local-address"))
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let local_ip = if let Ok(ip) = local_raw.parse::<std::net::Ipv4Addr>() {
+        ip
+    } else if !local_raw.is_empty() {
+        openros_sys::expand_pool_ranges(&snap.pools, local_raw, true)
+            .first()
+            .map(|(_, s, _)| *s)
+            .unwrap_or_else(|| default_router_local_ip(snap))
+    } else {
+        default_router_local_ip(snap)
+    };
+
+    let remote_raw = prof
+        .and_then(|p| p.get("remote-address"))
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let (remote_ranges, remote_pool) = if let Ok(ip) = remote_raw.parse::<std::net::Ipv4Addr>() {
+        (vec![(ip, ip)], None)
+    } else if !remote_raw.is_empty() {
+        let expanded: Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> =
+            openros_sys::expand_pool_ranges(&snap.pools, remote_raw, true)
+                .into_iter()
+                .map(|(_, s, e)| (s, e))
+                .collect();
+        if expanded.is_empty() {
+            (Vec::new(), None)
+        } else {
+            (expanded, Some(remote_raw.to_string()))
+        }
+    } else {
+        (Vec::new(), None)
+    };
+
+    let mut dns = Vec::new();
+    if let Some(raw_dns) = prof.and_then(|p| p.get("dns-server")) {
+        for part in raw_dns.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(ip) = part.parse::<std::net::Ipv4Addr>() {
+                dns.push(ip);
+            }
+        }
+    }
+    if dns.is_empty() {
+        for s in &snap.dns.servers {
+            if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+                dns.push(ip);
+            }
+        }
+    }
+    let use_enc = prof
+        .and_then(|p| p.get("use-encryption"))
+        .cloned()
+        .unwrap_or_else(|| "default".into());
+
+    (local_ip, remote_ranges, remote_pool, dns, use_enc)
+}
+
+fn default_router_local_ip(snap: &openros_sys::StateSnapshot) -> std::net::Ipv4Addr {
+    for a in &snap.addresses {
+        if !a.disabled
+            && let Some((std::net::IpAddr::V4(ip), _)) =
+                openros_model::Value::parse_cidr(&a.address)
+            && !ip.is_loopback()
+        {
+            return ip;
+        }
+    }
+    std::net::Ipv4Addr::new(10, 255, 255, 1)
+}
+
+/// Allocate `(local_ip, remote_ip, pool_name, dns_servers)` for a connecting PPP/VPN user,
+/// honoring per-secret overrides, profile IP/Pool references, and `next-pool` chaining.
+pub fn allocate_ppp_session_ips(
+    snap: &openros_sys::StateSnapshot,
+    username: &str,
+    service: &str,
+    default_profile: &str,
+) -> Result<
+    (
+        std::net::Ipv4Addr,
+        std::net::Ipv4Addr,
+        Option<String>,
+        Vec<std::net::Ipv4Addr>,
+    ),
+    String,
+> {
+    let secrets = snap
+        .generic_tables
+        .get("ppp/secret")
+        .cloned()
+        .unwrap_or_default();
+    let secret = secrets.iter().find(|s| {
+        s.get("disabled").map(String::as_str) != Some("yes")
+            && s.get("name").map(String::as_str) == Some(username)
+            && matches!(
+                s.get("service").map(String::as_str).unwrap_or("any"),
+                "any" | ""
+            )
+            || (s.get("disabled").map(String::as_str) != Some("yes")
+                && s.get("name").map(String::as_str) == Some(username)
+                && s.get("service").map(String::as_str) == Some(service))
+    });
+    let prof_name = secret
+        .and_then(|s| s.get("profile"))
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_profile);
+
+    let (prof_local, _prof_ranges, prof_pool, dns, _enc) =
+        resolve_ppp_profile_network(snap, prof_name);
+
+    let local_ip = secret
+        .and_then(|s| s.get("local-address"))
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| raw.parse::<std::net::Ipv4Addr>().ok())
+        .unwrap_or(prof_local);
+
+    let owner = format!("{service}:{username}");
+    let sec_remote = secret
+        .and_then(|s| s.get("remote-address"))
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+
+    if let Ok(ip) = sec_remote.parse::<std::net::Ipv4Addr>() {
+        return Ok((local_ip, ip, None, dns));
+    }
+    if !sec_remote.is_empty() {
+        if let Some((pname, ip)) = openros_sys::allocate_from_pool(
+            &snap.pools,
+            &snap.dhcp_leases,
+            sec_remote,
+            &owner,
+            username,
+        ) {
+            return Ok((local_ip, ip, Some(pname), dns));
+        }
+        return Err(format!("IP pool '{sec_remote}' exhausted or not found"));
+    }
+    if let Some(pool_name) = prof_pool {
+        if let Some((pname, ip)) = openros_sys::allocate_from_pool(
+            &snap.pools,
+            &snap.dhcp_leases,
+            &pool_name,
+            &owner,
+            username,
+        ) {
+            return Ok((local_ip, ip, Some(pname), dns));
+        }
+        return Err(format!("IP pool '{pool_name}' exhausted"));
+    }
+    // Check if profile had a static remote IP
+    let profiles = snap
+        .generic_tables
+        .get("ppp/profile")
+        .cloned()
+        .unwrap_or_default();
+    if let Some(prof) = profiles
+        .iter()
+        .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+        && let Some(raw) = prof.get("remote-address")
+        && let Ok(ip) = raw.trim().parse::<std::net::Ipv4Addr>()
+    {
+        return Ok((local_ip, ip, None, dns));
+    }
+    Err(format!(
+        "no remote-address or IP pool configured on profile '{prof_name}' or secret '{username}'"
+    ))
+}
+
+fn spawn_reaped_daemon(bin: &std::path::Path, args: &[&str], pid_file: &str) {
+    if let Ok(mut child) = std::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        let _ = std::fs::write(pid_file, format!("{}\n", child.id()));
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+fn kill_pid_file(pid_file: &str) {
+    if let Ok(old_pid) = std::fs::read_to_string(pid_file) {
+        let p = old_pid.trim();
+        if !p.is_empty() {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", p])
+                .status();
+        }
+        let _ = std::fs::remove_file(pid_file);
+    }
+}
+
+fn format_pptpd_remote_ranges(ranges: &[(std::net::Ipv4Addr, std::net::Ipv4Addr)]) -> String {
+    let mut parts = Vec::new();
+    for &(s, e) in ranges {
+        let so = s.octets();
+        let eo = e.octets();
+        if so[0] == eo[0] && so[1] == eo[1] && so[2] == eo[2] {
+            parts.push(format!("{}.{}.{}.{}-{}", so[0], so[1], so[2], so[3], eo[3]));
+        } else {
+            parts.push(format!("{s}-{e}"));
+        }
+    }
+    parts.join(",")
+}
+
+/// Apply all PPP & VPN server/client configurations from the current router snapshot:
+/// - Shared `/etc/ppp/chap-secrets` & `/etc/ppp/pap-secrets`
+/// - PPTP Server (`pptpd`, TCP 1723) with IP Pool ranges
+/// - L2TP Server (`xl2tpd`, UDP 1701 + optional strongSwan IPsec PSK) with IP Pool ranges
+/// - PPPoE Server (`pppoe-server`) & PPPoE Client (`pppd`) with IP Pool ranges
+/// - OpenVPN Servers (`openvpn`, TCP/UDP 1194+) with IP Pool ranges & secret auth
+/// - SSTP Server config (`/run/openros-sstp-server.json`, served by native Rust `openros-daemons::sstp`)
+pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
+    let tables = &snap.generic_tables;
     let clients = tables
         .get("interface/pppoe-client")
         .cloned()
         .unwrap_or_default();
     let secrets = tables.get("ppp/secret").cloned().unwrap_or_default();
 
+    let _ = std::fs::create_dir_all("/etc/ppp/peers");
+    let _ = std::fs::create_dir_all("/etc/xl2tpd");
+    let _ = std::fs::create_dir_all("/var/run/xl2tpd");
+
+    // 1. Write shared chap-secrets & pap-secrets for pppd (PPTP/L2TP/PPPoE/SSTP)
     let mut chap = String::from("# Generated by OpenROS-Rust\n");
     for c in &clients {
         let name = c.get("name").map(String::as_str).unwrap_or("pppoe-out1");
@@ -6883,53 +7792,517 @@ fn apply_pppoe_from_tables(
             peer_cfg.push_str("usepeerdns\n");
         }
         let _ = std::fs::write(format!("/run/openros-pppoe-{name}.peer"), &peer_cfg);
-        let ppp_peers_dir = std::path::Path::new("/etc/ppp/peers");
-        if ppp_peers_dir.exists() {
-            let _ = std::fs::write(ppp_peers_dir.join(format!("openros-{name}")), &peer_cfg);
+        if std::path::Path::new("/etc/ppp/peers").exists() {
+            let _ = std::fs::write(format!("/etc/ppp/peers/openros-{name}"), &peer_cfg);
         }
     }
     for s in &secrets {
         if s.get("disabled").map(String::as_str) == Some("yes") {
             continue;
         }
-        if let Some(u) = s.get("name") {
+        if let Some(u) = s.get("name")
+            && !u.is_empty()
+        {
             let p = s.get("password").map(String::as_str).unwrap_or("");
-            let ip = s.get("remote-address").map(String::as_str).unwrap_or("*");
-            chap.push_str(&format!("\"{u}\" * \"{p}\" {ip}\n"));
+            let remote_raw = s
+                .get("remote-address")
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
+            // Only write concrete IPv4 into chap-secrets; pool names use '*' so concentrator/hook assigns from pool!
+            let ip_col = if remote_raw.parse::<std::net::Ipv4Addr>().is_ok() {
+                remote_raw
+            } else {
+                "*"
+            };
+            chap.push_str(&format!("\"{u}\" * \"{p}\" {ip_col}\n"));
         }
     }
     let _ = std::fs::write("/run/openros-chap-secrets", &chap);
     if std::path::Path::new("/etc/ppp").exists() {
         let _ = std::fs::write("/etc/ppp/chap-secrets", &chap);
+        let _ = std::fs::write("/etc/ppp/pap-secrets", &chap);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                "/etc/ppp/chap-secrets",
+                std::fs::Permissions::from_mode(0o600),
+            );
+            let _ = std::fs::set_permissions(
+                "/etc/ppp/pap-secrets",
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
     }
-    // Live spawn/stop pppd daemons for configured PPPoE clients
+
+    // 2. PPPoE Clients (pppd)
     let pppd_bin = std::path::Path::new("/usr/sbin/pppd");
     if pppd_bin.exists() {
         for c in &clients {
             let name = c.get("name").map(String::as_str).unwrap_or("pppoe-out1");
             let disabled = c.get("disabled").map(String::as_str) == Some("yes");
             let pid_file = format!("/run/openros-pppoe-{name}.pid");
-            if let Ok(old_pid) = std::fs::read_to_string(&pid_file) {
-                let p = old_pid.trim();
-                if !p.is_empty() {
-                    let _ = std::process::Command::new("kill").args(["-TERM", p]).status();
-                }
-                let _ = std::fs::remove_file(&pid_file);
-            }
+            kill_pid_file(&pid_file);
             if !disabled {
-                if let Ok(child) = std::process::Command::new(pppd_bin)
-                    .args(["call", &format!("openros-{name}"), "nodetach"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    let _ = std::fs::write(&pid_file, format!("{}\n", child.id()));
-                }
+                let peer = format!("openros-{name}");
+                spawn_reaped_daemon(pppd_bin, &["call", &peer, "nodetach"], &pid_file);
             }
         }
     }
+
+    // 3. PPTP Server (pptpd, TCP 1723 + GRE)
+    let pptp_pid = "/run/openros-pptpd.pid";
+    kill_pid_file(pptp_pid);
+    if let Some(pptp) = tables
+        .get("interface/pptp-server/server")
+        .and_then(|v| v.first())
+    {
+        let enabled = pptp.get("enabled").map(String::as_str) == Some("yes");
+        let def_prof = pptp
+            .get("default-profile")
+            .map(String::as_str)
+            .unwrap_or("default-encryption");
+        let (mut local_ip, remote_ranges, _pool, dns, use_enc) =
+            resolve_ppp_profile_network(snap, def_prof);
+        let prof_has_local = tables
+            .get("ppp/profile")
+            .and_then(|v| v.iter().find(|p| p.get("name").map(String::as_str) == Some(def_prof)))
+            .and_then(|p| p.get("local-address"))
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !prof_has_local {
+            for s in &secrets {
+                if s.get("disabled").map(String::as_str) != Some("yes")
+                    && let Some(la) = s.get("local-address")
+                    && let Ok(ip) = la.trim().parse::<std::net::Ipv4Addr>()
+                {
+                    local_ip = ip;
+                    break;
+                }
+            }
+        }
+        let mtu = pptp.get("max-mtu").map(String::as_str).unwrap_or("1450");
+        let mru = pptp.get("max-mru").map(String::as_str).unwrap_or("1450");
+        let auth_methods = pptp
+            .get("authentication")
+            .map(String::as_str)
+            .unwrap_or("mschap1,mschap2");
+        let pptpd_conf = if remote_ranges.is_empty() {
+            // No pool on default-profile: delegate IP assignment to pppd (uses /ppp/secret static IP)
+            "# Generated by OpenROS-Rust\noption /etc/ppp/options.pptpd\ndelegate\n".to_string()
+        } else {
+            let clamped: Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> = remote_ranges
+                .iter()
+                .map(|&(s, e)| {
+                    let mut su = u32::from(s);
+                    let mut eu = u32::from(e);
+                    if (su & 0xFF) == 0 && su < eu {
+                        su += 1;
+                    }
+                    if su == u32::from(local_ip) && su < eu {
+                        su += 1;
+                    }
+                    if (eu & 0xFF) == 255 && eu > su {
+                        eu -= 1;
+                    }
+                    (std::net::Ipv4Addr::from(su), std::net::Ipv4Addr::from(eu))
+                })
+                .collect();
+            let remote_spec = format_pptpd_remote_ranges(&clamped);
+            format!(
+                "# Generated by OpenROS-Rust\noption /etc/ppp/options.pptpd\nlocalip {local_ip}\nremoteip {remote_spec}\n"
+            )
+        };
+        let _ = std::fs::write("/etc/pptpd.conf", &pptpd_conf);
+        let allow_pap = auth_methods.split(',').any(|m| m.trim() == "pap");
+        let allow_chap = auth_methods.split(',').any(|m| m.trim() == "chap");
+        let allow_mschap1 = auth_methods.split(',').any(|m| m.trim() == "mschap1");
+        let allow_mschap2 = auth_methods.split(',').any(|m| m.trim() == "mschap2");
+        let mut opts = format!(
+            "# Generated by OpenROS-Rust\nname openros-pptp\nmtu {mtu}\nmru {mru}\nauth\nrefuse-eap\nhide-password\nnoipdefault\nnodefaultroute\nproxyarp\nlock\nnobsdcomp\nnovj\nnovjccomp\nnologfd\nipparam pptp\n"
+        );
+        if remote_ranges.is_empty() {
+            opts.push_str(&format!("{local_ip}:\n"));
+        }
+        if !allow_pap {
+            opts.push_str("refuse-pap\n");
+        }
+        if !allow_chap {
+            opts.push_str("refuse-chap\n");
+        }
+        if !allow_mschap1 {
+            opts.push_str("refuse-mschap\n");
+        }
+        if !allow_mschap2 {
+            opts.push_str("refuse-mschap-v2\n");
+        }
+        if use_enc == "required" || use_enc == "yes" {
+            opts.push_str("require-mppe-128\n");
+        }
+        for d in dns.iter().take(2) {
+            opts.push_str(&format!("ms-dns {d}\n"));
+        }
+        let _ = std::fs::write("/etc/ppp/options.pptpd", &opts);
+        if enabled {
+            let pptpd_bin = std::path::Path::new("/usr/sbin/pptpd");
+            if pptpd_bin.exists() {
+                spawn_reaped_daemon(
+                    pptpd_bin,
+                    &["-f", "-c", "/etc/pptpd.conf", "-p", pptp_pid],
+                    pptp_pid,
+                );
+            }
+        }
+    }
+
+    // 4. L2TP Server (xl2tpd, UDP 1701 + optional strongSwan IPsec PSK)
+    let l2tp_pid = "/run/openros-xl2tpd.pid";
+    kill_pid_file(l2tp_pid);
+    if let Some(l2tp) = tables
+        .get("interface/l2tp-server/server")
+        .and_then(|v| v.first())
+    {
+        let enabled = l2tp.get("enabled").map(String::as_str) == Some("yes");
+        let def_prof = l2tp
+            .get("default-profile")
+            .map(String::as_str)
+            .unwrap_or("default-encryption");
+        let (mut local_ip, remote_ranges, _pool, dns, _use_enc) =
+            resolve_ppp_profile_network(snap, def_prof);
+        // If default-profile has no explicit local-address, fall back to a secret's local-address if set
+        let prof_has_local = tables
+            .get("ppp/profile")
+            .and_then(|v| v.iter().find(|p| p.get("name").map(String::as_str) == Some(def_prof)))
+            .and_then(|p| p.get("local-address"))
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !prof_has_local {
+            for s in &secrets {
+                if s.get("disabled").map(String::as_str) != Some("yes")
+                    && let Some(la) = s.get("local-address")
+                    && let Ok(ip) = la.trim().parse::<std::net::Ipv4Addr>()
+                {
+                    local_ip = ip;
+                    break;
+                }
+            }
+        }
+        let mtu = l2tp.get("max-mtu").map(String::as_str).unwrap_or("1450");
+        let mru = l2tp.get("max-mru").map(String::as_str).unwrap_or("1450");
+        let keepalive = l2tp
+            .get("keepalive-timeout")
+            .map(String::as_str)
+            .unwrap_or("30");
+        let auth_methods = l2tp
+            .get("authentication")
+            .map(String::as_str)
+            .unwrap_or("pap,chap,mschap1,mschap2");
+        let one_per_host = l2tp.get("one-session-per-host").map(String::as_str) == Some("yes");
+
+        let mut xl2tpd_conf = String::from("[global]\nport = 1701\naccess control = no\n\n[lns default]\n");
+        if let Some(&(s, e)) = remote_ranges.first() {
+            // Clamp host range to avoid .0 network, .255 broadcast, and local_ip collision
+            let mut su = u32::from(s);
+            let mut eu = u32::from(e);
+            if (su & 0xFF) == 0 && su < eu {
+                su += 1;
+            }
+            if su == u32::from(local_ip) && su < eu {
+                su += 1;
+            }
+            if (eu & 0xFF) == 255 && eu > su {
+                eu -= 1;
+            }
+            let cs = std::net::Ipv4Addr::from(su);
+            let ce = std::net::Ipv4Addr::from(eu);
+            xl2tpd_conf.push_str(&format!(
+                "assign ip = yes\nip range = {cs}-{ce}\nlocal ip = {local_ip}\n"
+            ));
+        } else {
+            // No pool on default-profile: let pppd assign per-secret static remote-address from chap-secrets
+            xl2tpd_conf.push_str(&format!("assign ip = no\nlocal ip = {local_ip}\n"));
+        }
+        if one_per_host {
+            xl2tpd_conf.push_str("exclusive = yes\n");
+        }
+        xl2tpd_conf.push_str(
+            "require authentication = yes\nname = openros-l2tp\npppoptfile = /etc/ppp/options.xl2tpd\nlength bit = yes\n",
+        );
+        let _ = std::fs::write("/etc/xl2tpd/xl2tpd.conf", &xl2tpd_conf);
+
+        let allow_pap = auth_methods.split(',').any(|m| m.trim() == "pap");
+        let allow_chap = auth_methods.split(',').any(|m| m.trim() == "chap");
+        let allow_mschap1 = auth_methods.split(',').any(|m| m.trim() == "mschap1");
+        let allow_mschap2 = auth_methods.split(',').any(|m| m.trim() == "mschap2");
+        let mut opts = format!(
+            "# Generated by OpenROS-Rust\nname openros-l2tp\nmtu {mtu}\nmru {mru}\nauth\nrefuse-eap\nhide-password\nnoipdefault\nnodefaultroute\nproxyarp\nlock\nlcp-echo-interval {keepalive}\nlcp-echo-failure 3\nconnect-delay 5000\nipparam l2tp\n"
+        );
+        if remote_ranges.is_empty() {
+            opts.push_str(&format!("{local_ip}:\n"));
+        }
+        if !allow_pap {
+            opts.push_str("refuse-pap\n");
+        }
+        if !allow_chap {
+            opts.push_str("refuse-chap\n");
+        }
+        if !allow_mschap1 {
+            opts.push_str("refuse-mschap\n");
+        }
+        if !allow_mschap2 {
+            opts.push_str("refuse-mschap-v2\n");
+        }
+        for d in dns.iter().take(2) {
+            opts.push_str(&format!("ms-dns {d}\n"));
+        }
+        let _ = std::fs::write("/etc/ppp/options.xl2tpd", &opts);
+
+        // Optional strongSwan L2TP/IPsec PSK transport profile (numeric proto 17 = UDP)
+        let use_ipsec = l2tp.get("use-ipsec").map(String::as_str).unwrap_or("no");
+        let psk = l2tp.get("ipsec-secret").map(String::as_str).unwrap_or("");
+        let l2tp_swan = std::path::Path::new("/etc/swanctl/conf.d/openros-l2tp.conf");
+        if enabled && use_ipsec != "no" && !psk.is_empty() {
+            let swan_cfg = format!(
+                "connections {{\n  openros-l2tp {{\n    version = 1\n    encap = yes\n    unique = never\n    dpd_delay = 30s\n    rekey_time = 0s\n    proposals = aes256-sha256-modp2048,aes256-sha1-modp2048,aes128-sha256-modp2048,aes128-sha1-modp2048,aes256-sha256-modp1024,aes256-sha1-modp1024,aes128-sha1-modp1024,aes256-sha256-ecp256,aes256-sha1-ecp256,aes128-sha1-ecp256,aes256-sha256-modp1536,aes256-sha1-modp1536,default\n    local {{ auth = psk }}\n    remote {{ auth = psk }}\n    children {{\n      l2tp {{\n        mode = transport\n        local_ts = dynamic[17/1701]\n        remote_ts = dynamic[17/any]\n        esp_proposals = aes256-sha256,aes256-sha1,aes128-sha256,aes128-sha1\n        start_action = none\n        dpd_action = clear\n      }}\n    }}\n  }}\n}}\nsecrets {{\n  ike-l2tp {{\n    secret = \"{}\"\n  }}\n}}\n",
+                psk.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            let _ = std::fs::write(l2tp_swan, swan_cfg);
+            if std::path::Path::new("/usr/sbin/swanctl").exists() {
+                let _ = std::process::Command::new("/usr/sbin/swanctl")
+                    .args(["--load-all"])
+                    .status();
+            }
+        } else if l2tp_swan.exists() {
+            let _ = std::fs::remove_file(l2tp_swan);
+            if std::path::Path::new("/usr/sbin/swanctl").exists() {
+                let _ = std::process::Command::new("/usr/sbin/swanctl")
+                    .args(["--load-all"])
+                    .status();
+            }
+        }
+
+        if enabled {
+            let xl2tpd_bin = std::path::Path::new("/usr/sbin/xl2tpd");
+            if xl2tpd_bin.exists() {
+                spawn_reaped_daemon(
+                    xl2tpd_bin,
+                    &["-D", "-c", "/etc/xl2tpd/xl2tpd.conf", "-p", l2tp_pid],
+                    l2tp_pid,
+                );
+            }
+        }
+    }
+
+    // 5. PPPoE Servers (pppoe-server)
+    if let Ok(rd) = std::fs::read_dir("/run") {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if fname.starts_with("openros-pppoesrv-") && fname.ends_with(".pid") {
+                kill_pid_file(&format!("/run/{fname}"));
+            }
+        }
+    }
+    let pppoe_srv_bin = std::path::Path::new("/usr/sbin/pppoe-server");
+    for (idx, srv) in tables
+        .get("interface/pppoe-server/server")
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        if srv.get("disabled").map(String::as_str) == Some("yes") {
+            continue;
+        }
+        let iface = srv.get("interface").map(String::as_str).unwrap_or("ether1");
+        let svc = srv
+            .get("service-name")
+            .map(String::as_str)
+            .unwrap_or("service1");
+        let def_prof = srv
+            .get("default-profile")
+            .map(String::as_str)
+            .unwrap_or("default");
+        let (local_ip, remote_ranges, _pool, dns, _enc) =
+            resolve_ppp_profile_network(snap, def_prof);
+        let mtu = srv.get("max-mtu").map(String::as_str).unwrap_or("1480");
+        let mru = srv.get("max-mru").map(String::as_str).unwrap_or("1480");
+        let opt_path = format!("/run/openros-pppoesrv-{idx}.options");
+        let mut opts = format!(
+            "require-chap\nrequire-mschap-v2\nmtu {mtu}\nmru {mru}\nlcp-echo-interval 10\nlcp-echo-failure 3\nipparam pppoe\n"
+        );
+        for d in dns.iter().take(2) {
+            opts.push_str(&format!("ms-dns {d}\n"));
+        }
+        let _ = std::fs::write(&opt_path, &opts);
+        let (start_ip, count) = if let Some(&(s, e)) = remote_ranges.first() {
+            let cnt = (u32::from(e).saturating_sub(u32::from(s)) + 1).min(254);
+            (s.to_string(), cnt.to_string())
+        } else {
+            ("10.255.252.10".to_string(), "64".to_string())
+        };
+        if pppoe_srv_bin.exists() {
+            let lip = local_ip.to_string();
+            let pid_path = format!("/run/openros-pppoesrv-{idx}.pid");
+            spawn_reaped_daemon(
+                pppoe_srv_bin,
+                &[
+                    "-F",
+                    "-I",
+                    iface,
+                    "-S",
+                    svc,
+                    "-L",
+                    &lip,
+                    "-R",
+                    &start_ip,
+                    "-N",
+                    &count,
+                    "-O",
+                    &opt_path,
+                ],
+                &pid_path,
+            );
+        }
+    }
+
+    // 6. OpenVPN Servers (openvpn)
+    if let Ok(rd) = std::fs::read_dir("/run") {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if fname.starts_with("openros-ovpnsrv-") && fname.ends_with(".pid") {
+                kill_pid_file(&format!("/run/{fname}"));
+            }
+        }
+    }
+    let ovpn_bin = std::path::Path::new("/usr/sbin/openvpn");
+    // Auth helper script for OpenVPN username/password verification against /ppp/secret
+    let mut ovpn_users = String::new();
+    for s in &secrets {
+        if s.get("disabled").map(String::as_str) == Some("yes") {
+            continue;
+        }
+        let svc = s.get("service").map(String::as_str).unwrap_or("any");
+        if svc == "any" || svc == "ovpn" {
+            let u = s.get("name").map(String::as_str).unwrap_or("");
+            let p = s.get("password").map(String::as_str).unwrap_or("");
+            if !u.is_empty() {
+                ovpn_users.push_str(&format!("{u}:{p}\n"));
+            }
+        }
+    }
+    let _ = std::fs::write("/run/openros-ovpn-users.txt", &ovpn_users);
+    let auth_script = "/run/openros-ovpn-auth.sh";
+    let _ = std::fs::write(
+        auth_script,
+        "#!/bin/sh\nU=$(sed -n '1p' \"$1\")\nP=$(sed -n '2p' \"$1\")\ngrep -Fxq \"$U:$P\" /run/openros-ovpn-users.txt\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(auth_script, std::fs::Permissions::from_mode(0o755));
+    }
+
+    for (idx, srv) in tables
+        .get("interface/ovpn-server/server")
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        if srv.get("disabled").map(String::as_str) == Some("yes") {
+            continue;
+        }
+        let port = srv.get("port").map(String::as_str).unwrap_or("1194");
+        let proto = match srv.get("protocol").map(String::as_str).unwrap_or("tcp") {
+            "udp" => "udp",
+            _ => "tcp-server",
+        };
+        let dev = if srv.get("mode").map(String::as_str) == Some("ethernet") {
+            "tap"
+        } else {
+            "tun"
+        };
+        let def_prof = srv
+            .get("default-profile")
+            .map(String::as_str)
+            .unwrap_or("default");
+        let (local_ip, remote_ranges, _pool, dns, _enc) =
+            resolve_ppp_profile_network(snap, def_prof);
+        let cert_name = srv.get("certificate").map(String::as_str).unwrap_or("none");
+        let (cert_path, key_path) = resolve_vpn_cert_paths(cert_name);
+        let netmask_bits: u32 = srv
+            .get("netmask")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(24)
+            .min(30);
+        let mask_u32 = if netmask_bits == 0 {
+            0u32
+        } else {
+            !0u32 << (32 - netmask_bits)
+        };
+        let mask_ip = std::net::Ipv4Addr::from(mask_u32);
+        let mut cfg = format!(
+            "# Generated by OpenROS-Rust\nport {port}\nproto {proto}\ndev {dev}\ntopology subnet\nca {cert_path}\ncert {cert_path}\nkey {key_path}\ndh none\nkeepalive 10 60\nscript-security 3\nauth-user-pass-verify {auth_script} via-file\nusername-as-common-name\nverify-client-cert none\nstatus /run/openros-ovpnsrv-{idx}.status 5\n"
+        );
+        if let Some(&(s, e)) = remote_ranges.first() {
+            let server_ip = if (u32::from(local_ip) & mask_u32) == (u32::from(s) & mask_u32) {
+                local_ip
+            } else {
+                std::net::Ipv4Addr::from((u32::from(s) & mask_u32) + 1)
+            };
+            cfg.push_str(&format!(
+                "mode server\ntls-server\nifconfig {server_ip} {mask_ip}\nifconfig-pool {s} {e} {mask_ip}\n"
+            ));
+        } else {
+            cfg.push_str(&format!("server 10.255.251.0 {mask_ip}\n"));
+        }
+        for d in dns.iter().take(2) {
+            cfg.push_str(&format!("push \"dhcp-option DNS {d}\"\n"));
+        }
+        let cfg_path = format!("/run/openros-ovpnsrv-{idx}.conf");
+        let _ = std::fs::write(&cfg_path, &cfg);
+        if ovpn_bin.exists() && std::path::Path::new(&cert_path).exists() {
+            let pid_path = format!("/run/openros-ovpnsrv-{idx}.pid");
+            spawn_reaped_daemon(ovpn_bin, &["--config", &cfg_path], &pid_path);
+        }
+    }
+
+    // 7. SSTP Server state snapshot (read live by native Rust `openros-daemons::sstp`)
+    if let Some(sstp) = tables
+        .get("interface/sstp-server/server")
+        .and_then(|v| v.first())
+    {
+        if let Ok(json) = serde_json::to_string_pretty(sstp) {
+            let _ = std::fs::write(SSTP_CONFIG_STATE_PATH, json);
+        }
+    }
+
     Ok(())
+}
+
+pub fn resolve_vpn_cert_paths(cert_name: &str) -> (String, String) {
+    if !cert_name.is_empty() && cert_name != "none" {
+        for base in ["/rw/etc/openros/certs", "/etc/openros/certs"] {
+            let c = format!("{base}/{cert_name}.crt");
+            let k = format!("{base}/{cert_name}.key");
+            if std::path::Path::new(&c).exists() && std::path::Path::new(&k).exists() {
+                return (c, k);
+            }
+        }
+    }
+    for (c, k) in [
+        ("/rw/etc/openros/webfig.crt", "/rw/etc/openros/webfig.key"),
+        ("/etc/openros/webfig.crt", "/etc/openros/webfig.key"),
+    ] {
+        if std::path::Path::new(c).exists() && std::path::Path::new(k).exists() {
+            return (c.into(), k.into());
+        }
+    }
+    (
+        "/etc/openros/webfig.crt".into(),
+        "/etc/openros/webfig.key".into(),
+    )
 }
 
 fn read_iface_runtime_stats(iface: &str) -> (u64, u64, String) {
@@ -7141,23 +8514,146 @@ fn read_xfrm_installed_sa() -> Vec<BTreeMap<String, String>> {
     rows
 }
 
-fn read_active_ppp_sessions() -> Vec<BTreeMap<String, String>> {
+pub fn read_active_ppp_sessions() -> Vec<BTreeMap<String, String>> {
     let mut rows = Vec::new();
+    let mut seen_ifaces = std::collections::BTreeSet::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    if let Ok(raw) = std::fs::read_to_string(PPP_ACTIVE_STATE_PATH)
+        && let Ok(sessions) = serde_json::from_str::<Vec<PppActiveSession>>(&raw)
+    {
+        for s in sessions {
+            if !s.interface.is_empty() {
+                seen_ifaces.insert(s.interface.clone());
+            }
+            let up_secs = now.saturating_sub(s.started_epoch);
+            let mut row = BTreeMap::new();
+            row.insert(".id".into(), s.id);
+            row.insert("name".into(), s.name);
+            row.insert("service".into(), s.service);
+            row.insert("caller-id".into(), s.caller_id);
+            row.insert("encoding".into(), s.encoding);
+            row.insert("address".into(), s.address);
+            row.insert("interface".into(), s.interface);
+            row.insert("uptime".into(), format!("{up_secs}s"));
+            row.insert("uptime-secs".into(), up_secs.to_string());
+            row.insert("session-id".into(), s.session_id.to_string());
+            row.insert("pid".into(), s.pid.to_string());
+            row.insert("radius".into(), if s.radius { "yes" } else { "no" }.into());
+            row.insert("comment".into(), s.comment);
+            rows.push(row);
+        }
+    }
+
+    if let Ok(rd) = std::fs::read_dir("/run/openros-ppp-sessions") {
+        for ent in rd.flatten() {
+            if let Ok(raw) = std::fs::read_to_string(ent.path()) {
+                let mut kv = BTreeMap::new();
+                for line in raw.lines() {
+                    if let Some((k, v)) = line.split_once('=') {
+                        kv.insert(k.trim().to_string(), v.trim().to_string());
+                    }
+                }
+                let iface = kv.get("IFACE").cloned().unwrap_or_default();
+                if !iface.is_empty() && seen_ifaces.insert(iface.clone()) {
+                    let started: u64 = kv
+                        .get("STARTED")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(now);
+                    let up_secs = now.saturating_sub(started);
+                    let mut row = BTreeMap::new();
+                    row.insert(
+                        ".id".into(),
+                        kv.get("ID")
+                            .cloned()
+                            .unwrap_or_else(|| format!("*PPP_{iface}")),
+                    );
+                    row.insert(
+                        "name".into(),
+                        kv.get("NAME").cloned().unwrap_or_else(|| iface.clone()),
+                    );
+                    row.insert(
+                        "service".into(),
+                        kv.get("SERVICE").cloned().unwrap_or_else(|| "ppp".into()),
+                    );
+                    row.insert("caller-id".into(), String::new());
+                    row.insert("encoding".into(), String::new());
+                    row.insert("address".into(), kv.get("REMOTE").cloned().unwrap_or_default());
+                    row.insert("interface".into(), iface);
+                    row.insert("uptime".into(), format!("{up_secs}s"));
+                    row.insert("uptime-secs".into(), up_secs.to_string());
+                    rows.push(row);
+                }
+            }
+        }
+    }
+
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with("ppp") {
+            if name.starts_with("ppp") && !seen_ifaces.contains(&name) {
                 let mut row = BTreeMap::new();
+                row.insert(".id".into(), format!("*ACT_{name}"));
                 row.insert("name".into(), name.clone());
                 row.insert("service".into(), "pppoe".into());
+                row.insert("caller-id".into(), String::new());
+                row.insert("encoding".into(), String::new());
                 row.insert("interface".into(), name);
                 row.insert("address".into(), "dynamic".into());
-                row.insert("uptime".into(), "active".into());
+                row.insert("uptime".into(), "0s".into());
+                row.insert("uptime-secs".into(), "0".into());
                 rows.push(row);
             }
         }
     }
     rows
+}
+
+pub fn register_active_ppp_session(sess: PppActiveSession) {
+    let mut sessions: Vec<PppActiveSession> = std::fs::read_to_string(PPP_ACTIVE_STATE_PATH)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    sessions.retain(|s| s.id != sess.id);
+    sessions.push(sess);
+    if let Ok(json) = serde_json::to_string_pretty(&sessions) {
+        let _ = std::fs::write(PPP_ACTIVE_STATE_PATH, json);
+    }
+}
+
+pub fn disconnect_active_ppp_session(selector: &str) -> Result<(), String> {
+    let mut sessions: Vec<PppActiveSession> = std::fs::read_to_string(PPP_ACTIVE_STATE_PATH)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let idx = if let Ok(n) = selector.parse::<usize>()
+        && n < sessions.len()
+    {
+        Some(n)
+    } else {
+        sessions
+            .iter()
+            .position(|s| s.id == selector || s.name == selector || s.interface == selector)
+    };
+    let Some(i) = idx else {
+        return Err(format!("active PPP session '{selector}' not found"));
+    };
+    let removed = sessions.remove(i);
+    if removed.pid > 1 {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &removed.pid.to_string()])
+            .status();
+    }
+    if !removed.address.is_empty() {
+        openros_sys::release_pool_allocation(Some(&removed.address), None, None);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&sessions) {
+        let _ = std::fs::write(PPP_ACTIVE_STATE_PATH, json);
+    }
+    Ok(())
 }
 
 fn apply_policy_routing_from_tables(
