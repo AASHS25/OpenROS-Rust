@@ -628,6 +628,9 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         if to == [40] {
             cmds.push((123, true)); // Send Email
         }
+        if to == [97, 1] {
+            cmds.push((1, false)); // Traffic Flow Status poll
+        }
         if to == [119, 1] {
             cmds.push((1, true)); // Traffic Gen Start
             cmds.push((2, true)); // Traffic Gen Stop

@@ -84,6 +84,7 @@ struct SharedRuntime {
     dhcp_state: Arc<Mutex<DhcpServerState>>,
     dhcpv6_state: Arc<Mutex<Dhcpv6ServerState>>,
     snmp_state: Arc<Mutex<openros_daemons::snmp::SnmpState>>,
+    traffic_flow_config: Arc<Mutex<openros_daemons::traffic_flow::TrafficFlowConfig>>,
     ntp_server_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -455,6 +456,99 @@ fn sync_runtime_services(rt: &SharedRuntime) {
             .store(ntp_srv_on, std::sync::atomic::Ordering::Relaxed);
     }
 
+    // 3c2. Sync live Traffic Flow (NetFlow v5 / v9 / IPFIX) exporter config & targets
+    {
+        let tf_row = snap
+            .generic_tables
+            .get("ip/traffic-flow")
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default();
+        let enabled = tf_row.get("enabled").map(String::as_str) == Some("yes");
+        let interfaces: Vec<String> = tf_row
+            .get("interfaces")
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| vec!["all".into()]);
+        let cache_entries = tf_row
+            .get("cache-entries")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(65536);
+        let active_timeout_secs = tf_row
+            .get("active-flow-timeout")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1800);
+        let inactive_timeout_secs = tf_row
+            .get("inactive-flow-timeout")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(15);
+
+        let targets: Vec<openros_daemons::traffic_flow::TrafficFlowTarget> = snap
+            .generic_tables
+            .get("ip/traffic-flow/target")
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|r| {
+                        let dst: IpAddr = r.get("dst-address")?.parse().ok()?;
+                        let src = r.get("src-address").and_then(|s| s.parse::<IpAddr>().ok());
+                        let port = r.get("port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(2055);
+                        let version = r.get("version").and_then(|s| s.parse::<u8>().ok()).unwrap_or(9);
+                        let template_refresh = r
+                            .get("v9-template-refresh")
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(20);
+                        let template_timeout = r
+                            .get("v9-template-timeout")
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(1800);
+                        let disabled = r.get("disabled").map(String::as_str) == Some("yes");
+                        Some(openros_daemons::traffic_flow::TrafficFlowTarget {
+                            src_address: src,
+                            dst_address: dst,
+                            port,
+                            version,
+                            template_refresh,
+                            template_timeout,
+                            disabled,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut iface_subnets = Vec::new();
+        for addr in &snap.addresses {
+            if addr.disabled {
+                continue;
+            }
+            if let Some((IpAddr::V4(ip), pfx)) = openros_model::Value::parse_cidr(&addr.address)
+                && let Some(pos) = snap.interfaces.iter().position(|i| i.name == addr.interface)
+            {
+                let mask_u32 = u32::from(prefix_to_mask(pfx));
+                iface_subnets.push((u32::from(ip) & mask_u32, mask_u32, (pos + 1) as u16));
+            }
+        }
+
+        let mut cfg = rt
+            .traffic_flow_config
+            .lock()
+            .expect("traffic_flow mutex poisoned");
+        *cfg = openros_daemons::traffic_flow::TrafficFlowConfig {
+            enabled,
+            interfaces,
+            cache_entries,
+            active_timeout_secs,
+            inactive_timeout_secs,
+            targets,
+            iface_subnets,
+        };
+    }
+
     // 3d. Sync /user/ssh-keys -> /root/.ssh/authorized_keys
     if let Some(keys) = snap.generic_tables.get("user/ssh-keys")
         && !keys.is_empty()
@@ -658,6 +752,9 @@ pub fn run_unified_daemon(
         dhcp_state: Arc::new(Mutex::new(DhcpServerState::default())),
         dhcpv6_state: Arc::new(Mutex::new(Dhcpv6ServerState::with_default_duid())),
         snmp_state: Arc::new(Mutex::new(openros_daemons::snmp::SnmpState::default())),
+        traffic_flow_config: Arc::new(Mutex::new(
+            openros_daemons::traffic_flow::TrafficFlowConfig::default(),
+        )),
         ntp_server_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
@@ -752,6 +849,14 @@ pub fn run_unified_daemon(
                 if let Err(e) = openros_proto_rosapi::serve_async(&addr, eng, auth, None).await {
                     eprintln!("warning: failed to bind rosapi on {addr}: {e}");
                 }
+            });
+        }
+
+        // 4b. Traffic Flow (NetFlow v5 / v9 / IPFIX) exporter daemon
+        {
+            let tf_cfg = Arc::clone(&shared.traffic_flow_config);
+            tokio::spawn(async move {
+                openros_daemons::traffic_flow::run_traffic_flow_loop(tf_cfg).await;
             });
         }
 

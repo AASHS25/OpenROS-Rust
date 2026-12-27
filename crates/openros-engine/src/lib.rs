@@ -6521,7 +6521,7 @@ impl<B: SystemBackend> Engine<B> {
                         let _ = std::process::Command::new("umount").arg(d).status();
                     }
 
-                    // 1. Partition MBR: p1 = 128 MiB FAT32 bootable ESP (offset 2048 for GRUB gap), p2 = rest ext4
+                    // 1. Partition MBR: p1 = 256 MiB (or 128 MiB on tiny disks) FAT32 bootable ESP, p2 = rest ext4
                     let mut child = std::process::Command::new("/sbin/sfdisk")
                         .args(["--wipe", "always", "--force", &disk])
                         .stdin(std::process::Stdio::piped())
@@ -6531,8 +6531,14 @@ impl<B: SystemBackend> Engine<B> {
                         .map_err(|e| format!("failed to run sfdisk: {e}"))?;
                     if let Some(mut stdin) = child.stdin.take() {
                         use std::io::Write;
-                        let script =
-                            "label: dos\nstart=2048, size=262144, type=c, bootable\ntype=83\n";
+                        let p1_sectors = if disk_bytes >= 384 * 1024 * 1024 {
+                            524_288u64 // 256 MiB
+                        } else {
+                            262_144u64 // 128 MiB
+                        };
+                        let script = format!(
+                            "label: dos\nstart=2048, size={p1_sectors}, type=c, bootable\ntype=83\n"
+                        );
                         let _ = stdin.write_all(script.as_bytes());
                     }
                     let sf_out = child

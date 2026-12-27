@@ -24,6 +24,7 @@ pub mod snmp;
 pub mod sntp;
 pub mod sstp;
 pub mod torch;
+pub mod traffic_flow;
 pub mod vrrp;
 
 #[cfg(test)]

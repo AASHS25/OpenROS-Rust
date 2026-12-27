@@ -12670,7 +12670,27 @@ pub(crate) fn handle_traffic_flow_settings<B: SystemBackend>(
 ) -> M2Message {
     const TABLE: &str = "ip/traffic-flow";
     match cmd {
-        STD_ITEM_GET | STD_GET => {
+        1 | STD_GET | STD_POLL => {
+            // Live Status tab ([97, 1] type:"status"): Finished Flows, Active Flows, Unmanaged Pkts/Bytes
+            let st = openros_daemons::traffic_flow::TrafficFlowStats::read_status_file();
+            let mut rep = base_reply(msg);
+            rep.add_u32(0x01, st.finished_flows.min(u32::MAX as u64) as u32);
+            rep.add_u32(0x02, st.active_flows.min(u32::MAX as u64) as u32);
+            rep.add_u32(0x03, st.unmanaged_packets.min(u32::MAX as u64) as u32);
+            rep.add_u32(0x04, st.unmanaged_bytes.min(u32::MAX as u64) as u32);
+            rep
+        }
+        STD_LIST => {
+            let st = openros_daemons::traffic_flow::TrafficFlowStats::read_status_file();
+            let mut obj = M2Message::new();
+            obj.add_u32(STD_ID, 1);
+            obj.add_u32(0x01, st.finished_flows.min(u32::MAX as u64) as u32);
+            obj.add_u32(0x02, st.active_flows.min(u32::MAX as u64) as u32);
+            obj.add_u32(0x03, st.unmanaged_packets.min(u32::MAX as u64) as u32);
+            obj.add_u32(0x04, st.unmanaged_bytes.min(u32::MAX as u64) as u32);
+            list_reply(msg, vec![obj])
+        }
+        STD_ITEM_GET => {
             let (row, ifaces) = {
                 let g = engine.lock().expect("engine mutex poisoned");
                 (

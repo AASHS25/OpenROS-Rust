@@ -1,6 +1,7 @@
 #!/bin/sh
 # Minimal BusyBox initramfs init for OpenROS-Rust (Linux 7.3 LTS).
-# - Locates boot medium (CD/USB/installed FAT32 partition p1) & persistent ext4 volume OPENROS-DATA (p2)
+# - Locates boot medium (prefers installed writable disk partition p1 over CD-ROM unless liveiso=1)
+# - Mounts persistent ext4 volume OPENROS-DATA (p2) on /mnt/rw
 # - Applies atomic in-place system/package upgrades (.orospkg or raw system.sqfs) & downgrades before mount
 # - Rolls back automatically to system.sqfs.bak if a newly upgraded rootfs fails to mount
 # - Stacks enabled modular extra packages (/rw/packages/*.sqfs) via OverlayFS multi-lowerdir
@@ -11,14 +12,16 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mkdir -p /mnt/iso /mnt/ro /mnt/rw /mnt/overlay /mnt/newroot /mnt/pkgs /run /tmp
 mount -t tmpfs -o mode=0755 tmpfs /run
-mount -t tmpfs -o size=96M tmpfs /tmp
+mount -t tmpfs -o size=64M tmpfs /tmp
 
 ROOTFILE="system.sqfs"
 DEBUG_SHELL=""
+FORCE_LIVEISO=""
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
         rootfile=*) ROOTFILE="${arg#rootfile=}" ;;
         debug=initramfs) DEBUG_SHELL=1 ;;
+        liveiso=1) FORCE_LIVEISO=1 ;;
     esac
 done
 
@@ -27,11 +30,20 @@ if [ -n "$DEBUG_SHELL" ]; then
     exec /bin/sh
 fi
 
-# 1. Locate boot medium containing /boot/$ROOTFILE (retry briefly for slow CD/USB/disk probes)
+# 1. Locate boot medium containing /boot/$ROOTFILE.
+#    Prefer writable installed disk partitions over read-only CD-ROM so routers that
+#    have already been installed via '/system install' boot & upgrade from disk even if
+#    the installation ISO is still attached to the VM.
+if [ -n "$FORCE_LIVEISO" ]; then
+    BOOT_CANDIDATES="/dev/sr0 /dev/cdrom /dev/vda1 /dev/sda1 /dev/nvme0n1p1 /dev/vdb1 /dev/sdb1 /dev/vda /dev/sda /dev/vdb /dev/sdb"
+else
+    BOOT_CANDIDATES="/dev/vda1 /dev/sda1 /dev/nvme0n1p1 /dev/vdb1 /dev/sdb1 /dev/sr0 /dev/cdrom /dev/vda /dev/sda /dev/vdb /dev/sdb"
+fi
+
 FOUND_ISO=0
 BOOT_DEV=""
 for attempt in 1 2 3 4 5; do
-    for dev in /dev/sr0 /dev/cdrom /dev/vda1 /dev/sda1 /dev/nvme0n1p1 /dev/vdb1 /dev/sdb1 /dev/vda /dev/sda /dev/vdb /dev/sdb; do
+    for dev in $BOOT_CANDIDATES; do
         [ -b "$dev" ] || continue
         if mount -o ro "$dev" /mnt/iso 2>/dev/null; then
             if [ -f "/mnt/iso/boot/$ROOTFILE" ]; then
@@ -69,15 +81,51 @@ is_writable_boot_dev() {
     esac
 }
 
+remount_boot_rw() {
+    mount -o remount,rw /mnt/iso 2>/dev/null && return 0
+    umount /mnt/iso 2>/dev/null || return 1
+    mount -o rw "$BOOT_DEV" /mnt/iso 2>/dev/null
+}
+
+remount_boot_ro() {
+    sync
+    mount -o remount,ro /mnt/iso 2>/dev/null && return 0
+    umount /mnt/iso 2>/dev/null || true
+    mount -o ro "$BOOT_DEV" /mnt/iso 2>/dev/null || true
+}
+
+log_upgrade() {
+    echo "OpenROS-Rust: $1"
+    [ -n "$DATA_DEV" ] && echo "$1" > /mnt/rw/upgrade/last-status.txt
+}
+
+# Space-efficient atomic file swap on FAT32 boot partition:
+# - Skips writing if SHA256 matches existing file (e.g., identical kernel vmlinuz)
+# - Uses O(1) rename to .bak first so peak free space needed is 2x instead of 3x
+# - Restores .bak automatically if cp fails (e.g. disk full)
 apply_system_file() {
     src="$1"
     dst_name="$2"
     dst="/mnt/iso/boot/$dst_name"
     [ -f "$src" ] || return 0
     if [ -f "$dst" ]; then
-        cp "$dst" "${dst}.bak" 2>/dev/null || true
+        h_src="$(sha256sum "$src" 2>/dev/null | awk '{print $1}')"
+        h_dst="$(sha256sum "$dst" 2>/dev/null | awk '{print $1}')"
+        if [ -n "$h_src" ] && [ "$h_src" = "$h_dst" ]; then
+            return 0
+        fi
+        rm -f "${dst}.new" "${dst}.bak"
+        mv "$dst" "${dst}.bak" || return 1
+    else
+        rm -f "${dst}.new"
     fi
-    cp "$src" "${dst}.new" && sync && mv "${dst}.new" "$dst" && sync
+    if cp "$src" "$dst" && sync; then
+        return 0
+    fi
+    rm -f "$dst"
+    [ -f "${dst}.bak" ] && mv "${dst}.bak" "$dst" || true
+    sync
+    return 1
 }
 
 # 3. Apply scheduled extra package operations, downgrades, and staged/drop-in .orospkg updates
@@ -94,7 +142,7 @@ if [ -n "$DATA_DEV" ]; then
             uninstall)
                 rm -f "/mnt/rw/packages/${PNAME}.sqfs" "/mnt/rw/packages/${PNAME}.meta" \
                       "/mnt/rw/packages/${PNAME}.disabled" "$sched"
-                echo "Removed extra package ${PNAME}" > /mnt/rw/upgrade/last-status.txt
+                log_upgrade "Removed extra package ${PNAME}"
                 ;;
             disable)
                 touch "/mnt/rw/packages/${PNAME}.disabled"
@@ -112,8 +160,8 @@ if [ -n "$DATA_DEV" ]; then
     # 3b. Requested rollback / downgrade to previous system.sqfs.bak
     if [ -f /mnt/rw/upgrade/downgrade.flag ]; then
         if is_writable_boot_dev && [ -f "/mnt/iso/boot/${ROOTFILE}.bak" ]; then
-            echo "OpenROS-Rust: applying requested system downgrade..."
-            if mount -o remount,rw /mnt/iso 2>/dev/null; then
+            echo "OpenROS-Rust: applying requested system downgrade on $BOOT_DEV..."
+            if remount_boot_rw; then
                 mv "/mnt/iso/boot/${ROOTFILE}" "/mnt/iso/boot/${ROOTFILE}.prev" 2>/dev/null || true
                 mv "/mnt/iso/boot/${ROOTFILE}.bak" "/mnt/iso/boot/${ROOTFILE}"
                 mv "/mnt/iso/boot/${ROOTFILE}.prev" "/mnt/iso/boot/${ROOTFILE}.bak" 2>/dev/null || true
@@ -122,84 +170,97 @@ if [ -n "$DATA_DEV" ]; then
                     mv /mnt/iso/boot/vmlinuz.bak /mnt/iso/boot/vmlinuz
                     mv /mnt/iso/boot/vmlinuz.prev /mnt/iso/boot/vmlinuz.bak 2>/dev/null || true
                 fi
-                sync
-                mount -o remount,ro /mnt/iso 2>/dev/null || true
-                echo "Downgraded base system from backup" > /mnt/rw/upgrade/last-status.txt
+                remount_boot_ro
+                log_upgrade "Downgraded base system from backup"
+            else
+                log_upgrade "ERROR: could not remount $BOOT_DEV rw for downgrade"
             fi
         fi
         rm -f /mnt/rw/upgrade/downgrade.flag
     fi
 
     # 3c. Staged online upgrades (/mnt/rw/upgrade/*.orospkg) & offline drop-ins (/mnt/rw/files/*.orospkg)
+    #     Extract onto persistent ext4 (/mnt/rw/upgrade/.stage) so large core packages never exhaust tmpfs RAM.
+    STAGE_DIR="/mnt/rw/upgrade/.stage"
     for pkg in /mnt/rw/upgrade/*.orospkg /mnt/rw/files/*.orospkg; do
         [ -f "$pkg" ] || continue
-        echo "OpenROS-Rust: processing package $(basename "$pkg")..."
-        rm -rf /tmp/pkg-stage
-        mkdir -p /tmp/pkg-stage
-        if ! tar -xf "$pkg" -C /tmp/pkg-stage 2>/dev/null; then
-            echo "ERROR: corrupt package $(basename "$pkg")" > /mnt/rw/upgrade/last-status.txt
-            rm -rf /tmp/pkg-stage
+        PFILE="$(basename "$pkg")"
+        echo "OpenROS-Rust: processing package ${PFILE} (boot=${BOOT_DEV})..."
+        rm -rf "$STAGE_DIR"
+        mkdir -p "$STAGE_DIR"
+        if ! tar -xf "$pkg" -C "$STAGE_DIR" 2>/dev/null; then
+            log_upgrade "ERROR: corrupt package ${PFILE}"
+            rm -rf "$STAGE_DIR"
             continue
         fi
-        if [ -f /tmp/pkg-stage/SHA256SUMS ]; then
-            if ! (cd /tmp/pkg-stage && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
-                echo "ERROR: SHA256 verification failed for $(basename "$pkg")" > /mnt/rw/upgrade/last-status.txt
-                rm -rf /tmp/pkg-stage
+        if [ -f "$STAGE_DIR/SHA256SUMS" ]; then
+            if ! (cd "$STAGE_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+                log_upgrade "ERROR: SHA256 verification failed for ${PFILE}"
+                rm -rf "$STAGE_DIR"
                 continue
             fi
         fi
         KIND=""
         NAME=""
         VERSION=""
-        if [ -f /tmp/pkg-stage/manifest.env ]; then
-            . /tmp/pkg-stage/manifest.env
+        if [ -f "$STAGE_DIR/manifest.env" ]; then
+            . "$STAGE_DIR/manifest.env"
         fi
-        if [ "$KIND" = "system" ] && [ -f /tmp/pkg-stage/system.sqfs ]; then
-            if is_writable_boot_dev && mount -o remount,rw /mnt/iso 2>/dev/null; then
-                if apply_system_file /tmp/pkg-stage/system.sqfs "$ROOTFILE"; then
-                    [ -f /tmp/pkg-stage/vmlinuz ] && apply_system_file /tmp/pkg-stage/vmlinuz vmlinuz || true
-                    [ -f /tmp/pkg-stage/initramfs.cpio.xz ] && apply_system_file /tmp/pkg-stage/initramfs.cpio.xz initramfs.cpio.xz || true
-                    sync
-                    mount -o remount,ro /mnt/iso 2>/dev/null || true
+        if [ "$KIND" = "system" ] && [ -f "$STAGE_DIR/system.sqfs" ]; then
+            if ! is_writable_boot_dev; then
+                log_upgrade "ERROR: boot medium $BOOT_DEV is read-only (eject ISO or run /system install)"
+            elif remount_boot_rw; then
+                if apply_system_file "$STAGE_DIR/system.sqfs" "$ROOTFILE"; then
+                    [ -f "$STAGE_DIR/initramfs.cpio.xz" ] && apply_system_file "$STAGE_DIR/initramfs.cpio.xz" initramfs.cpio.xz || true
+                    [ -f "$STAGE_DIR/vmlinuz" ] && apply_system_file "$STAGE_DIR/vmlinuz" vmlinuz || true
+                    if [ -f "$STAGE_DIR/grub.cfg" ]; then
+                        mkdir -p /mnt/iso/boot/grub
+                        cp "$STAGE_DIR/grub.cfg" /mnt/iso/boot/grub/grub.cfg 2>/dev/null || true
+                    fi
+                    if [ -f "$STAGE_DIR/BOOTX64.EFI" ]; then
+                        mkdir -p /mnt/iso/EFI/BOOT
+                        cp "$STAGE_DIR/BOOTX64.EFI" /mnt/iso/EFI/BOOT/BOOTX64.EFI 2>/dev/null || true
+                    fi
+                    remount_boot_ro
                     rm -f "$pkg"
-                    echo "Upgraded base system to ${VERSION:-unknown}" > /mnt/rw/upgrade/last-status.txt
+                    log_upgrade "Upgraded base system to ${VERSION:-unknown} on ${BOOT_DEV}"
                 else
-                    mount -o remount,ro /mnt/iso 2>/dev/null || true
-                    echo "ERROR: failed writing upgraded system.sqfs" > /mnt/rw/upgrade/last-status.txt
+                    remount_boot_ro
+                    log_upgrade "ERROR: failed writing upgraded system.sqfs to ${BOOT_DEV} (check free space on boot partition)"
                 fi
             else
-                echo "ERROR: boot medium $BOOT_DEV is read-only (install to disk first)" > /mnt/rw/upgrade/last-status.txt
+                log_upgrade "ERROR: failed to remount ${BOOT_DEV} read-write"
             fi
         elif [ "$KIND" = "extra" ] && [ -n "$NAME" ]; then
             SQ_SRC=""
-            if [ -f "/tmp/pkg-stage/${NAME}.sqfs" ]; then
-                SQ_SRC="/tmp/pkg-stage/${NAME}.sqfs"
-            elif [ -f /tmp/pkg-stage/package.sqfs ]; then
-                SQ_SRC="/tmp/pkg-stage/package.sqfs"
+            if [ -f "$STAGE_DIR/${NAME}.sqfs" ]; then
+                SQ_SRC="$STAGE_DIR/${NAME}.sqfs"
+            elif [ -f "$STAGE_DIR/package.sqfs" ]; then
+                SQ_SRC="$STAGE_DIR/package.sqfs"
             fi
             if [ -n "$SQ_SRC" ]; then
                 cp "$SQ_SRC" "/mnt/rw/packages/${NAME}.sqfs.new" && sync && \
                     mv "/mnt/rw/packages/${NAME}.sqfs.new" "/mnt/rw/packages/${NAME}.sqfs"
-                [ -f /tmp/pkg-stage/manifest.env ] && cp /tmp/pkg-stage/manifest.env "/mnt/rw/packages/${NAME}.meta"
+                [ -f "$STAGE_DIR/manifest.env" ] && cp "$STAGE_DIR/manifest.env" "/mnt/rw/packages/${NAME}.meta"
                 rm -f "/mnt/rw/packages/${NAME}.disabled" "/mnt/rw/packages/${NAME}.schedule" "$pkg"
                 sync
-                echo "Installed extra package ${NAME} ${VERSION}" > /mnt/rw/upgrade/last-status.txt
+                log_upgrade "Installed extra package ${NAME} ${VERSION}"
             fi
         fi
-        rm -rf /tmp/pkg-stage
+        rm -rf "$STAGE_DIR"
     done
 
     # 3d. Raw system.sqfs drop-in convenience (/mnt/rw/files/system.sqfs)
     if [ -f /mnt/rw/files/system.sqfs ]; then
-        if is_writable_boot_dev && mount -o remount,rw /mnt/iso 2>/dev/null; then
-            echo "OpenROS-Rust: applying raw system.sqfs upgrade..."
+        if is_writable_boot_dev && remount_boot_rw; then
+            echo "OpenROS-Rust: applying raw system.sqfs upgrade on ${BOOT_DEV}..."
             if apply_system_file /mnt/rw/files/system.sqfs "$ROOTFILE"; then
-                sync
-                mount -o remount,ro /mnt/iso 2>/dev/null || true
+                remount_boot_ro
                 rm -f /mnt/rw/files/system.sqfs
-                echo "Upgraded base system from raw system.sqfs" > /mnt/rw/upgrade/last-status.txt
+                log_upgrade "Upgraded base system from raw system.sqfs"
             else
-                mount -o remount,ro /mnt/iso 2>/dev/null || true
+                remount_boot_ro
+                log_upgrade "ERROR: failed writing raw system.sqfs to ${BOOT_DEV}"
             fi
         fi
     fi
@@ -209,13 +270,12 @@ fi
 if ! mount -t squashfs -o ro,loop "/mnt/iso/boot/$ROOTFILE" /mnt/ro 2>/dev/null; then
     if is_writable_boot_dev && [ -f "/mnt/iso/boot/${ROOTFILE}.bak" ]; then
         echo "WARNING: $ROOTFILE failed to mount; rolling back to ${ROOTFILE}.bak..."
-        if mount -o remount,rw /mnt/iso 2>/dev/null; then
+        if remount_boot_rw; then
             mv "/mnt/iso/boot/${ROOTFILE}.bak" "/mnt/iso/boot/$ROOTFILE"
-            sync
-            mount -o remount,ro /mnt/iso 2>/dev/null || true
+            remount_boot_ro
         fi
         mount -t squashfs -o ro,loop "/mnt/iso/boot/$ROOTFILE" /mnt/ro
-        [ -n "$DATA_DEV" ] && echo "Rolled back to previous working system image" > /mnt/rw/upgrade/last-status.txt
+        log_upgrade "Rolled back to previous working system image"
     else
         echo "ERROR: failed to mount $ROOTFILE"
         exec /bin/sh

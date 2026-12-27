@@ -268,11 +268,12 @@ if [ -f /usr/lib/grub/i386-pc/boot.img ] && command -v grub-mkimage >/dev/null 2
     cp /usr/lib/grub/i386-pc/boot.img "$ROOTFS_DIR/usr/lib/openros-boot/boot.img"
     grub-mkimage -O i386-pc -p "(hd0,msdos1)/boot/grub" \
         -o "$ROOTFS_DIR/usr/lib/openros-boot/core.img" \
-        biosdisk part_msdos fat ext2 normal linux configfile search search_fs_file search_label
+        biosdisk part_msdos part_gpt fat ext2 iso9660 normal linux configfile search search_fs_file search_label test true
 fi
 if command -v grub-mkstandalone >/dev/null 2>&1; then
     grub-mkstandalone -O x86_64-efi \
         --locales="" --themes="" --fonts="" \
+        --modules="part_msdos part_gpt fat iso9660 ext2 normal linux configfile search search_fs_file search_label test true all_video efi_gop efi_uga" \
         -o "$ROOTFS_DIR/usr/lib/openros-boot/BOOTX64.EFI" \
         "boot/grub/grub.cfg=$HERE/grub.cfg"
 fi
@@ -636,6 +637,7 @@ XORRISO_EFI_ARGS=()
 if command -v grub-mkstandalone >/dev/null 2>&1 && command -v mkfs.vfat >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1; then
     grub-mkstandalone -O x86_64-efi \
         --locales="" --themes="" --fonts="" \
+        --modules="part_msdos part_gpt fat iso9660 ext2 normal linux configfile search search_fs_file search_label test true all_video efi_gop efi_uga" \
         -o "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" \
         "boot/grub/grub.cfg=$HERE/grub.cfg"
     EFI_BYTES="$(stat -c%s "$ISO_DIR/EFI/BOOT/BOOTX64.EFI")"
@@ -668,6 +670,12 @@ PKG_STAGE="$(mktemp -d)"
 cp "$OUT/system.sqfs" "$PKG_STAGE/system.sqfs"
 cp "$VMLINUZ" "$PKG_STAGE/vmlinuz"
 cp "$OUT/initramfs.cpio.xz" "$PKG_STAGE/initramfs.cpio.xz"
+cp "$HERE/grub.cfg" "$PKG_STAGE/grub.cfg"
+PKG_FILES=(manifest.env SHA256SUMS system.sqfs vmlinuz initramfs.cpio.xz grub.cfg)
+if [ -f "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" ]; then
+    cp "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" "$PKG_STAGE/BOOTX64.EFI"
+    PKG_FILES+=(BOOTX64.EFI)
+fi
 cat > "$PKG_STAGE/manifest.env" <<EOF
 KIND=system
 NAME=routeros
@@ -677,8 +685,8 @@ BUILD_TIME=$(date -u +%s)
 KERNEL_VERSION=${KERNEL_VERSION}
 DESCRIPTION="OpenROS-Rust Core System (${PKG_VERSION})"
 EOF
-(cd "$PKG_STAGE" && sha256sum system.sqfs vmlinuz initramfs.cpio.xz manifest.env > SHA256SUMS)
-tar -cf "$OUT/$PKG_NAME" -C "$PKG_STAGE" manifest.env SHA256SUMS system.sqfs vmlinuz initramfs.cpio.xz
+(cd "$PKG_STAGE" && sha256sum "${PKG_FILES[@]:2}" manifest.env > SHA256SUMS)
+tar -cf "$OUT/$PKG_NAME" -C "$PKG_STAGE" "${PKG_FILES[@]}"
 rm -rf "$PKG_STAGE"
 
 (cd "$OUT" && sha256sum "$ISO_NAME" "$PKG_NAME" > SHA256SUMS)
