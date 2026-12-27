@@ -4425,17 +4425,36 @@ impl<B: SystemBackend> Engine<B> {
                 let pool = kv
                     .get("address-pool")
                     .or_else(|| kv.get("pool"))
-                    .ok_or("missing parameter 'address-pool'")?
-                    .clone();
+                    .cloned()
+                    .unwrap_or_else(|| "static-only".into());
                 let lease_time = kv
                     .get("lease-time")
                     .cloned()
-                    .unwrap_or_else(|| "10m".into());
+                    .unwrap_or_else(|| "30m".into());
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self
                     .backend
                     .add_dhcp_server(name, interface, pool, lease_time, comment)?;
+                if let Some(dis) = kv.get("disabled")
+                    && Value::parse_bool(dis) == Some(true)
+                {
+                    let _ = self.backend.set_dhcp_server_disabled(&id, true);
+                }
                 Ok(ret_output(id))
+            }
+            ("ip/dhcp-server", "set") => {
+                let target = sel_arg()?.to_string();
+                let disabled = kv.get("disabled").and_then(|s| Value::parse_bool(s));
+                self.backend.set_dhcp_server(
+                    &target,
+                    kv.get("name").cloned(),
+                    kv.get("interface").cloned(),
+                    kv.get("address-pool").or_else(|| kv.get("pool")).cloned(),
+                    kv.get("lease-time").cloned(),
+                    disabled,
+                    kv.get("comment").cloned(),
+                )?;
+                Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server", "remove") => {
                 self.backend.remove_dhcp_server(sel_arg()?)?;
@@ -4490,6 +4509,18 @@ impl<B: SystemBackend> Engine<B> {
                     .add_dhcp_network(address, gateway, dns_server, domain, comment)?;
                 Ok(ret_output(id))
             }
+            ("ip/dhcp-server/network", "set") => {
+                let target = sel_arg()?.to_string();
+                self.backend.set_dhcp_network(
+                    &target,
+                    kv.get("address").cloned(),
+                    kv.get("gateway").cloned(),
+                    kv.get("dns-server").or_else(|| kv.get("dns")).cloned(),
+                    kv.get("domain").cloned(),
+                    kv.get("comment").cloned(),
+                )?;
+                Ok(CommandOutput::empty())
+            }
             ("ip/dhcp-server/network", "remove") => {
                 self.backend.remove_dhcp_network(sel_arg()?)?;
                 Ok(CommandOutput::empty())
@@ -4497,18 +4528,50 @@ impl<B: SystemBackend> Engine<B> {
             ("ip/dhcp-server/lease", "print") => {
                 let leases = self.backend.list_dhcp_leases();
                 let mut rows = Vec::new();
-                let mut lines = vec![" #  ADDRESS          MAC-ADDRESS        SERVER".to_string()];
-                for (i, l) in leases.iter().enumerate() {
+                let mut lines = vec![
+                    "Flags: X - DISABLED, D - DYNAMIC".to_string(),
+                    " #    ADDRESS          MAC-ADDRESS        SERVER       STATUS".to_string(),
+                ];
+                let mut static_macs = std::collections::BTreeSet::new();
+                for l in &leases {
+                    static_macs.insert(l.mac_address.to_ascii_lowercase());
+                    let idx = rows.len();
+                    let flag = if l.disabled { "X" } else { " " };
                     lines.push(format!(
-                        " {:<2} {:<16} {:<18} {}",
-                        i, l.address, l.mac_address, l.server
+                        " {:<2} {} {:<16} {:<18} {:<12} static",
+                        idx, flag, l.address, l.mac_address, l.server
                     ));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), l.id.clone());
                     row.insert("address".into(), l.address.clone());
                     row.insert("mac-address".into(), l.mac_address.clone());
                     row.insert("server".into(), l.server.clone());
+                    row.insert("status".into(), "waiting".into());
                     rows.push(row);
+                }
+                if let Ok(tsv) = std::fs::read_to_string("/run/openros-dhcp-leases.tsv") {
+                    for line in tsv.lines() {
+                        let cols: Vec<&str> = line.split('\t').collect();
+                        if cols.len() < 5 {
+                            continue;
+                        }
+                        if static_macs.contains(&cols[1].to_ascii_lowercase()) {
+                            continue;
+                        }
+                        let idx = rows.len();
+                        lines.push(format!(
+                            " {:<2} D {:<16} {:<18} {:<12} bound ({})",
+                            idx, cols[0], cols[1], cols[2], cols[3]
+                        ));
+                        let mut row = BTreeMap::new();
+                        row.insert("address".into(), cols[0].into());
+                        row.insert("mac-address".into(), cols[1].into());
+                        row.insert("server".into(), cols[2].into());
+                        row.insert("host-name".into(), cols[3].into());
+                        row.insert("dynamic".into(), "yes".into());
+                        row.insert("status".into(), "bound".into());
+                        rows.push(row);
+                    }
                 }
                 Ok(CommandOutput {
                     text: format!("{}\n", lines.join("\n")),
@@ -4527,7 +4590,37 @@ impl<B: SystemBackend> Engine<B> {
                 let server = kv.get("server").cloned().unwrap_or_default();
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self.backend.add_dhcp_lease(address, mac, server, comment)?;
+                if let Some(dis) = kv.get("disabled")
+                    && Value::parse_bool(dis) == Some(true)
+                {
+                    let _ = self
+                        .backend
+                        .set_dhcp_lease(&id, None, None, None, Some(true), None);
+                }
                 Ok(ret_output(id))
+            }
+            ("ip/dhcp-server/lease", "set") => {
+                let target = sel_arg()?.to_string();
+                let disabled = kv.get("disabled").and_then(|s| Value::parse_bool(s));
+                self.backend.set_dhcp_lease(
+                    &target,
+                    kv.get("address").cloned(),
+                    kv.get("mac-address").cloned(),
+                    kv.get("server").cloned(),
+                    disabled,
+                    kv.get("comment").cloned(),
+                )?;
+                Ok(CommandOutput::empty())
+            }
+            ("ip/dhcp-server/lease", "enable") => {
+                self.backend
+                    .set_dhcp_lease(sel_arg()?, None, None, None, Some(false), None)?;
+                Ok(CommandOutput::empty())
+            }
+            ("ip/dhcp-server/lease", "disable") => {
+                self.backend
+                    .set_dhcp_lease(sel_arg()?, None, None, None, Some(true), None)?;
+                Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server/lease", "remove") => {
                 self.backend.remove_dhcp_lease(sel_arg()?)?;

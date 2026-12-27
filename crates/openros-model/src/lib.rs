@@ -1526,7 +1526,7 @@ pub const MENUS: &[MenuSpec] = &[
             "comment",
         ],
         verbs: &[
-            "print", "add", "remove", "enable", "disable", "find", "export",
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
         ],
         description: "IPv4 DHCP servers (native DHCPv4)",
     },
@@ -1534,14 +1534,16 @@ pub const MENUS: &[MenuSpec] = &[
         path: "ip/dhcp-server/network",
         singleton: false,
         columns: &["address", "gateway", "dns-server", "domain", "comment"],
-        verbs: &["print", "add", "remove", "find", "export"],
+        verbs: &["print", "add", "set", "remove", "comment", "find", "export"],
         description: "IPv4 DHCP server networks",
     },
     MenuSpec {
         path: "ip/dhcp-server/lease",
         singleton: false,
         columns: &["address", "mac-address", "server", "disabled", "comment"],
-        verbs: &["print", "add", "remove", "find", "export"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
         description: "IPv4 DHCP static leases",
     },
     MenuSpec {

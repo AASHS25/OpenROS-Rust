@@ -111,7 +111,7 @@ fn build_dhcp_configs(snap: &openros_sys::StateSnapshot) -> Vec<DhcpServerConfig
                 }
             }
         }
-        if ranges.is_empty() {
+        if ranges.is_empty() && srv.address_pool != "static-only" {
             continue;
         }
 

@@ -426,6 +426,24 @@ impl DhcpServerState {
             _ => None,
         }
     }
+
+    /// Persist active dynamic leases to a lightweight TSV snapshot for WinBox & CLI inspection.
+    pub fn write_leases_tsv(&self, path: &std::path::Path, now: Instant) {
+        let mut out = String::new();
+        for lease in self.active_leases(now) {
+            let rem = lease.expires_at.saturating_duration_since(now).as_secs();
+            let host = lease.hostname.replace(['\t', '\n', '\r'], " ");
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                lease.ip,
+                format_mac(&lease.mac),
+                lease.server,
+                host,
+                rem
+            ));
+        }
+        let _ = std::fs::write(path, out);
+    }
 }
 
 /// Run an async UDP DHCPv4 server on `bind_addr` (typically `0.0.0.0:67`).
@@ -451,7 +469,12 @@ pub async fn serve_udp_on_socket(
         let pkt = &buf[..n];
         let reply = {
             let mut guard = state.lock().expect("dhcp server mutex poisoned");
-            guard.handle_packet(pkt, Instant::now())
+            let now = Instant::now();
+            let rep = guard.handle_packet(pkt, now);
+            if std::path::Path::new("/run").is_dir() {
+                guard.write_leases_tsv(std::path::Path::new("/run/openros-dhcp-leases.tsv"), now);
+            }
+            rep
         };
         if let Some(resp) = reply {
             // For real DHCP clients with 0.0.0.0 source, broadcast to 255.255.255.255:68.

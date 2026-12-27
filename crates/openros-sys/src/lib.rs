@@ -1259,6 +1259,17 @@ pub trait SystemBackend: Send {
     ) -> Result<String, String>;
     fn remove_dhcp_server(&mut self, id_or_name: &str) -> Result<(), String>;
     fn set_dhcp_server_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String>;
+    #[allow(clippy::too_many_arguments)]
+    fn set_dhcp_server(
+        &mut self,
+        id_or_name: &str,
+        name: Option<String>,
+        interface: Option<String>,
+        address_pool: Option<String>,
+        lease_time: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String>;
 
     fn list_dhcp_networks(&self) -> Vec<DhcpNetworkRecord>;
     fn add_dhcp_network(
@@ -1269,6 +1280,15 @@ pub trait SystemBackend: Send {
         domain: String,
         comment: String,
     ) -> Result<String, String>;
+    fn set_dhcp_network(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        gateway: Option<String>,
+        dns_server: Option<String>,
+        domain: Option<String>,
+        comment: Option<String>,
+    ) -> Result<(), String>;
     fn remove_dhcp_network(&mut self, id_or_index: &str) -> Result<(), String>;
 
     fn list_dhcp_leases(&self) -> Vec<DhcpLeaseRecord>;
@@ -1279,6 +1299,15 @@ pub trait SystemBackend: Send {
         server: String,
         comment: String,
     ) -> Result<String, String>;
+    fn set_dhcp_lease(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        mac_address: Option<String>,
+        server: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String>;
     fn remove_dhcp_lease(&mut self, id_or_index: &str) -> Result<(), String>;
 
     fn dns_settings(&self) -> DnsSettings;
@@ -1715,6 +1744,26 @@ impl SystemBackend for Box<dyn SystemBackend> {
     fn set_dhcp_server_disabled(&mut self, id_or_name: &str, disabled: bool) -> Result<(), String> {
         (**self).set_dhcp_server_disabled(id_or_name, disabled)
     }
+    fn set_dhcp_server(
+        &mut self,
+        id_or_name: &str,
+        name: Option<String>,
+        interface: Option<String>,
+        address_pool: Option<String>,
+        lease_time: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_dhcp_server(
+            id_or_name,
+            name,
+            interface,
+            address_pool,
+            lease_time,
+            disabled,
+            comment,
+        )
+    }
     fn list_dhcp_networks(&self) -> Vec<DhcpNetworkRecord> {
         (**self).list_dhcp_networks()
     }
@@ -1727,6 +1776,17 @@ impl SystemBackend for Box<dyn SystemBackend> {
         comment: String,
     ) -> Result<String, String> {
         (**self).add_dhcp_network(address, gateway, dns_server, domain, comment)
+    }
+    fn set_dhcp_network(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        gateway: Option<String>,
+        dns_server: Option<String>,
+        domain: Option<String>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_dhcp_network(id_or_index, address, gateway, dns_server, domain, comment)
     }
     fn remove_dhcp_network(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_dhcp_network(id_or_index)
@@ -1742,6 +1802,17 @@ impl SystemBackend for Box<dyn SystemBackend> {
         comment: String,
     ) -> Result<String, String> {
         (**self).add_dhcp_lease(address, mac_address, server, comment)
+    }
+    fn set_dhcp_lease(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        mac_address: Option<String>,
+        server: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_dhcp_lease(id_or_index, address, mac_address, server, disabled, comment)
     }
     fn remove_dhcp_lease(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_dhcp_lease(id_or_index)
@@ -3534,7 +3605,7 @@ impl SystemBackend for MockBackend {
         if !self.interfaces.iter().any(|i| i.name == interface) {
             return Err(format!("interface '{interface}' does not exist"));
         }
-        if !self.pools.iter().any(|p| p.name == address_pool) {
+        if address_pool != "static-only" && !self.pools.iter().any(|p| p.name == address_pool) {
             return Err(format!("address pool '{address_pool}' does not exist"));
         }
         let id = self.alloc_id();
@@ -3564,6 +3635,51 @@ impl SystemBackend for MockBackend {
         Ok(())
     }
 
+    fn set_dhcp_server(
+        &mut self,
+        id_or_name: &str,
+        name: Option<String>,
+        interface: Option<String>,
+        address_pool: Option<String>,
+        lease_time: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let idx =
+            Self::resolve_index_or_name(&self.dhcp_servers, id_or_name, |s| &s.id, |s| &s.name)?;
+        if let Some(ref iface) = interface
+            && !self.interfaces.iter().any(|i| i.name == *iface)
+        {
+            return Err(format!("interface '{iface}' does not exist"));
+        }
+        if let Some(ref pool) = address_pool
+            && pool != "static-only"
+            && !self.pools.iter().any(|p| p.name == *pool)
+        {
+            return Err(format!("address pool '{pool}' does not exist"));
+        }
+        let rec = &mut self.dhcp_servers[idx];
+        if let Some(v) = name {
+            rec.name = v;
+        }
+        if let Some(v) = interface {
+            rec.interface = v;
+        }
+        if let Some(v) = address_pool {
+            rec.address_pool = v;
+        }
+        if let Some(v) = lease_time {
+            rec.lease_time = v;
+        }
+        if let Some(v) = disabled {
+            rec.disabled = v;
+        }
+        if let Some(v) = comment {
+            rec.comment = v;
+        }
+        Ok(())
+    }
+
     fn list_dhcp_networks(&self) -> Vec<DhcpNetworkRecord> {
         self.dhcp_networks.clone()
     }
@@ -3589,6 +3705,40 @@ impl SystemBackend for MockBackend {
             comment,
         });
         Ok(id)
+    }
+
+    fn set_dhcp_network(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        gateway: Option<String>,
+        dns_server: Option<String>,
+        domain: Option<String>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index(&self.dhcp_networks, id_or_index, |n| &n.id)?;
+        if let Some(ref addr) = address
+            && openros_model::Value::parse_cidr(addr).is_none()
+        {
+            return Err(format!("invalid DHCP network CIDR '{addr}'"));
+        }
+        let rec = &mut self.dhcp_networks[idx];
+        if let Some(v) = address {
+            rec.address = v;
+        }
+        if let Some(v) = gateway {
+            rec.gateway = v;
+        }
+        if let Some(v) = dns_server {
+            rec.dns_server = v;
+        }
+        if let Some(v) = domain {
+            rec.domain = v;
+        }
+        if let Some(v) = comment {
+            rec.comment = v;
+        }
+        Ok(())
     }
 
     fn remove_dhcp_network(&mut self, id_or_index: &str) -> Result<(), String> {
@@ -3624,6 +3774,47 @@ impl SystemBackend for MockBackend {
             comment,
         });
         Ok(id)
+    }
+
+    fn set_dhcp_lease(
+        &mut self,
+        id_or_index: &str,
+        address: Option<String>,
+        mac_address: Option<String>,
+        server: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index(&self.dhcp_leases, id_or_index, |l| &l.id)?;
+        if let Some(ref addr) = address
+            && !addr.is_empty()
+            && Ipv4Addr::from_str(addr).is_err()
+        {
+            return Err(format!("invalid lease IPv4 address '{addr}'"));
+        }
+        if let Some(ref mac) = mac_address
+            && !mac.is_empty()
+            && !is_valid_mac(mac)
+        {
+            return Err(format!("invalid lease MAC address '{mac}'"));
+        }
+        let rec = &mut self.dhcp_leases[idx];
+        if let Some(v) = address {
+            rec.address = v;
+        }
+        if let Some(v) = mac_address {
+            rec.mac_address = v.to_ascii_lowercase();
+        }
+        if let Some(v) = server {
+            rec.server = v;
+        }
+        if let Some(v) = disabled {
+            rec.disabled = v;
+        }
+        if let Some(v) = comment {
+            rec.comment = v;
+        }
+        Ok(())
     }
 
     fn remove_dhcp_lease(&mut self, id_or_index: &str) -> Result<(), String> {

@@ -13,7 +13,7 @@ use crate::m2::{
     ERR_FAILED, ERR_NO_ITEM, ERR_UNSUPPORTED, M2Message, STD_ADD, STD_CANCEL, STD_COMMENT,
     STD_CURSOR, STD_DEFAULT, STD_DISABLED, STD_DYNAMIC, STD_FINISHED, STD_GET, STD_ID,
     STD_ITEM_GET, STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_NEXT, STD_OBJECTS, STD_REMOVE,
-    STD_SET, STD_START, STD_SUBSCRIBE, STD_UNSUBSCRIBE,
+    STD_SET, STD_SETUP, STD_SETUP_PAGE, STD_SETUP_STATE, STD_START, STD_SUBSCRIBE, STD_UNSUBSCRIBE,
 };
 use crate::{
     SessionState, base_reply, error_reply, ipv4_to_le_u32, le_u32_to_ipv4, list_reply,
@@ -1160,6 +1160,401 @@ pub(crate) fn handle_dhcp_clients<B: SystemBackend>(
     }
 }
 
+fn format_lease_time_secs(secs: u32) -> String {
+    let s = secs.max(60);
+    if s.is_multiple_of(86_400) {
+        format!("{}d", s / 86_400)
+    } else if s.is_multiple_of(3600) {
+        format!("{}h", s / 3600)
+    } else if s.is_multiple_of(60) {
+        format!("{}m", s / 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn encode_dhcp_server_obj(
+    s: &openros_sys::DhcpServerRecord,
+    ifaces: &[openros_sys::InterfaceRecord],
+    pools: &[openros_sys::IpPoolRecord],
+) -> M2Message {
+    let mut o = M2Message::new();
+    o.add_u32(STD_ID, stable_obj_id(&s.id));
+    o.add_string(STD_NAME, &s.name);
+    o.add_string(0x09, &s.name);
+    if let Some(pos) = ifaces.iter().position(|i| i.name == s.interface) {
+        o.add_u32(0x07, (pos + 1) as u32);
+    }
+    let pool_id = if s.address_pool == "static-only" {
+        0
+    } else {
+        pools
+            .iter()
+            .find(|p| p.name == s.address_pool)
+            .map(|p| stable_obj_id(&p.id))
+            .unwrap_or(0)
+    };
+    o.add_u32(0x08, pool_id);
+    o.add_u32(
+        0x05,
+        openros_daemons::dhcp_server::parse_lease_time_secs(&s.lease_time),
+    );
+    o.add_u32(0x12, 0); // Authoritative = yes
+    o.add_u32(0x0E, 1); // Bootp Support = static
+    o.add_bool(0x16, true); // Conflict Detection = yes
+    o.add_bool(STD_DISABLED, s.disabled);
+    if !s.comment.is_empty() {
+        o.add_string(STD_COMMENT, &s.comment);
+    }
+    o
+}
+
+fn compute_dhcp_pool_gaps(
+    net_u32: u32,
+    prefix: u8,
+    excluded: &[Ipv4Addr],
+) -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let host_bits = 32u32.saturating_sub(u32::from(prefix));
+    let size = if host_bits >= 32 {
+        u32::MAX
+    } else {
+        1u32 << host_bits
+    };
+    let (first, last) = if prefix > 30 {
+        (net_u32, net_u32.saturating_add(size.saturating_sub(1)))
+    } else {
+        (
+            net_u32.saturating_add(1),
+            net_u32.saturating_add(size.saturating_sub(2)),
+        )
+    };
+    let mut skips: Vec<u32> = excluded
+        .iter()
+        .map(|ip| u32::from(*ip))
+        .filter(|&v| v >= first && v <= last)
+        .collect();
+    skips.sort_unstable();
+    skips.dedup();
+    let mut ranges = Vec::new();
+    let mut start = first;
+    for skip in skips {
+        if start < skip {
+            ranges.push((Ipv4Addr::from(start), Ipv4Addr::from(skip - 1)));
+        }
+        start = skip.saturating_add(1);
+    }
+    if start <= last {
+        ranges.push((Ipv4Addr::from(start), Ipv4Addr::from(last)));
+    }
+    ranges
+}
+
+fn decode_u32_range_pairs(arr: &[u32]) -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut out = Vec::new();
+    for chunk in arr.chunks(2) {
+        if chunk.len() == 2 {
+            let a = le_u32_to_ipv4(chunk[0]);
+            let b = le_u32_to_ipv4(chunk[1]);
+            if !a.is_unspecified() && !b.is_unspecified() && u32::from(a) <= u32::from(b) {
+                out.push((a, b));
+            }
+        }
+    }
+    out
+}
+
+fn encode_u32_range_pairs(ranges: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(ranges.len() * 2);
+    for (a, b) in ranges {
+        out.push(ipv4_to_le_u32(*a));
+        out.push(ipv4_to_le_u32(*b));
+    }
+    out
+}
+
+fn handle_dhcp_setup_wizard<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let page = msg.get_u32(STD_SETUP_PAGE).unwrap_or(1);
+    let state_in = msg.get_msg(STD_SETUP_STATE).cloned().unwrap_or_default();
+
+    let (ifaces, addrs, servers, pools, dns_settings) = {
+        let guard = engine.lock().expect("engine mutex poisoned");
+        let b = guard.backend();
+        (
+            b.list_interfaces(),
+            b.list_addresses(),
+            b.list_dhcp_servers(),
+            b.list_pools(),
+            b.dns_settings(),
+        )
+    };
+
+    // Page 1: DHCP Server Interface (ub = 0x0B)
+    let Some(iface_id) = state_in.get_u32(0x0B).filter(|&id| id > 0) else {
+        return error_reply(msg, ERR_FAILED, "Select a DHCP Server interface");
+    };
+    let Some(iface) = ifaces.get(iface_id.saturating_sub(1) as usize) else {
+        return error_reply(msg, ERR_NO_ITEM, "Selected interface not found");
+    };
+    if servers.iter().any(|s| s.interface == iface.name) {
+        return error_reply(
+            msg,
+            ERR_FAILED,
+            &format!("Interface '{}' already has a DHCP server", iface.name),
+        );
+    }
+
+    // Collect local IPv4 addresses on this interface
+    let local_v4: Vec<(Ipv4Addr, u8, u32)> = addrs
+        .iter()
+        .filter(|a| !a.disabled && a.interface == iface.name)
+        .filter_map(|a| match openros_model::Value::parse_cidr(&a.address) {
+            Some((std::net::IpAddr::V4(ip), pfx)) => {
+                let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx) };
+                Some((ip, pfx, u32::from(ip) & mask))
+            }
+            _ => None,
+        })
+        .collect();
+
+    // Helper to build a response advancing to `next_page`
+    let build_step = |next_page: u32, next_state: M2Message, note: Option<&str>| -> M2Message {
+        let mut rep = base_reply(msg);
+        rep.add_u32(STD_SETUP_PAGE, next_page);
+        rep.add_msg(STD_SETUP_STATE, next_state);
+        if let Some(n) = note
+            && !n.is_empty()
+        {
+            rep.add_string(STD_COMMENT, n);
+        }
+        rep
+    };
+
+    // Preserve accumulated state fields across steps
+    let mut st = state_in.clone();
+    let set_u32 = |m: &mut M2Message, k: u32, v: u32| {
+        let t = k & 0x00FF_FFFF;
+        m.fields.retain(|(f, _)| *f != t);
+        m.add_u32(t, v);
+    };
+    let set_bool = |m: &mut M2Message, k: u32, v: bool| {
+        let t = k & 0x00FF_FFFF;
+        m.fields.retain(|(f, _)| *f != t);
+        m.add_bool(t, v);
+    };
+    let set_u32_arr = |m: &mut M2Message, k: u32, v: Vec<u32>| {
+        let t = k & 0x00FF_FFFF;
+        m.fields.retain(|(f, _)| *f != t);
+        m.add_u32_array(t, v);
+    };
+
+    if page == 1 {
+        if st.get_u32(0x15).unwrap_or(0) == 0
+            && let Some(&(_, pfx, net_u32)) = local_v4.first()
+        {
+            set_u32(&mut st, 0x15, ipv4_to_le_u32(Ipv4Addr::from(net_u32)));
+            set_u32(&mut st, 0x16, prefix_to_mask_le(pfx));
+        }
+        return build_step(2, st, None);
+    }
+
+    // Page 2+: DHCP Address Space (u15 = network IP, u16 = subnet mask)
+    let raw_net = st.get_u32(0x15).unwrap_or(0);
+    let raw_mask = st.get_u32(0x16).unwrap_or(0);
+    if raw_net == 0 || raw_mask == 0 {
+        return error_reply(msg, ERR_FAILED, "Enter a valid DHCP Address Space (e.g. 192.168.88.0/24)");
+    }
+    let mask_be = u32::from(le_u32_to_ipv4(raw_mask));
+    let prefix = mask_be.leading_ones() as u8;
+    if prefix == 0 || prefix > 30 || (!mask_be).wrapping_add(1).count_ones() > 1 {
+        return error_reply(msg, ERR_FAILED, "Network prefix must be between /1 and /30");
+    }
+    let net_u32 = u32::from(le_u32_to_ipv4(raw_net)) & mask_be;
+    let net_ip = Ipv4Addr::from(net_u32);
+    set_u32(&mut st, 0x15, ipv4_to_le_u32(net_ip));
+    set_u32(&mut st, 0x16, prefix_to_mask_le(prefix));
+
+    let here: Vec<Ipv4Addr> = local_v4
+        .iter()
+        .filter(|&&(_, p, n)| p == prefix && n == net_u32)
+        .map(|&(ip, _, _)| ip)
+        .collect();
+
+    if page == 2 {
+        let default_gw = here
+            .first()
+            .copied()
+            .unwrap_or_else(|| Ipv4Addr::from(net_u32.saturating_add(1)));
+        set_u32(&mut st, 0x1F, ipv4_to_le_u32(default_gw));
+        return build_step(3, st, None);
+    }
+
+    // Page 3+: Gateway (u1f = 0x1F)
+    let gw_ip = st
+        .get_u32(0x1F)
+        .filter(|&v| v != 0)
+        .map(le_u32_to_ipv4);
+    if let Some(gw) = gw_ip
+        && (u32::from(gw) & mask_be) != net_u32
+    {
+        return error_reply(msg, ERR_FAILED, "Gateway must be inside the DHCP network");
+    }
+
+    if page == 3 && here.is_empty() {
+        let default_relay = gw_ip.unwrap_or_else(|| Ipv4Addr::from(net_u32.saturating_add(1)));
+        set_u32(&mut st, 0x29, ipv4_to_le_u32(default_relay));
+        return build_step(
+            4,
+            st,
+            Some("This network is not assigned to the interface; configure a DHCP Relay address."),
+        );
+    }
+
+    // Page 4: DHCP Relay (u29 = 0x29)
+    let relay_ip = st
+        .get_u32(0x29)
+        .filter(|&v| v != 0)
+        .map(le_u32_to_ipv4);
+    if page == 4 && relay_ip.is_none() {
+        return error_reply(msg, ERR_FAILED, "Enter the DHCP Relay IPv4 address");
+    }
+
+    if page == 3 || page == 4 {
+        let mut excluded = here.clone();
+        if let Some(gw) = gw_ip {
+            excluded.push(gw);
+        }
+        if let Some(r) = relay_ip {
+            excluded.push(r);
+        }
+        let gaps = compute_dhcp_pool_gaps(net_u32, prefix, &excluded);
+        set_u32_arr(&mut st, 0x33, encode_u32_range_pairs(&gaps));
+        return build_step(5, st, None);
+    }
+
+    // Page 5+: Addresses to Give Out (U33 = 0x33)
+    let ranges = st
+        .get_u32_array(0x33)
+        .map(decode_u32_range_pairs)
+        .unwrap_or_default();
+    if page == 5 {
+        if ranges.is_empty() {
+            return error_reply(msg, ERR_FAILED, "Enter at least one address range to give out");
+        }
+        if st.get_bool(0x3E).is_none() {
+            set_bool(&mut st, 0x3E, true);
+        }
+        return build_step(6, st, None);
+    }
+
+    // Page 6: Send DNS (b3e = 0x3E)
+    let send_dns = st.get_bool(0x3E).unwrap_or(true);
+    if page == 6 && send_dns {
+        if st.get_u32_array(0x3D).map(|a| a.is_empty()).unwrap_or(true) {
+            let mut default_dns: Vec<u32> = dns_settings
+                .servers
+                .iter()
+                .filter_map(|s| Ipv4Addr::from_str(s.trim()).ok().map(ipv4_to_le_u32))
+                .collect();
+            if default_dns.is_empty()
+                && let Some(gw) = gw_ip
+            {
+                default_dns.push(ipv4_to_le_u32(gw));
+            }
+            if !default_dns.is_empty() {
+                set_u32_arr(&mut st, 0x3D, default_dns);
+            }
+        }
+        return build_step(7, st, None);
+    }
+
+    if page == 6 || page == 7 {
+        if st.get_u32(0x47).unwrap_or(0) == 0 {
+            set_u32(&mut st, 0x47, 1800); // 30m default
+        }
+        return build_step(8, st, None);
+    }
+
+    // Page 8 (Final): create IP Pool, DHCP Network, and DHCP Server
+    let lease_secs = st.get_u32(0x47).filter(|&s| s > 0).unwrap_or(1800);
+    let lease_str = format_lease_time_secs(lease_secs);
+    let range_str = ranges
+        .iter()
+        .map(|(a, b)| format!("{a}-{b}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    if range_str.is_empty() {
+        return error_reply(msg, ERR_FAILED, "Address range cannot be empty");
+    }
+
+    let pool_name = (1..10_000u32)
+        .map(|n| format!("dhcp_pool{n}"))
+        .find(|cand| !pools.iter().any(|p| p.name == *cand))
+        .unwrap_or_else(|| "dhcp_pool1".into());
+    let server_name = (1..10_000u32)
+        .map(|n| format!("dhcp{n}"))
+        .find(|cand| !servers.iter().any(|s| s.name == *cand))
+        .unwrap_or_else(|| "dhcp1".into());
+
+    let dns_csv = if send_dns {
+        st.get_u32_array(0x3D)
+            .map(|arr| {
+                arr.iter()
+                    .copied()
+                    .filter(|&v| v != 0)
+                    .map(|v| le_u32_to_ipv4(v).to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let mut guard = engine.lock().expect("engine mutex poisoned");
+    if let Err(e) = guard.execute(
+        &format!(
+            "/ip pool add name=\"{}\" ranges=\"{}\"",
+            escape_q(&pool_name),
+            escape_q(&range_str)
+        ),
+        &session.username,
+    ) {
+        return error_reply(msg, ERR_FAILED, &e);
+    }
+
+    let mut net_cmd = format!("/ip dhcp-server network add address={net_ip}/{prefix}");
+    if let Some(gw) = gw_ip {
+        net_cmd.push_str(&format!(" gateway={gw}"));
+    }
+    if !dns_csv.is_empty() {
+        net_cmd.push_str(&format!(" dns-server={dns_csv}"));
+    }
+    if let Err(e) = guard.execute(&net_cmd, &session.username) {
+        return error_reply(msg, ERR_FAILED, &e);
+    }
+
+    if let Err(e) = guard.execute(
+        &format!(
+            "/ip dhcp-server add name=\"{}\" interface={} address-pool=\"{}\" lease-time={}",
+            escape_q(&server_name),
+            iface.name,
+            escape_q(&pool_name),
+            lease_str
+        ),
+        &session.username,
+    ) {
+        return error_reply(msg, ERR_FAILED, &e);
+    }
+
+    let mut rep = base_reply(msg);
+    rep.add_bool(STD_FINISHED, true);
+    rep
+}
+
 pub(crate) fn handle_dhcp_servers<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -1167,30 +1562,32 @@ pub(crate) fn handle_dhcp_servers<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
     match cmd {
-        STD_LIST => {
+        STD_LIST | STD_GET => {
             let guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
             let pools = guard.backend().list_pools();
             let servers = guard.backend().list_dhcp_servers();
-            let mut objs = Vec::new();
-            for s in &servers {
-                let mut o = M2Message::new();
-                o.add_u32(STD_ID, stable_obj_id(&s.id));
-                o.add_string(STD_NAME, &s.name);
-                o.add_string(0x09, &s.name);
-                if let Some(pos) = ifaces.iter().position(|i| i.name == s.interface) {
-                    o.add_u32(0x07, (pos + 1) as u32);
+            let objs: Vec<M2Message> = servers
+                .iter()
+                .map(|s| encode_dhcp_server_obj(s, &ifaces, &pools))
+                .collect();
+            if cmd == STD_GET {
+                if let Some(target_id) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(target_id))
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
                 }
-                if let Some(p) = pools.iter().find(|p| p.name == s.address_pool) {
-                    o.add_u32(0x08, stable_obj_id(&p.id));
-                }
-                o.add_bool(STD_DISABLED, s.disabled);
-                if !s.comment.is_empty() {
-                    o.add_string(STD_COMMENT, &s.comment);
-                }
-                objs.push(o);
+                return error_reply(msg, ERR_NO_ITEM, "DHCP server not found");
             }
             list_reply(msg, objs)
+        }
+        STD_SETUP => handle_dhcp_setup_wizard(session, msg, engine),
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => {
+            let mut rep = base_reply(msg);
+            rep.add_bool(STD_FINISHED, true);
+            rep
         }
         STD_ADD => {
             let mut guard = engine.lock().expect("engine mutex poisoned");
@@ -1205,16 +1602,29 @@ pub(crate) fn handle_dhcp_servers<B: SystemBackend>(
             let Some(iface) = ifaces.get(iface_id.saturating_sub(1) as usize) else {
                 return error_reply(msg, ERR_NO_ITEM, "Interface not found");
             };
-            let Some(pool) = pools.iter().find(|p| stable_obj_id(&p.id) == pool_id) else {
+            let pool_name = if pool_id == 0 {
+                "static-only".to_string()
+            } else if let Some(pool) = pools.iter().find(|p| stable_obj_id(&p.id) == pool_id) {
+                pool.name.clone()
+            } else {
                 return error_reply(msg, ERR_NO_ITEM, "Pool not found");
             };
+            let mut parts = vec![
+                format!("name=\"{}\"", escape_q(&name)),
+                format!("interface={}", iface.name),
+                format!("address-pool=\"{}\"", escape_q(&pool_name)),
+            ];
+            if let Some(lt) = msg.get_u32(0x05).filter(|&s| s > 0) {
+                parts.push(format!("lease-time={}", format_lease_time_secs(lt)));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
             match guard.execute(
-                &format!(
-                    "/ip dhcp-server add name=\"{}\" interface={} address-pool=\"{}\"",
-                    escape_q(&name),
-                    iface.name,
-                    escape_q(&pool.name)
-                ),
+                &format!("/ip dhcp-server add {}", parts.join(" ")),
                 &session.username,
             ) {
                 Ok(out) => {
@@ -1231,26 +1641,118 @@ pub(crate) fn handle_dhcp_servers<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
                 return error_reply(msg, ERR_NO_ITEM, "Missing dhcp-server id");
-            };
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
+            let ifaces = guard.backend().list_interfaces();
+            let pools = guard.backend().list_pools();
             let servers = guard.backend().list_dhcp_servers();
-            let Some(rec) = servers.iter().find(|s| stable_obj_id(&s.id) == id) else {
-                return error_reply(msg, ERR_NO_ITEM, "DHCP server not found");
-            };
-            if let Err(e) = guard.execute(
-                &format!("/ip dhcp-server remove {}", rec.id),
-                &session.username,
-            ) {
-                return error_reply(msg, ERR_FAILED, &e);
+            for id in ids {
+                let Some(rec) = servers.iter().find(|s| stable_obj_id(&s.id) == id) else {
+                    return error_reply(msg, ERR_NO_ITEM, "DHCP server not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(n) = msg.get_text(0x09).or_else(|| msg.get_text(STD_NAME)) {
+                    parts.push(format!("name=\"{}\"", escape_q(&n)));
+                }
+                if let Some(if_id) = msg.get_u32(0x07) {
+                    let Some(iface) = ifaces.get(if_id.saturating_sub(1) as usize) else {
+                        return error_reply(msg, ERR_NO_ITEM, "Interface not found");
+                    };
+                    parts.push(format!("interface={}", iface.name));
+                }
+                if let Some(pool_id) = msg.get_u32(0x08) {
+                    let pool_name = if pool_id == 0 {
+                        "static-only".to_string()
+                    } else if let Some(p) = pools.iter().find(|p| stable_obj_id(&p.id) == pool_id) {
+                        p.name.clone()
+                    } else {
+                        return error_reply(msg, ERR_NO_ITEM, "Pool not found");
+                    };
+                    parts.push(format!("address-pool=\"{}\"", escape_q(&pool_name)));
+                }
+                if let Some(lt) = msg.get_u32(0x05).filter(|&s| s > 0) {
+                    parts.push(format!("lease-time={}", format_lease_time_secs(lt)));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = guard.execute(
+                        &format!("/ip dhcp-server set {} {}", rec.id, parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
             }
             base_reply(msg)
         }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing dhcp-server id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let servers = guard.backend().list_dhcp_servers();
+            for id in ids {
+                let Some(rec) = servers.iter().find(|s| stable_obj_id(&s.id) == id) else {
+                    return error_reply(msg, ERR_NO_ITEM, "DHCP server not found");
+                };
+                if let Err(e) = guard.execute(
+                    &format!("/ip dhcp-server remove {}", rec.id),
+                    &session.username,
+                ) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
         _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp-server command"),
     }
+}
+
+fn encode_dhcp_network_obj(n: &openros_sys::DhcpNetworkRecord) -> M2Message {
+    let mut o = M2Message::new();
+    o.add_u32(STD_ID, stable_obj_id(&n.id));
+    if let Some((std::net::IpAddr::V4(ip), pfx)) = openros_model::Value::parse_cidr(&n.address) {
+        o.add_u32(0x01, ipv4_to_le_u32(ip));
+        o.add_u32(0x02, prefix_to_mask_le(pfx));
+        o.add_u32(0x09, u32::from(pfx));
+    }
+    if let Ok(gw) = Ipv4Addr::from_str(&n.gateway) {
+        o.add_u32_array(0x03, vec![ipv4_to_le_u32(gw)]);
+    }
+    let dns_ips: Vec<u32> = n
+        .dns_server
+        .split(',')
+        .filter_map(|s| Ipv4Addr::from_str(s.trim()).ok().map(ipv4_to_le_u32))
+        .collect();
+    if !dns_ips.is_empty() {
+        o.add_u32_array(0x04, dns_ips);
+    }
+    if !n.domain.is_empty() {
+        o.add_string(0x06, &n.domain);
+    }
+    if !n.comment.is_empty() {
+        o.add_string(STD_COMMENT, &n.comment);
+    }
+    o
+}
+
+fn decode_dhcp_network_cidr(msg: &M2Message) -> Option<String> {
+    let ip_le = msg.get_u32(0x01)?;
+    let mask_le = msg.get_u32(0x02).unwrap_or(0x00FF_FFFF);
+    let ip = le_u32_to_ipv4(ip_le);
+    let pfx = u32::from(le_u32_to_ipv4(mask_le)).leading_ones() as u8;
+    Some(format!("{ip}/{pfx}"))
 }
 
 pub(crate) fn handle_dhcp_networks<B: SystemBackend>(
@@ -1260,59 +1762,288 @@ pub(crate) fn handle_dhcp_networks<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
     match cmd {
-        STD_LIST => {
+        STD_LIST | STD_GET => {
             let nets = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 guard.backend().list_dhcp_networks()
             };
-            let mut objs = Vec::new();
-            for n in &nets {
-                let mut o = M2Message::new();
-                o.add_u32(STD_ID, stable_obj_id(&n.id));
-                if let Some((std::net::IpAddr::V4(ip), pfx)) =
-                    openros_model::Value::parse_cidr(&n.address)
+            let objs: Vec<M2Message> = nets.iter().map(encode_dhcp_network_obj).collect();
+            if cmd == STD_GET {
+                if let Some(target_id) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(target_id))
                 {
-                    o.add_u32(0x01, ipv4_to_le_u32(ip));
-                    o.add_u32(0x02, prefix_to_mask_le(pfx));
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
                 }
-                if let Ok(gw) = Ipv4Addr::from_str(&n.gateway) {
-                    o.add_u32_array(0x03, vec![ipv4_to_le_u32(gw)]);
-                }
-                let dns_ips: Vec<u32> = n
-                    .dns_server
-                    .split(',')
-                    .filter_map(|s| Ipv4Addr::from_str(s.trim()).ok().map(ipv4_to_le_u32))
-                    .collect();
-                if !dns_ips.is_empty() {
-                    o.add_u32_array(0x04, dns_ips);
-                }
-                if !n.domain.is_empty() {
-                    o.add_string(0x06, &n.domain);
-                }
-                objs.push(o);
+                return error_reply(msg, ERR_NO_ITEM, "DHCP network not found");
             }
             list_reply(msg, objs)
         }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing dhcp network id");
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => {
+            let mut rep = base_reply(msg);
+            rep.add_bool(STD_FINISHED, true);
+            rep
+        }
+        STD_ADD => {
+            let Some(cidr) = decode_dhcp_network_cidr(msg) else {
+                return error_reply(msg, ERR_FAILED, "Missing DHCP network address");
             };
+            let mut parts = vec![format!("address={cidr}")];
+            if let Some(gws) = msg.get_u32_array(0x03)
+                && let Some(&first_gw) = gws.first().filter(|&&v| v != 0)
+            {
+                parts.push(format!("gateway={}", le_u32_to_ipv4(first_gw)));
+            }
+            if msg.get_bool(0x0E) != Some(true)
+                && let Some(dns) = msg.get_u32_array(0x04)
+            {
+                let csv: Vec<String> = dns
+                    .iter()
+                    .copied()
+                    .filter(|&v| v != 0)
+                    .map(|v| le_u32_to_ipv4(v).to_string())
+                    .collect();
+                if !csv.is_empty() {
+                    parts.push(format!("dns-server={}", csv.join(",")));
+                }
+            }
+            if let Some(dom) = msg.get_text(0x06) {
+                parts.push(format!("domain=\"{}\"", escape_q(&dom)));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
-            let nets = guard.backend().list_dhcp_networks();
-            let Some(rec) = nets.iter().find(|n| stable_obj_id(&n.id) == id) else {
-                return error_reply(msg, ERR_NO_ITEM, "DHCP network not found");
-            };
-            if let Err(e) = guard.execute(
-                &format!("/ip dhcp-server network remove {}", rec.id),
+            match guard.execute(
+                &format!("/ip dhcp-server network add {}", parts.join(" ")),
                 &session.username,
             ) {
-                return error_reply(msg, ERR_FAILED, &e);
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing dhcp network id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let nets = guard.backend().list_dhcp_networks();
+            for id in ids {
+                let Some(rec) = nets.iter().find(|n| stable_obj_id(&n.id) == id) else {
+                    return error_reply(msg, ERR_NO_ITEM, "DHCP network not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(cidr) = decode_dhcp_network_cidr(msg) {
+                    parts.push(format!("address={cidr}"));
+                }
+                if let Some(gws) = msg.get_u32_array(0x03) {
+                    let gw_str = gws
+                        .first()
+                        .copied()
+                        .filter(|&v| v != 0)
+                        .map(|v| le_u32_to_ipv4(v).to_string())
+                        .unwrap_or_default();
+                    parts.push(format!("gateway=\"{gw_str}\""));
+                }
+                if msg.get_bool(0x0E) == Some(true) {
+                    parts.push("dns-server=\"\"".to_string());
+                } else if let Some(dns) = msg.get_u32_array(0x04) {
+                    let csv: Vec<String> = dns
+                        .iter()
+                        .copied()
+                        .filter(|&v| v != 0)
+                        .map(|v| le_u32_to_ipv4(v).to_string())
+                        .collect();
+                    parts.push(format!("dns-server=\"{}\"", csv.join(",")));
+                }
+                if let Some(dom) = msg.get_text(0x06) {
+                    parts.push(format!("domain=\"{}\"", escape_q(&dom)));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = guard.execute(
+                        &format!("/ip dhcp-server network set {} {}", rec.id, parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
             }
             base_reply(msg)
         }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing dhcp network id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let nets = guard.backend().list_dhcp_networks();
+            for id in ids {
+                let Some(rec) = nets.iter().find(|n| stable_obj_id(&n.id) == id) else {
+                    return error_reply(msg, ERR_NO_ITEM, "DHCP network not found");
+                };
+                if let Err(e) = guard.execute(
+                    &format!("/ip dhcp-server network remove {}", rec.id),
+                    &session.username,
+                ) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
         _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp network command"),
     }
+}
+
+struct LiveDynamicLease {
+    ip: String,
+    mac: String,
+    server: String,
+    hostname: String,
+    expires_secs: u32,
+}
+
+fn read_live_dhcp_leases() -> Vec<LiveDynamicLease> {
+    let mut out = Vec::new();
+    if let Ok(tsv) = std::fs::read_to_string("/run/openros-dhcp-leases.tsv") {
+        for line in tsv.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 5 {
+                out.push(LiveDynamicLease {
+                    ip: cols[0].to_string(),
+                    mac: cols[1].to_ascii_lowercase(),
+                    server: cols[2].to_string(),
+                    hostname: cols[3].to_string(),
+                    expires_secs: cols[4].parse::<u32>().unwrap_or(0),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn format_mac_raw(bytes: &[u8]) -> Option<String> {
+    if bytes.len() != 6 {
+        return None;
+    }
+    Some(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    ))
+}
+
+fn build_dhcp_lease_objs(
+    servers: &[openros_sys::DhcpServerRecord],
+    static_leases: &[openros_sys::DhcpLeaseRecord],
+    live_leases: &[LiveDynamicLease],
+) -> Vec<M2Message> {
+    let mut objs = Vec::new();
+    let mut seen_macs = std::collections::BTreeSet::new();
+
+    for l in static_leases {
+        let mac_lc = l.mac_address.to_ascii_lowercase();
+        seen_macs.insert(mac_lc.clone());
+        let live = live_leases.iter().find(|d| d.mac == mac_lc);
+
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, stable_obj_id(&l.id));
+        if let Ok(ip) = Ipv4Addr::from_str(&l.address) {
+            o.add_u32(0x65, ipv4_to_le_u32(ip));
+        }
+        let mac_bytes: Vec<u8> = l
+            .mac_address
+            .split(':')
+            .filter_map(|p| u8::from_str_radix(p, 16).ok())
+            .collect();
+        if mac_bytes.len() == 6 {
+            o.add_raw(0x64, mac_bytes.clone());
+        }
+        let srv_id = servers
+            .iter()
+            .find(|s| s.name == l.server)
+            .map(|s| stable_obj_id(&s.id))
+            .unwrap_or(0);
+        o.add_u32(0x79, srv_id);
+        if let Some(act) = live {
+            if let Ok(aip) = Ipv4Addr::from_str(&act.ip) {
+                o.add_u32(0x6F, ipv4_to_le_u32(aip));
+            }
+            if mac_bytes.len() == 6 {
+                o.add_raw(0x70, mac_bytes);
+            }
+            if !act.hostname.is_empty() {
+                o.add_string(0x73, &act.hostname);
+            }
+            if let Some(asrv) = servers.iter().find(|s| s.name == act.server) {
+                o.add_u32(0x66, stable_obj_id(&asrv.id));
+            }
+            o.add_u32(0x67, act.expires_secs);
+            o.add_u32(0x68, 4); // bound
+        } else {
+            o.add_u32(0x68, 0); // waiting
+        }
+        o.add_bool(STD_DISABLED, l.disabled);
+        o.add_bool(STD_DYNAMIC, false);
+        if !l.comment.is_empty() {
+            o.add_string(STD_COMMENT, &l.comment);
+        }
+        objs.push(o);
+    }
+
+    for act in live_leases {
+        if seen_macs.contains(&act.mac) {
+            continue;
+        }
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, stable_obj_id(&format!("dyn-lease-{}", act.mac)));
+        if let Ok(ip) = Ipv4Addr::from_str(&act.ip) {
+            let le = ipv4_to_le_u32(ip);
+            o.add_u32(0x65, le);
+            o.add_u32(0x6F, le);
+        }
+        let mac_bytes: Vec<u8> = act
+            .mac
+            .split(':')
+            .filter_map(|p| u8::from_str_radix(p, 16).ok())
+            .collect();
+        if mac_bytes.len() == 6 {
+            o.add_raw(0x64, mac_bytes.clone());
+            o.add_raw(0x70, mac_bytes);
+        }
+        let srv_id = servers
+            .iter()
+            .find(|s| s.name == act.server)
+            .map(|s| stable_obj_id(&s.id))
+            .unwrap_or(0);
+        o.add_u32(0x79, srv_id);
+        if srv_id != 0 {
+            o.add_u32(0x66, srv_id);
+        }
+        if !act.hostname.is_empty() {
+            o.add_string(0x73, &act.hostname);
+        }
+        o.add_u32(0x67, act.expires_secs);
+        o.add_u32(0x68, 4); // bound
+        o.add_bool(STD_DISABLED, false);
+        o.add_bool(STD_DYNAMIC, true);
+        objs.push(o);
+    }
+    objs
 }
 
 pub(crate) fn handle_dhcp_leases<B: SystemBackend>(
@@ -1322,53 +2053,858 @@ pub(crate) fn handle_dhcp_leases<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
     match cmd {
-        STD_LIST => {
-            let guard = engine.lock().expect("engine mutex poisoned");
-            let servers = guard.backend().list_dhcp_servers();
-            let leases = guard.backend().list_dhcp_leases();
-            let mut objs = Vec::new();
-            for l in &leases {
-                let mut o = M2Message::new();
-                o.add_u32(STD_ID, stable_obj_id(&l.id));
-                if let Ok(ip) = Ipv4Addr::from_str(&l.address) {
-                    o.add_u32(0x65, ipv4_to_le_u32(ip));
+        STD_LIST | STD_GET => {
+            let (servers, leases) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                (
+                    guard.backend().list_dhcp_servers(),
+                    guard.backend().list_dhcp_leases(),
+                )
+            };
+            let live = read_live_dhcp_leases();
+            let objs = build_dhcp_lease_objs(&servers, &leases, &live);
+            if cmd == STD_GET {
+                if let Some(target_id) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(target_id))
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
                 }
-                let mac_bytes: Vec<u8> = l
-                    .mac_address
-                    .split(':')
-                    .filter_map(|p| u8::from_str_radix(p, 16).ok())
-                    .collect();
-                if mac_bytes.len() == 6 {
-                    o.add_raw(0x64, mac_bytes);
-                }
-                if let Some(s) = servers.iter().find(|s| s.name == l.server) {
-                    o.add_u32(0x79, stable_obj_id(&s.id));
-                }
-                o.add_bool(STD_DISABLED, l.disabled);
-                o.add_bool(STD_DYNAMIC, false);
-                objs.push(o);
+                return error_reply(msg, ERR_NO_ITEM, "DHCP lease not found");
             }
             list_reply(msg, objs)
         }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing dhcp lease id");
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => {
+            let mut rep = base_reply(msg);
+            rep.add_bool(STD_FINISHED, true);
+            rep
+        }
+        STD_ADD => {
+            let Some(ip_le) = msg.get_u32(0x65).filter(|&v| v != 0) else {
+                return error_reply(msg, ERR_FAILED, "Missing lease IPv4 address");
+            };
+            let Some(mac_str) = msg.get_raw(0x64).and_then(format_mac_raw) else {
+                return error_reply(msg, ERR_FAILED, "Missing lease MAC address");
             };
             let mut guard = engine.lock().expect("engine mutex poisoned");
-            let leases = guard.backend().list_dhcp_leases();
-            let Some(rec) = leases.iter().find(|l| stable_obj_id(&l.id) == id) else {
-                return error_reply(msg, ERR_NO_ITEM, "DHCP lease not found");
-            };
-            if let Err(e) = guard.execute(
-                &format!("/ip dhcp-server lease remove {}", rec.id),
+            let servers = guard.backend().list_dhcp_servers();
+            let srv_name = msg
+                .get_u32(0x79)
+                .filter(|&id| id != 0)
+                .and_then(|id| servers.iter().find(|s| stable_obj_id(&s.id) == id))
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let mut parts = vec![
+                format!("address={}", le_u32_to_ipv4(ip_le)),
+                format!("mac-address={mac_str}"),
+            ];
+            if !srv_name.is_empty() {
+                parts.push(format!("server=\"{}\"", escape_q(&srv_name)));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
+            match guard.execute(
+                &format!("/ip dhcp-server lease add {}", parts.join(" ")),
                 &session.username,
             ) {
-                return error_reply(msg, ERR_FAILED, &e);
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing dhcp lease id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let servers = guard.backend().list_dhcp_servers();
+            let leases = guard.backend().list_dhcp_leases();
+            for id in ids {
+                let Some(rec) = leases.iter().find(|l| stable_obj_id(&l.id) == id) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Static DHCP lease not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(ip_le) = msg.get_u32(0x65).filter(|&v| v != 0) {
+                    parts.push(format!("address={}", le_u32_to_ipv4(ip_le)));
+                }
+                if let Some(mac_str) = msg.get_raw(0x64).and_then(format_mac_raw) {
+                    parts.push(format!("mac-address={mac_str}"));
+                }
+                if let Some(srv_id) = msg.get_u32(0x79) {
+                    let srv_name = if srv_id == 0 {
+                        String::new()
+                    } else {
+                        servers
+                            .iter()
+                            .find(|s| stable_obj_id(&s.id) == srv_id)
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default()
+                    };
+                    parts.push(format!("server=\"{}\"", escape_q(&srv_name)));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = guard.execute(
+                        &format!("/ip dhcp-server lease set {} {}", rec.id, parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
             }
             base_reply(msg)
         }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        3 => {
+            // Make Static (convert a dynamic lease into a static lease reservation)
+            let ids = msg.get_target_ids();
+            let live = read_live_dhcp_leases();
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            for id in ids {
+                if let Some(act) = live
+                    .iter()
+                    .find(|d| stable_obj_id(&format!("dyn-lease-{}", d.mac)) == id)
+                {
+                    let mut cmd_str = format!(
+                        "/ip dhcp-server lease add address={} mac-address={}",
+                        act.ip, act.mac
+                    );
+                    if !act.server.is_empty() {
+                        cmd_str.push_str(&format!(" server=\"{}\"", escape_q(&act.server)));
+                    }
+                    if let Err(e) = guard.execute(&cmd_str, &session.username) {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+            }
+            base_reply(msg)
+        }
+        2 => base_reply(msg), // Check Status
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing dhcp lease id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let leases = guard.backend().list_dhcp_leases();
+            for id in ids {
+                if let Some(rec) = leases.iter().find(|l| stable_obj_id(&l.id) == id) {
+                    if let Err(e) = guard.execute(
+                        &format!("/ip dhcp-server lease remove {}", rec.id),
+                        &session.username,
+                    ) {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
         _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp lease command"),
+    }
+}
+
+pub(crate) fn handle_dhcp_config<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_ITEM_GET | STD_GET => {
+            let row = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend()
+                    .list_generic("ip/dhcp-server/config")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            };
+            let store_secs = row
+                .get("store-leases-disk")
+                .map(|s| {
+                    if s == "immediately" {
+                        0
+                    } else if s == "never" {
+                        u32::MAX
+                    } else {
+                        openros_daemons::dhcp_server::parse_lease_time_secs(s)
+                    }
+                })
+                .unwrap_or(300);
+            let mut rep = base_reply(msg);
+            rep.add_u32(0x01, store_secs);
+            rep.add_bool(0x03, row.get("accounting").map(String::as_str) == Some("yes"));
+            rep.add_u32(
+                0x02,
+                row.get("interim-update")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0),
+            );
+            rep
+        }
+        STD_ITEM_SET | STD_SET => {
+            let mut parts = Vec::new();
+            if let Some(v) = msg.get_u32(0x01) {
+                let s = if v == 0 {
+                    "immediately".to_string()
+                } else if v == u32::MAX {
+                    "never".to_string()
+                } else {
+                    format_lease_time_secs(v)
+                };
+                parts.push(format!("store-leases-disk={s}"));
+            }
+            if let Some(acc) = msg.get_bool(0x03) {
+                parts.push(format!("accounting={}", if acc { "yes" } else { "no" }));
+            }
+            if let Some(iu) = msg.get_u32(0x02) {
+                parts.push(format!("interim-update={iu}"));
+            }
+            if !parts.is_empty() {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                if let Err(e) = g.execute(
+                    &format!("/ip dhcp-server config set {}", parts.join(" ")),
+                    &session.username,
+                ) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp config command"),
+    }
+}
+
+pub(crate) fn handle_dhcp_options<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST | STD_GET => {
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic("ip/dhcp-server/option")
+            };
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .map(|r| {
+                    let mut o = M2Message::new();
+                    let rid = r.get(".id").map(String::as_str).unwrap_or("");
+                    o.add_u32(STD_ID, stable_obj_id(rid));
+                    if let Some(n) = r.get("name") {
+                        o.add_string(STD_NAME, n);
+                    }
+                    if let Some(c) = r.get("code").and_then(|s| s.parse::<u32>().ok()) {
+                        o.add_u32(0x01, c);
+                    }
+                    if let Some(v) = r.get("value") {
+                        o.add_string(0x02, v);
+                    }
+                    o.add_bool(0x04, r.get("force").map(String::as_str) == Some("yes"));
+                    if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+                        o.add_string(STD_COMMENT, c);
+                    }
+                    o
+                })
+                .collect();
+            if cmd == STD_GET {
+                if let Some(id) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(id))
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "DHCP option not found");
+            }
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let name = msg.get_text(STD_NAME).unwrap_or_else(|| "opt1".into());
+            let code = msg.get_u32(0x01).unwrap_or(1);
+            let val = msg.get_text(0x02).unwrap_or_default();
+            let mut parts = vec![
+                format!("name=\"{}\"", escape_q(&name)),
+                format!("code={code}"),
+                format!("value=\"{}\"", escape_q(&val)),
+            ];
+            if let Some(f) = msg.get_bool(0x04) {
+                parts.push(format!("force={}", if f { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            match g.execute(
+                &format!("/ip dhcp-server option add {}", parts.join(" ")),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/dhcp-server/option");
+            for id in ids {
+                let Some(rid) = rows
+                    .iter()
+                    .filter_map(|r| r.get(".id"))
+                    .find(|rid| stable_obj_id(rid) == id)
+                else {
+                    continue;
+                };
+                let mut parts = Vec::new();
+                if let Some(n) = msg.get_text(STD_NAME) {
+                    parts.push(format!("name=\"{}\"", escape_q(&n)));
+                }
+                if let Some(c) = msg.get_u32(0x01) {
+                    parts.push(format!("code={c}"));
+                }
+                if let Some(v) = msg.get_text(0x02) {
+                    parts.push(format!("value=\"{}\"", escape_q(&v)));
+                }
+                if let Some(f) = msg.get_bool(0x04) {
+                    parts.push(format!("force={}", if f { "yes" } else { "no" }));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = g.execute(
+                        &format!("/ip dhcp-server option set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/dhcp-server/option");
+            for id in ids {
+                if let Some(rid) = rows
+                    .iter()
+                    .filter_map(|r| r.get(".id"))
+                    .find(|rid| stable_obj_id(rid) == id)
+                {
+                    let _ = g.execute(
+                        &format!("/ip dhcp-server option remove {rid}"),
+                        &session.username,
+                    );
+                }
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp option command"),
+    }
+}
+
+pub(crate) fn handle_dhcp_option_sets<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST | STD_GET => {
+            let (rows, opts) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic("ip/dhcp-server/option/sets"),
+                    g.backend().list_generic("ip/dhcp-server/option"),
+                )
+            };
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .map(|r| {
+                    let mut o = M2Message::new();
+                    let rid = r.get(".id").map(String::as_str).unwrap_or("");
+                    o.add_u32(STD_ID, stable_obj_id(rid));
+                    if let Some(n) = r.get("name") {
+                        o.add_string(STD_NAME, n);
+                    }
+                    if let Some(opt_csv) = r.get("options") {
+                        let oids: Vec<u32> = opt_csv
+                            .split(',')
+                            .map(str::trim)
+                            .filter_map(|name| {
+                                opts.iter()
+                                    .find(|opt| opt.get("name").map(String::as_str) == Some(name))
+                                    .and_then(|opt| opt.get(".id"))
+                                    .map(|id| stable_obj_id(id))
+                            })
+                            .collect();
+                        if !oids.is_empty() {
+                            o.add_u32_array(0x01, oids);
+                        }
+                    }
+                    if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+                        o.add_string(STD_COMMENT, c);
+                    }
+                    o
+                })
+                .collect();
+            if cmd == STD_GET {
+                if let Some(id) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(id))
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "DHCP option set not found");
+            }
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let name = msg.get_text(STD_NAME).unwrap_or_else(|| "set1".into());
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let opts = g.backend().list_generic("ip/dhcp-server/option");
+            let opt_names: Vec<String> = msg
+                .get_u32_array(0x01)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|&oid| {
+                    opts.iter()
+                        .find(|r| r.get(".id").map(|id| stable_obj_id(id)) == Some(oid))
+                        .and_then(|r| r.get("name").cloned())
+                })
+                .collect();
+            let mut parts = vec![format!("name=\"{}\"", escape_q(&name))];
+            if !opt_names.is_empty() {
+                parts.push(format!("options=\"{}\"", escape_q(&opt_names.join(","))));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
+            match g.execute(
+                &format!("/ip dhcp-server option sets add {}", parts.join(" ")),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/dhcp-server/option/sets");
+            let opts = g.backend().list_generic("ip/dhcp-server/option");
+            for id in ids {
+                let Some(rid) = rows
+                    .iter()
+                    .filter_map(|r| r.get(".id"))
+                    .find(|rid| stable_obj_id(rid) == id)
+                else {
+                    continue;
+                };
+                let mut parts = Vec::new();
+                if let Some(n) = msg.get_text(STD_NAME) {
+                    parts.push(format!("name=\"{}\"", escape_q(&n)));
+                }
+                if let Some(arr) = msg.get_u32_array(0x01) {
+                    let opt_names: Vec<String> = arr
+                        .iter()
+                        .filter_map(|&oid| {
+                            opts.iter()
+                                .find(|r| r.get(".id").map(|id| stable_obj_id(id)) == Some(oid))
+                                .and_then(|r| r.get("name").cloned())
+                        })
+                        .collect();
+                    parts.push(format!("options=\"{}\"", escape_q(&opt_names.join(","))));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = g.execute(
+                        &format!("/ip dhcp-server option sets set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/dhcp-server/option/sets");
+            for id in ids {
+                if let Some(rid) = rows
+                    .iter()
+                    .filter_map(|r| r.get(".id"))
+                    .find(|rid| stable_obj_id(rid) == id)
+                {
+                    let _ = g.execute(
+                        &format!("/ip dhcp-server option sets remove {rid}"),
+                        &session.username,
+                    );
+                }
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp option set command"),
+    }
+}
+
+pub(crate) fn handle_dhcp_option_matcher<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST | STD_GET => {
+            let (rows, servers, pools) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic("ip/dhcp-server/matcher"),
+                    g.backend().list_dhcp_servers(),
+                    g.backend().list_pools(),
+                )
+            };
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .map(|r| {
+                    let mut o = M2Message::new();
+                    let rid = r.get(".id").map(String::as_str).unwrap_or("");
+                    o.add_u32(STD_ID, stable_obj_id(rid));
+                    if let Some(n) = r.get("name") {
+                        o.add_string(STD_NAME, n);
+                    }
+                    let srv_id = r
+                        .get("server")
+                        .and_then(|sn| servers.iter().find(|s| s.name == *sn))
+                        .map(|s| stable_obj_id(&s.id))
+                        .unwrap_or(u32::MAX);
+                    o.add_u32(0x03, srv_id);
+                    let pool_id = r
+                        .get("address-pool")
+                        .and_then(|pn| pools.iter().find(|p| p.name == *pn))
+                        .map(|p| stable_obj_id(&p.id))
+                        .unwrap_or(0);
+                    o.add_u32(0x02, pool_id);
+                    if let Some(c) = r.get("code").and_then(|s| s.parse::<u32>().ok()) {
+                        o.add_u32(0x06, c);
+                    }
+                    if let Some(v) = r.get("value") {
+                        o.add_string(0x64, v);
+                    }
+                    o.add_u32(
+                        0x07,
+                        if r.get("matching-type").map(String::as_str) == Some("substring") {
+                            1
+                        } else {
+                            0
+                        },
+                    );
+                    o.add_bool(STD_DISABLED, r.get("disabled").map(String::as_str) == Some("yes"));
+                    if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+                        o.add_string(STD_COMMENT, c);
+                    }
+                    o
+                })
+                .collect();
+            if cmd == STD_GET {
+                if let Some(id) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(id))
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "DHCP option matcher not found");
+            }
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let name = msg.get_text(STD_NAME).unwrap_or_else(|| "match1".into());
+            let code = msg.get_u32(0x06).unwrap_or(60);
+            let val = msg.get_text(0x64).unwrap_or_default();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let servers = g.backend().list_dhcp_servers();
+            let pools = g.backend().list_pools();
+            let mut parts = vec![
+                format!("name=\"{}\"", escape_q(&name)),
+                format!("code={code}"),
+                format!("value=\"{}\"", escape_q(&val)),
+            ];
+            if let Some(sid) = msg.get_u32(0x03).filter(|&v| v != u32::MAX)
+                && let Some(s) = servers.iter().find(|s| stable_obj_id(&s.id) == sid)
+            {
+                parts.push(format!("server=\"{}\"", escape_q(&s.name)));
+            }
+            if let Some(pid) = msg.get_u32(0x02).filter(|&v| v != 0)
+                && let Some(p) = pools.iter().find(|p| stable_obj_id(&p.id) == pid)
+            {
+                parts.push(format!("address-pool=\"{}\"", escape_q(&p.name)));
+            }
+            if let Some(mt) = msg.get_u32(0x07) {
+                parts.push(format!(
+                    "matching-type={}",
+                    if mt == 1 { "substring" } else { "exact" }
+                ));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
+            match g.execute(
+                &format!("/ip dhcp-server matcher add {}", parts.join(" ")),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET | STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/dhcp-server/matcher");
+            for id in ids {
+                let Some(rid) = rows
+                    .iter()
+                    .filter_map(|r| r.get(".id"))
+                    .find(|rid| stable_obj_id(rid) == id)
+                else {
+                    continue;
+                };
+                if cmd == STD_REMOVE {
+                    let _ = g.execute(
+                        &format!("/ip dhcp-server matcher remove {rid}"),
+                        &session.username,
+                    );
+                } else {
+                    let mut parts = Vec::new();
+                    if let Some(n) = msg.get_text(STD_NAME) {
+                        parts.push(format!("name=\"{}\"", escape_q(&n)));
+                    }
+                    if let Some(c) = msg.get_u32(0x06) {
+                        parts.push(format!("code={c}"));
+                    }
+                    if let Some(v) = msg.get_text(0x64) {
+                        parts.push(format!("value=\"{}\"", escape_q(&v)));
+                    }
+                    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT) {
+                        parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                    }
+                    if !parts.is_empty() {
+                        let _ = g.execute(
+                            &format!("/ip dhcp-server matcher set {rid} {}", parts.join(" ")),
+                            &session.username,
+                        );
+                    }
+                }
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp option matcher command"),
+    }
+}
+
+pub(crate) fn handle_dhcp_alerts<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST | STD_GET => {
+            let (rows, ifaces) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic("ip/dhcp-server/alert"),
+                    g.backend().list_interfaces(),
+                )
+            };
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .map(|r| {
+                    let mut o = M2Message::new();
+                    let rid = r.get(".id").map(String::as_str).unwrap_or("");
+                    o.add_u32(STD_ID, stable_obj_id(rid));
+                    if let Some(ifn) = r.get("interface")
+                        && let Some(pos) = ifaces.iter().position(|i| i.name == *ifn)
+                    {
+                        o.add_u32(0x01, (pos + 1) as u32);
+                    }
+                    if let Some(t) = r.get("alert-timeout") {
+                        o.add_u32(
+                            0x04,
+                            openros_daemons::dhcp_server::parse_lease_time_secs(t),
+                        );
+                    }
+                    if let Some(sc) = r.get("on-alert") {
+                        o.add_string(0x03, sc);
+                    }
+                    o.add_bool(STD_DISABLED, r.get("disabled").map(String::as_str) == Some("yes"));
+                    if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+                        o.add_string(STD_COMMENT, c);
+                    }
+                    o
+                })
+                .collect();
+            if cmd == STD_GET {
+                if let Some(id) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(id))
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "DHCP alert not found");
+            }
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
+            let iface_id = msg.get_u32(0x01).unwrap_or(1);
+            let Some(iface) = ifaces.get(iface_id.saturating_sub(1) as usize) else {
+                return error_reply(msg, ERR_NO_ITEM, "Interface not found");
+            };
+            let mut parts = vec![format!("interface={}", iface.name)];
+            if let Some(t) = msg.get_u32(0x04).filter(|&v| v > 0) {
+                parts.push(format!("alert-timeout={}", format_lease_time_secs(t)));
+            }
+            if let Some(sc) = msg.get_text(0x03) {
+                parts.push(format!("on-alert=\"{}\"", escape_q(&sc)));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
+            match g.execute(
+                &format!("/ip dhcp-server alert add {}", parts.join(" ")),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET | STD_REMOVE | 1 => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/dhcp-server/alert");
+            for id in ids {
+                let Some(rid) = rows
+                    .iter()
+                    .filter_map(|r| r.get(".id"))
+                    .find(|rid| stable_obj_id(rid) == id)
+                else {
+                    continue;
+                };
+                if cmd == STD_REMOVE {
+                    let _ = g.execute(
+                        &format!("/ip dhcp-server alert remove {rid}"),
+                        &session.username,
+                    );
+                } else if cmd == STD_SET {
+                    let mut parts = Vec::new();
+                    if let Some(t) = msg.get_u32(0x04).filter(|&v| v > 0) {
+                        parts.push(format!("alert-timeout={}", format_lease_time_secs(t)));
+                    }
+                    if let Some(sc) = msg.get_text(0x03) {
+                        parts.push(format!("on-alert=\"{}\"", escape_q(&sc)));
+                    }
+                    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT) {
+                        parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                    }
+                    if !parts.is_empty() {
+                        let _ = g.execute(
+                            &format!("/ip dhcp-server alert set {rid} {}", parts.join(" ")),
+                            &session.username,
+                        );
+                    }
+                }
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp alert command"),
     }
 }
 

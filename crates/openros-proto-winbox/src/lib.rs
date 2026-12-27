@@ -28,8 +28,9 @@ use crate::m2::{
     ERR_FAILED, ERR_NO_ITEM, ERR_UNSUPPORTED, M2Message, MEPTY_DATA, MEPTY_LOGIN, MEPTY_LOGOUT,
     MEPTY_RESIZE, STD_ADD, STD_CANCEL, STD_CAPABILITIES, STD_COMMENT, STD_COUNT, STD_DEAD,
     STD_DISABLED, STD_DYNAMIC, STD_FINISHED, STD_FLAGS, STD_FRESH, STD_GET, STD_ID, STD_ITEM_GET,
-    STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_OBJECTS, STD_REMOVE, STD_SET, STD_START,
-    STD_SUBSCRIBE, STD_UNSUBSCRIBE, SYS_BANNER, SYS_CMD, SYS_ERRNO, SYS_ERRSTR, SYS_FROM,
+    STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_OBJECTS, STD_REMOVE, STD_SET, STD_SETUP,
+    STD_START, STD_SUBSCRIBE, STD_UNSUBSCRIBE, SYS_BANNER, SYS_CMD, SYS_ERRNO, SYS_ERRSTR,
+    SYS_FROM,
     SYS_REQID, SYS_STATUS, SYS_TO, SYS_TYPE,
 };
 use crate::transport::{decrypt_frame, encrypt_wire};
@@ -363,7 +364,16 @@ async fn handle_client<B: SystemBackend>(
                 let mut replies = dispatch_message(&mut session, &msg, &engine);
                 let is_mutation = matches!(
                     cmd,
-                    STD_ADD | STD_SET | STD_REMOVE | STD_MOVE | STD_ITEM_SET | 1 | 2 | 3 | 10
+                    STD_ADD
+                        | STD_SET
+                        | STD_REMOVE
+                        | STD_MOVE
+                        | STD_SETUP
+                        | STD_ITEM_SET
+                        | 1
+                        | 2
+                        | 3
+                        | 10
                 ) || (to == [76] && cmd == MEPTY_DATA)
                     || (to == [17] && (0x80001..=0x80005).contains(&cmd));
                 if is_mutation {
@@ -519,6 +529,7 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [27, 31]
             | [27, 61]
             | [27, 104]
+            | [23, 5]
     );
     let is_firewall_table = matches!(
         to,
@@ -579,6 +590,16 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         }
         if to == [19, 1] {
             cmds.push((1, true)); // Sign Certificate
+        }
+        if to == [23, 0] {
+            cmds.push((STD_SETUP, true)); // DHCP Setup Wizard
+        }
+        if to == [23, 1] {
+            cmds.push((2, false)); // Check Status
+            cmds.push((3, true)); // Make Static
+        }
+        if to == [43, 3] {
+            cmds.push((1, true)); // Reset Alert
         }
     }
     let entries: Vec<M2Message> = cmds
@@ -913,11 +934,18 @@ fn dispatch_message<B: SystemBackend>(
         ([20, 90], _) => vec![handle_interface_lists(session, msg, cmd, engine)],
         // VRFs ([20, 101])
         ([20, 101], STD_LIST | STD_GET) => vec![handle_vrfs(msg, cmd, engine)],
-        // DHCP Client ([43, 1]), Server ([23, 0]), Leases ([23, 1]), Networks ([23, 2])
+        // DHCP Client ([43, 1]), Alerts ([43, 3]), Server ([23, 0]), Leases ([23, 1]),
+        // Networks ([23, 2]), Config ([23, 5]), Options ([23, 6]), Option Sets ([23, 9]),
+        // Option Matcher ([23, 13])
         ([43, 1], _) => vec![windows::handle_dhcp_clients(session, msg, cmd, engine)],
+        ([43, 3], _) => vec![windows::handle_dhcp_alerts(session, msg, cmd, engine)],
         ([23, 0], _) => vec![windows::handle_dhcp_servers(session, msg, cmd, engine)],
         ([23, 1], _) => vec![windows::handle_dhcp_leases(session, msg, cmd, engine)],
         ([23, 2], _) => vec![windows::handle_dhcp_networks(session, msg, cmd, engine)],
+        ([23, 5], _) => vec![windows::handle_dhcp_config(session, msg, cmd, engine)],
+        ([23, 6], _) => vec![windows::handle_dhcp_options(session, msg, cmd, engine)],
+        ([23, 9], _) => vec![windows::handle_dhcp_option_sets(session, msg, cmd, engine)],
+        ([23, 13], _) => vec![windows::handle_dhcp_option_matcher(session, msg, cmd, engine)],
         // IPv4 Routes ([44, 21])
         ([44, 21], _) => vec![handle_ip_routes(session, msg, cmd, engine)],
         // IP Services ([68, 1])
@@ -5148,5 +5176,100 @@ mod tests {
             println!("WinBox 4 System Resources version: {ver}");
             assert!(ver.starts_with("7.3 "), "Expected version 7.3, got {ver}");
         });
+    }
+
+    #[test]
+    fn winbox_dhcp_setup_wizard_and_full_crud() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/ip address add address=192.168.211.1/24 interface=ether2", "admin")
+                .unwrap();
+        }
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Capabilities on [23, 0] must advertise STD_SETUP (0x00FE_0008)
+        let mut cap_req = M2Message::new();
+        cap_req.add_u32_array(SYS_TO, vec![23, 0]);
+        cap_req.add_u32(SYS_CMD, STD_CAPABILITIES);
+        let cap_rep = dispatch_message(&mut session, &cap_req, &engine);
+        let cap_ids: Vec<u32> = cap_rep[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                crate::m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(
+                    arr.iter()
+                        .filter_map(|m| m.get_u32(STD_ID))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(cap_ids.contains(&STD_SETUP), "DHCP Server must advertise STD_SETUP");
+
+        // 2. Step through WinBox 4 DHCP Setup wizard on ether2 (index 2)
+        let mut cur_state = M2Message::new();
+        cur_state.add_u32(0x0B, 2); // ether2
+        let mut cur_page = 1u32;
+        let mut finished = false;
+        for _ in 0..10 {
+            let mut req = M2Message::new();
+            req.add_u32_array(SYS_TO, vec![23, 0]);
+            req.add_u32(SYS_CMD, STD_SETUP);
+            req.add_u32(crate::m2::STD_SETUP_PAGE, cur_page);
+            req.add_msg(crate::m2::STD_SETUP_STATE, cur_state.clone());
+            let rep = dispatch_message(&mut session, &req, &engine);
+            assert!(
+                rep[0].get_u32(SYS_ERRNO).is_none(),
+                "DHCP Setup page {cur_page} failed: {:?}",
+                rep[0].get_text(SYS_ERRSTR)
+            );
+            if rep[0].get_bool(STD_FINISHED) == Some(true) {
+                finished = true;
+                break;
+            }
+            cur_page = rep[0].get_u32(crate::m2::STD_SETUP_PAGE).unwrap();
+            cur_state = rep[0]
+                .get_msg(crate::m2::STD_SETUP_STATE)
+                .cloned()
+                .unwrap_or_default();
+        }
+        assert!(finished, "DHCP Setup wizard must complete with STD_FINISHED=true");
+
+        // 3. Verify wizard created Pool, Network, and DHCP Server
+        let (pools, nets, servers) = {
+            let g = engine.lock().unwrap();
+            let b = g.backend();
+            (b.list_pools(), b.list_dhcp_networks(), b.list_dhcp_servers())
+        };
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].ranges, "192.168.211.2-192.168.211.254");
+        assert_eq!(nets.len(), 1);
+        assert_eq!(nets[0].address, "192.168.211.0/24");
+        assert_eq!(nets[0].gateway, "192.168.211.1");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].interface, "ether2");
+        assert_eq!(servers[0].address_pool, pools[0].name);
+
+        // 4. Verify STD_SET (disable/enable) on [23, 0] and STD_ADD on [23, 1] Leases & [23, 2] Networks
+        let srv_id = stable_obj_id(&servers[0].id);
+        let mut srv_set = M2Message::new();
+        srv_set.add_u32_array(SYS_TO, vec![23, 0]);
+        srv_set.add_u32(SYS_CMD, STD_SET);
+        srv_set.add_u32(STD_ID, srv_id);
+        srv_set.add_bool(STD_DISABLED, true);
+        let set_rep = dispatch_message(&mut session, &srv_set, &engine);
+        assert!(set_rep[0].get_u32(SYS_ERRNO).is_none());
+        assert!(engine.lock().unwrap().backend().list_dhcp_servers()[0].disabled);
+
+        let mut lease_add = M2Message::new();
+        lease_add.add_u32_array(SYS_TO, vec![23, 1]);
+        lease_add.add_u32(SYS_CMD, STD_ADD);
+        lease_add.add_u32(0x65, ipv4_to_le_u32(Ipv4Addr::new(192, 168, 211, 50)));
+        lease_add.add_raw(0x64, vec![0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        lease_add.add_u32(0x79, srv_id);
+        let la_rep = dispatch_message(&mut session, &lease_add, &engine);
+        assert!(la_rep[0].get_u32(SYS_ERRNO).is_none());
+        assert_eq!(engine.lock().unwrap().backend().list_dhcp_leases().len(), 1);
     }
 }

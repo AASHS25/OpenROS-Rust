@@ -2476,6 +2476,45 @@ pub mod native {
         ) -> Result<(), String> {
             self.shadow.set_dhcp_server_disabled(id_or_name, disabled)
         }
+        fn set_dhcp_server(
+            &mut self,
+            id_or_name: &str,
+            name: Option<String>,
+            interface: Option<String>,
+            address_pool: Option<String>,
+            lease_time: Option<String>,
+            disabled: Option<bool>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            let resolved_iface = if let Some(iface) = interface {
+                let r = self.resolve_interface_name(&iface)?;
+                let _ = self.find_ifindex(&r)?;
+                let mut snap = self.shadow.snapshot();
+                if !snap.interfaces.iter().any(|i| i.name == r) {
+                    snap.interfaces.push(InterfaceRecord {
+                        name: r.clone(),
+                        kind: "ether".into(),
+                        mtu: 1500,
+                        mac: "00:00:00:00:00:00".into(),
+                        running: true,
+                        disabled: false,
+                    });
+                    let _ = self.shadow.restore(snap);
+                }
+                Some(r)
+            } else {
+                None
+            };
+            self.shadow.set_dhcp_server(
+                id_or_name,
+                name,
+                resolved_iface,
+                address_pool,
+                lease_time,
+                disabled,
+                comment,
+            )
+        }
 
         fn list_dhcp_networks(&self) -> Vec<DhcpNetworkRecord> {
             self.shadow.list_dhcp_networks()
@@ -2490,6 +2529,18 @@ pub mod native {
         ) -> Result<String, String> {
             self.shadow
                 .add_dhcp_network(address, gateway, dns_server, domain, comment)
+        }
+        fn set_dhcp_network(
+            &mut self,
+            id_or_index: &str,
+            address: Option<String>,
+            gateway: Option<String>,
+            dns_server: Option<String>,
+            domain: Option<String>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            self.shadow
+                .set_dhcp_network(id_or_index, address, gateway, dns_server, domain, comment)
         }
         fn remove_dhcp_network(&mut self, id_or_index: &str) -> Result<(), String> {
             self.shadow.remove_dhcp_network(id_or_index)
@@ -2507,6 +2558,18 @@ pub mod native {
         ) -> Result<String, String> {
             self.shadow
                 .add_dhcp_lease(address, mac_address, server, comment)
+        }
+        fn set_dhcp_lease(
+            &mut self,
+            id_or_index: &str,
+            address: Option<String>,
+            mac_address: Option<String>,
+            server: Option<String>,
+            disabled: Option<bool>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            self.shadow
+                .set_dhcp_lease(id_or_index, address, mac_address, server, disabled, comment)
         }
         fn remove_dhcp_lease(&mut self, id_or_index: &str) -> Result<(), String> {
             self.shadow.remove_dhcp_lease(id_or_index)
