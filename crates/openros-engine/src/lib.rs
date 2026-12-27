@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 pub mod packages;
+pub mod proxy_lb;
 
 use openros_model::{MENUS, MenuSpec, Value, resolve_prefix};
 use openros_store::{ChangeHistory, ConfigStore};
@@ -2780,6 +2781,114 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::message(
                     "Update staged. System is rebooting to apply package upgrade...\n",
                 ))
+            }
+            ("tool/proxy-lb", "print" | "status") => {
+                let saved = self
+                    .backend
+                    .list_generic("tool/proxy-lb")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let enabled = saved.get("enabled").map(String::as_str).unwrap_or("no");
+                let maxconn = saved.get("maxconn").map(String::as_str).unwrap_or("4096");
+                let mode = saved.get("mode").map(String::as_str).unwrap_or("http");
+                let cfg_path = proxy_lb::config_path_for(&self.files_dir);
+                let st = if self.backend.backend_name() == "mock" {
+                    if enabled == "yes" { "running (mock)".into() } else { "stopped".into() }
+                } else {
+                    proxy_lb::status_summary()
+                };
+                let mut row = BTreeMap::new();
+                row.insert(".id".into(), "*PLB1".into());
+                row.insert("enabled".into(), enabled.into());
+                row.insert("maxconn".into(), maxconn.into());
+                row.insert("mode".into(), mode.into());
+                row.insert("status".into(), st.clone());
+                row.insert("config-file".into(), cfg_path.display().to_string());
+                let text = format!(
+                    "      enabled: {enabled}\n      maxconn: {maxconn}\n         mode: {mode}\n       status: {st}\n  config-file: {}\n",
+                    cfg_path.display()
+                );
+                Ok(CommandOutput {
+                    text,
+                    rows: vec![row],
+                })
+            }
+            ("tool/proxy-lb", "set") => {
+                let mut fields = self
+                    .backend
+                    .list_generic("tool/proxy-lb")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                for (k, v) in kv {
+                    fields.insert(k, v);
+                }
+                let existing = self.backend.list_generic("tool/proxy-lb");
+                if let Some(id) = existing.first().and_then(|r| r.get(".id")).cloned() {
+                    self.backend.set_generic("tool/proxy-lb", &id, fields)?;
+                } else {
+                    let _ = self.backend.add_generic("tool/proxy-lb", fields)?;
+                }
+                if self.backend.backend_name() != "mock" {
+                    let s = self
+                        .backend
+                        .list_generic("tool/proxy-lb")
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    let fe = self.backend.list_generic("tool/proxy-lb/frontend");
+                    let be = self.backend.list_generic("tool/proxy-lb/backend");
+                    let cfg = proxy_lb::render_haproxy_cfg(&s, &fe, &be);
+                    let en = s.get("enabled").map(String::as_str) == Some("yes");
+                    let path = proxy_lb::config_path_for(&self.files_dir);
+                    let _ = proxy_lb::write_and_reload(&path, &cfg, en);
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("tool/proxy-lb", "apply" | "reload") => {
+                let s = self
+                    .backend
+                    .list_generic("tool/proxy-lb")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                let fe = self.backend.list_generic("tool/proxy-lb/frontend");
+                let be = self.backend.list_generic("tool/proxy-lb/backend");
+                let cfg = proxy_lb::render_haproxy_cfg(&s, &fe, &be);
+                let en = s.get("enabled").map(String::as_str) == Some("yes");
+                let path = proxy_lb::config_path_for(&self.files_dir);
+                let msg = if self.backend.backend_name() == "mock" {
+                    format!("Rendered {} bytes of haproxy.cfg (mock)\n", cfg.len())
+                } else {
+                    format!("{}\n", proxy_lb::write_and_reload(&path, &cfg, en)?)
+                };
+                self.record_log("system,info", format!("{actor}: proxy-lb apply: {}", msg.trim()));
+                Ok(CommandOutput::message(msg))
+            }
+            ("tool/proxy-lb/frontend", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.entry("bind-address".into()).or_insert_with(|| "*".into());
+                fields.entry("bind-port".into()).or_insert_with(|| "8080".into());
+                fields.entry("mode".into()).or_insert_with(|| "http".into());
+                fields.entry("default-backend".into()).or_insert_with(String::new);
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("tool/proxy-lb/frontend", fields)?;
+                Ok(ret_output(id))
+            }
+            ("tool/proxy-lb/backend", "add") => {
+                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
+                let mut fields = kv.clone();
+                fields.insert("name".into(), name);
+                fields.entry("mode".into()).or_insert_with(|| "http".into());
+                fields.entry("balance".into()).or_insert_with(|| "roundrobin".into());
+                fields.entry("servers".into()).or_insert_with(String::new);
+                fields.entry("check".into()).or_insert_with(|| "yes".into());
+                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                let id = self.backend.add_generic("tool/proxy-lb/backend", fields)?;
+                Ok(ret_output(id))
             }
             ("disk", "print") => {
                 let disks = if self.backend.backend_name() == "mock" {
@@ -7527,6 +7636,9 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "system/script" => &["source"],
         "system/scheduler" => &["start-time", "start-date", "policy"],
         "system/package/update" => &["channel", "mode", "check-certificate", "ip-version", "package"],
+        "tool/proxy-lb" => &["enabled", "maxconn", "mode", "timeout-connect", "timeout-client", "timeout-server"],
+        "tool/proxy-lb/frontend" => &["name", "bind-address", "bind-port", "mode", "default-backend", "disabled", "comment"],
+        "tool/proxy-lb/backend" => &["name", "mode", "balance", "servers", "check", "disabled", "comment"],
         "ipv6/firewall/filter"
         | "ipv6/firewall/nat"
         | "ipv6/firewall/mangle"

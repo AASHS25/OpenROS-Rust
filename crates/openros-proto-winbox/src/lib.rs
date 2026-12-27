@@ -5,6 +5,7 @@
 //! - [`transport`]: AES-128-CBC + HMAC-SHA1 MAC-then-Encrypt chunked (`0x06`/`0xFF`) framing
 
 pub mod ecsrp5;
+pub mod extra_packages;
 pub mod m2;
 pub mod transport;
 mod windows;
@@ -586,6 +587,12 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [45, 1]
             | [97, 1]
             | [119, 1]
+            | [58, 1]
+            | [100, 1]
+            | [100, 2]
+            | [100, 13]
+            | [146, 5]
+            | [31, 4]
     );
     let is_firewall_table = matches!(
         to,
@@ -595,7 +602,18 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
     let is_torch = to == [45, 5];
     let is_readonly = matches!(
         to,
-        [3, 3] | [3, 4] | [3, 5] | [10, 1] | [20, 38] | [16, 3] | [24, 7] | [24, 29] | [84, 1]
+        [3, 3]
+            | [3, 4]
+            | [3, 5]
+            | [10, 1]
+            | [20, 38]
+            | [16, 3]
+            | [24, 7]
+            | [24, 29]
+            | [52, 1]
+            | [54, 2]
+            | [84, 1]
+            | [100, 12]
     );
     let is_removable_only = matches!(to, [27, 103]);
     let mut cmds: Vec<(u32, bool)> = vec![
@@ -630,6 +648,10 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         }
         if to == [97, 1] {
             cmds.push((1, false)); // Traffic Flow Status poll
+        }
+        if to == [58, 1] {
+            cmds.push((1, false)); // GPS Status poll
+            cmds.push((STD_POLL, false));
         }
         if to == [119, 1] {
             cmds.push((1, true)); // Traffic Gen Start
@@ -702,6 +724,21 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         }
         if to == [43, 3] {
             cmds.push((1, true)); // Reset Alert
+        }
+        if to == [146] {
+            cmds.push((2, true)); // Container Start
+            cmds.push((3, true)); // Container Stop
+            cmds.push((4, true)); // Container Repull
+            cmds.push((8, true)); // Container Shell/Action
+        }
+        if to == [143, 1] {
+            cmds.push((1, true)); // IoT MQTT Publish
+            cmds.push((2, true)); // IoT MQTT Connect
+            cmds.push((3, true)); // IoT MQTT Disconnect
+            cmds.push((5, true)); // IoT MQTT Clear
+        }
+        if to == [100, 4] {
+            cmds.push((1, true)); // User Manager Add Batch Users
         }
     }
     let entries: Vec<M2Message> = cmds
@@ -901,6 +938,38 @@ fn dispatch_message<B: SystemBackend>(
         ([97, 1], _) => vec![windows::handle_traffic_flow_settings(msg, cmd, engine)],
         ([97, 2], _) => vec![windows::handle_traffic_flow_targets(msg, cmd, engine)],
         ([28, 0], _) => vec![windows::handle_upnp_settings(msg, cmd, engine)],
+        // Extra Packages WinBox 4 Backends:
+        // System -> Ports ([52, 1]), GPS ([58, 1]), UPS ([54, 1], [54, 2])
+        ([52, 1], _) => vec![extra_packages::handle_system_ports(msg, cmd)],
+        ([58, 1], _) => vec![extra_packages::handle_gps(session, msg, cmd, engine)],
+        ([54, 1], _) => vec![extra_packages::handle_ups(session, msg, cmd, engine)],
+        ([54, 2], _) => vec![extra_packages::handle_ups_ports(msg, cmd)],
+        // Container ([146], [146, 1], [146, 3], [146, 4], [146, 5])
+        ([146], _) => vec![extra_packages::handle_container_actions(session, msg, cmd, engine)],
+        ([146, 1], _) => vec![extra_packages::handle_containers(session, msg, cmd, engine)],
+        ([146, 3], _) => vec![extra_packages::handle_container_envs(msg, cmd, engine)],
+        ([146, 4], _) => vec![extra_packages::handle_container_mounts(msg, cmd, engine)],
+        ([146, 5], _) => vec![extra_packages::handle_container_config(msg, cmd, engine)],
+        // User Manager / FreeRADIUS ([100, 1..=13])
+        ([100, 1], _) => vec![extra_packages::handle_userman_settings(msg, cmd, engine)],
+        ([100, 2], _) => vec![extra_packages::handle_userman_advanced(msg, cmd, engine)],
+        ([100, 3], _) => vec![extra_packages::handle_userman_routers(msg, cmd, engine)],
+        ([100, 4], _) => vec![extra_packages::handle_userman_users(msg, cmd, engine)],
+        ([100, 5], _) => vec![extra_packages::handle_userman_groups(msg, cmd, engine)],
+        ([100, 7], _) => vec![extra_packages::handle_userman_profiles(msg, cmd, engine)],
+        ([100, 8], _) => vec![extra_packages::handle_userman_user_profiles(msg, cmd, engine)],
+        ([100, 9], _) => vec![extra_packages::handle_userman_limitations(msg, cmd, engine)],
+        ([100, 10], _) => vec![extra_packages::handle_userman_profile_limits(msg, cmd, engine)],
+        ([100, 12], _) => vec![extra_packages::handle_userman_sessions(msg, cmd, engine)],
+        ([100, 13], _) => vec![extra_packages::handle_userman_database(msg, cmd, engine)],
+        // IoT / MQTT ([143, 1], [143, 2], [143, 3])
+        ([143, 1], _) => vec![extra_packages::handle_iot_mqtt_actions(msg, cmd, engine)],
+        ([143, 2], _) => vec![extra_packages::handle_iot_mqtt_brokers(msg, cmd, engine)],
+        ([143, 3], _) => vec![extra_packages::handle_iot_mqtt_subscriptions(msg, cmd, engine)],
+        // IPv6 -> ND / radvd ([31, 1], [31, 2], [31, 4])
+        ([31, 1], _) => vec![extra_packages::handle_ipv6_nd_interfaces(msg, cmd, engine)],
+        ([31, 2], _) => vec![extra_packages::handle_ipv6_nd_prefixes(msg, cmd, engine)],
+        ([31, 4], _) => vec![extra_packages::handle_ipv6_nd_settings(msg, cmd, engine)],
         // Quick Set modes
         ([120], 5) => {
             let mut rep = base_reply(msg);
@@ -5956,5 +6025,141 @@ mod tests {
             .filter_map(|m| m.get_u32(STD_ID))
             .collect();
         assert!(st_cmds.contains(&1) && st_cmds.contains(&2) && st_cmds.contains(&3));
+    }
+
+    #[test]
+    fn winbox_extra_packages_all_six_backends_and_config_renderers() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 0. System -> Ports ([52, 1]) dropdown
+        let mut ports_req = M2Message::new();
+        ports_req.add_u32_array(SYS_TO, vec![52, 1]);
+        ports_req.add_u32(SYS_CMD, STD_LIST);
+        let ports_rep = dispatch_message(&mut session, &ports_req, &engine);
+        assert!(ports_rep[0].get_msg_array(STD_OBJECTS).unwrap().len() >= 4);
+
+        // 1. GPS ([58, 1]) SET + GET + config render
+        let mut gps_set = M2Message::new();
+        gps_set.add_u32_array(SYS_TO, vec![58, 1]);
+        gps_set.add_u32(SYS_CMD, STD_ITEM_SET);
+        gps_set.add_bool(0x01, true);
+        gps_set.add_u32(0x02, 4); // usb1 (/dev/ttyACM0)
+        gps_set.add_bool(0x03, true);
+        assert!(dispatch_message(&mut session, &gps_set, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let mut gps_get = M2Message::new();
+        gps_get.add_u32_array(SYS_TO, vec![58, 1]);
+        gps_get.add_u32(SYS_CMD, STD_ITEM_GET);
+        let gps_rep = dispatch_message(&mut session, &gps_get, &engine);
+        assert_eq!(gps_rep[0].get_bool(0x01), Some(true));
+        assert_eq!(gps_rep[0].get_u32(0x02), Some(4));
+        let gps_row = engine.lock().unwrap().backend().list_generic("system/gps")[0].clone();
+        assert!(extra_packages::render_gps_conf(&gps_row).contains("GPS_DEV=\"/dev/ttyACM0\""));
+
+        // 2. UPS ([54, 1]) ADD + LIST + NUT ups.conf render
+        let mut ups_add = M2Message::new();
+        ups_add.add_u32_array(SYS_TO, vec![54, 1]);
+        ups_add.add_u32(SYS_CMD, STD_ADD);
+        ups_add.add_string(0x02, "apc-rack");
+        ups_add.add_u32(0x1A, 100); // usbhid1
+        assert!(dispatch_message(&mut session, &ups_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let ups_rows = engine.lock().unwrap().backend().list_generic("system/ups");
+        let nut_cfg = extra_packages::render_nut_ups_conf(&ups_rows);
+        assert!(nut_cfg.contains("[apc-rack]") && nut_cfg.contains("driver = usbhid-ups"));
+
+        // 3. Container ([146, 1] + [146] Start/Stop + [146, 5] Config)
+        let mut c_add = M2Message::new();
+        c_add.add_u32_array(SYS_TO, vec![146, 1]);
+        c_add.add_u32(SYS_CMD, STD_ADD);
+        c_add.add_string(STD_NAME, "pihole");
+        c_add.add_string(0x13, "pihole/pihole:latest");
+        let c_id = dispatch_message(&mut session, &c_add, &engine)[0].get_u32(STD_ID).unwrap();
+        let mut c_start = M2Message::new();
+        c_start.add_u32_array(SYS_TO, vec![146]);
+        c_start.add_u32(SYS_CMD, 2);
+        c_start.add_u32(STD_ID, c_id);
+        assert!(dispatch_message(&mut session, &c_start, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let mut c_list = M2Message::new();
+        c_list.add_u32_array(SYS_TO, vec![146, 1]);
+        c_list.add_u32(SYS_CMD, STD_LIST);
+        let c_objs = dispatch_message(&mut session, &c_list, &engine)[0]
+            .get_msg_array(STD_OBJECTS)
+            .unwrap()
+            .to_vec();
+        assert_eq!(c_objs.len(), 1);
+        assert_eq!(c_objs[0].get_u32(0x05), Some(1)); // running
+
+        // 4. User Manager ([100, 3] Router + [100, 4] User + FreeRADIUS render)
+        let mut r_addr = M2Message::new();
+        r_addr.add_u32(0xFEFF1F, 1);
+        r_addr.add_u32(0xFEFF20, ipv4_to_le_u32(Ipv4Addr::new(10, 10, 0, 1)));
+        let mut um_r = M2Message::new();
+        um_r.add_u32_array(SYS_TO, vec![100, 3]);
+        um_r.add_u32(SYS_CMD, STD_ADD);
+        um_r.add_string(STD_NAME, "nas-core");
+        um_r.add_msg(0x05, r_addr);
+        um_r.add_string(0x01, "supersecret");
+        assert!(dispatch_message(&mut session, &um_r, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        let mut um_u = M2Message::new();
+        um_u.add_u32_array(SYS_TO, vec![100, 4]);
+        um_u.add_u32(SYS_CMD, STD_ADD);
+        um_u.add_string(STD_NAME, "alice");
+        um_u.add_string(0x01, "pass123");
+        assert!(dispatch_message(&mut session, &um_u, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        let (um_routers, um_users) = {
+            let g = engine.lock().unwrap();
+            (
+                g.backend().list_generic("user-manager/router"),
+                g.backend().list_generic("user-manager/user"),
+            )
+        };
+        let clients_cfg = extra_packages::render_freeradius_clients(&um_routers);
+        assert!(clients_cfg.contains("client nas-core") && clients_cfg.contains("10.10.0.1"));
+        let users_cfg = extra_packages::render_freeradius_users(&um_users, &[], &[], &[]);
+        assert!(users_cfg.contains("alice Cleartext-Password := \"pass123\""));
+
+        // 5. IoT MQTT ([143, 2] Broker + [143, 1] Publish)
+        let mut mq_add = M2Message::new();
+        mq_add.add_u32_array(SYS_TO, vec![143, 2]);
+        mq_add.add_u32(SYS_CMD, STD_ADD);
+        mq_add.add_string(STD_NAME, "local-mqtt");
+        mq_add.add_string(0x01, "127.0.0.1");
+        mq_add.add_u32(0x02, 1883);
+        let mq_id = dispatch_message(&mut session, &mq_add, &engine)[0].get_u32(STD_ID).unwrap();
+        let mut mq_pub = M2Message::new();
+        mq_pub.add_u32_array(SYS_TO, vec![143, 1]);
+        mq_pub.add_u32(SYS_CMD, 1);
+        mq_pub.add_u32(STD_ID, mq_id);
+        mq_pub.add_string(0x02, "openros/test");
+        mq_pub.add_string(0x03, "hello");
+        assert!(dispatch_message(&mut session, &mq_pub, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        // 6. IPv6 ND ([31, 1] Interface + [31, 2] Prefix + radvd.conf render)
+        let mut nd_if = M2Message::new();
+        nd_if.add_u32_array(SYS_TO, vec![31, 1]);
+        nd_if.add_u32(SYS_CMD, STD_ADD);
+        nd_if.add_u32(0x01, 1); // ether1
+        nd_if.add_u32(0x0A, 1800);
+        assert!(dispatch_message(&mut session, &nd_if, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        let mut nd_pfx = M2Message::new();
+        nd_pfx.add_u32_array(SYS_TO, vec![31, 2]);
+        nd_pfx.add_u32(SYS_CMD, STD_ADD);
+        nd_pfx.add_ip6(0x01, std::net::Ipv6Addr::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 0).octets());
+        nd_pfx.add_u32(0x02, 64);
+        nd_pfx.add_u32(0x03, 1); // ether1
+        assert!(dispatch_message(&mut session, &nd_pfx, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        let (nd_ifs, nd_pfxs) = {
+            let g = engine.lock().unwrap();
+            (
+                g.backend().list_generic("ipv6/nd"),
+                g.backend().list_generic("ipv6/nd/prefix"),
+            )
+        };
+        let radvd = extra_packages::render_radvd_conf(&nd_ifs, &nd_pfxs, &["ether1".into()]);
+        assert!(radvd.contains("interface ether1") && radvd.contains("prefix 2001:db8:1::/64"));
     }
 }

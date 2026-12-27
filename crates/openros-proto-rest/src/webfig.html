@@ -1,0 +1,1957 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenROS-Rust WebFig</title>
+<style>
+:root{
+  --bg-app:#f4f6f7;
+  --bg-sidebar:#eef2f3;
+  --bg-topbar:#eef2f3;
+  --bg-surface:#ffffff;
+  --bg-subtle:#f6f8f9;
+  --bg-hover:#e5ecef;
+  --bg-active:#ffffff;
+  --bg-pill:#dfe5e8;
+  --bg-warn-row:#fdf0ef;
+  --border:#d6dee2;
+  --border-light:#e6ecef;
+  --text:#1e293b;
+  --text-strong:#0f172a;
+  --text-muted:#64748b;
+  --text-warn:#b91c1c;
+  --icon:#15697a;
+  --accent:#0e7490;
+  --accent-hover:#0c5f76;
+  --accent-soft:#e0f2f7;
+  --danger:#dc2626;
+  --success:#16a34a;
+  --shadow-sm:0 1px 2px rgba(15,23,42,.06);
+  --shadow-md:0 8px 24px rgba(15,23,42,.12);
+  --radius:6px;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+}
+[data-theme="dark"]{
+  --bg-app:#12171e;
+  --bg-sidebar:#161c24;
+  --bg-topbar:#161c24;
+  --bg-surface:#1c232d;
+  --bg-subtle:#181f28;
+  --bg-hover:#242e3b;
+  --bg-active:#263241;
+  --bg-pill:#222b37;
+  --bg-warn-row:#2e1a1d;
+  --border:#2b3645;
+  --border-light:#242e3a;
+  --text:#d5dee8;
+  --text-strong:#f8fafc;
+  --text-muted:#8a99ad;
+  --text-warn:#f87171;
+  --icon:#38bdf8;
+  --accent:#38bdf8;
+  --accent-hover:#0ea5e9;
+  --accent-soft:rgba(56,189,248,.14);
+  --danger:#ef4444;
+  --success:#22c55e;
+  --shadow-sm:0 1px 2px rgba(0,0,0,.25);
+  --shadow-md:0 12px 28px rgba(0,0,0,.45);
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;padding:0;font-family:var(--font);font-size:12.5px;color:var(--text);background:var(--bg-app);overflow:hidden}
+button,input,select,textarea{font-family:inherit;font-size:12.5px;color:var(--text)}
+a{color:var(--accent);text-decoration:none}
+/* Layout */
+#app{display:flex;height:100vh;width:100vw;overflow:hidden}
+#sidebar{width:205px;min-width:205px;background:var(--bg-sidebar);border-right:1px solid var(--border);display:flex;flex-direction:column;transition:width .16s ease,min-width .16s ease;user-select:none;z-index:20}
+#sidebar.collapsed{width:0;min-width:0;border-right:0;overflow:hidden}
+.sb-search{padding:8px 8px 4px;position:relative}
+.sb-search input{width:100%;padding:6px 10px 6px 28px;border:1px solid transparent;border-radius:6px;background:transparent;outline:none;transition:all .15s}
+.sb-search input:focus,.sb-search input:not(:placeholder-shown){background:var(--bg-surface);border-color:var(--border);box-shadow:var(--shadow-sm)}
+.sb-search svg{position:absolute;left:16px;top:15px;width:14px;height:14px;color:var(--icon);pointer-events:none}
+#nav-tree{flex:1;overflow-y:auto;padding:2px 6px 14px}
+#nav-tree::-webkit-scrollbar{width:6px}
+#nav-tree::-webkit-scrollbar-thumb{background:var(--border);border-radius:3px}
+.nav-item{display:flex;align-items:center;gap:8px;width:100%;padding:5.5px 9px;border:0;background:transparent;border-radius:6px;cursor:pointer;text-align:left;color:var(--text);position:relative;line-height:1.35}
+.nav-item:hover{background:var(--bg-hover)}
+.nav-item.active{background:var(--bg-active);color:var(--text-strong);font-weight:600;box-shadow:var(--shadow-sm)}
+.nav-item.active::before{content:"";position:absolute;left:0;top:5px;bottom:5px;width:3px;border-radius:0 3px 3px 0;background:var(--accent)}
+.nav-item svg.ic{width:15px;height:15px;flex-shrink:0;color:var(--icon)}
+.nav-item .lbl{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nav-item .chev{width:11px;height:11px;color:var(--text-muted);transition:transform .14s;flex-shrink:0}
+.nav-item.open .chev{transform:rotate(90deg)}
+.nav-sub{display:none;padding-left:20px;margin:1px 0 3px}
+.nav-sub.open{display:block}
+.nav-sub .nav-item{padding:4.5px 9px;font-size:12px}
+.nav-sep{height:1px;background:var(--border-light);margin:5px 8px}
+/* Main column */
+#main-col{flex:1;display:flex;flex-direction:column;min-width:0;height:100vh}
+/* Top header bar (RouterOS 7.18+ exact style) */
+#topbar{height:40px;min-height:40px;background:var(--bg-topbar);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;padding:0 10px;user-select:none}
+.tb-icon-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--border);background:var(--bg-surface);border-radius:5px;cursor:pointer;color:var(--text)}
+.tb-icon-btn:hover{background:var(--bg-hover)}
+.tb-icon-btn svg{width:14px;height:14px}
+.tb-identity{flex:1;max-width:680px;margin:0 auto;height:26px;background:var(--bg-pill);border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;color:var(--text-strong);padding:0 14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.tb-identity:hover{filter:brightness(.97)}
+.tb-rate{font-size:11px;line-height:1.25;color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap;min-width:102px;text-align:left;padding:0 4px}
+.tb-group{display:inline-flex;align-items:center;background:var(--bg-surface);border:1px solid var(--border);border-radius:6px;overflow:hidden;height:26px}
+.tb-group button{border:0;background:transparent;padding:0 8px;height:100%;display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:12px;font-weight:500;color:var(--text);border-right:1px solid var(--border-light)}
+.tb-group button:last-child{border-right:0}
+.tb-group button:hover{background:var(--bg-hover)}
+.tb-group button.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.tb-group button svg{width:13px;height:13px;color:var(--icon)}
+/* Switch toggle */
+.sw-wrap{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;font-weight:500;color:var(--text);padding:0 4px}
+.sw{width:30px;height:16px;border-radius:999px;background:#cbd5e1;position:relative;transition:background .15s;flex-shrink:0}
+[data-theme="dark"] .sw{background:#334155}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;transition:transform .15s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.sw.on{background:var(--accent)}
+.sw.on.safe{background:var(--danger)}
+.sw.on::after{transform:translateX(14px)}
+/* Sub-tab bar */
+#subtab-bar{min-height:36px;background:var(--bg-topbar);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:4px;padding:4px 10px;overflow-x:auto}
+.st-title{display:inline-flex;align-items:center;gap:6px;font-weight:700;font-size:13px;color:var(--text-strong);margin-right:8px;white-space:nowrap}
+.st-title svg{width:15px;height:15px;color:var(--icon)}
+.st-pill{border:1px solid transparent;background:transparent;padding:4px 9px;border-radius:5px;cursor:pointer;font-size:12px;font-weight:500;color:var(--text);white-space:nowrap}
+.st-pill:hover{background:var(--bg-hover)}
+.st-pill.active{background:var(--bg-surface);border-color:var(--border);color:var(--text-strong);font-weight:600;box-shadow:var(--shadow-sm)}
+.st-spacer{flex:1}
+/* Action toolbar */
+#action-bar{min-height:34px;background:var(--bg-surface);border-bottom:1px solid var(--border-light);display:flex;align-items:center;gap:4px;padding:4px 10px;flex-wrap:wrap}
+.act-btn{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border:1px solid transparent;border-radius:5px;background:transparent;cursor:pointer;font-size:12px;font-weight:500;color:var(--text)}
+.act-btn:hover:not(:disabled){background:var(--bg-hover);border-color:var(--border-light)}
+.act-btn:disabled{opacity:.42;cursor:not-allowed}
+.act-btn.primary{color:var(--text-strong);font-weight:600}
+.act-btn svg{width:13px;height:13px;color:var(--icon)}
+.act-btn.danger svg{color:var(--danger)}
+.filter-box{display:none;align-items:center;gap:6px;margin-left:6px}
+.filter-box.open{display:inline-flex}
+.filter-box input{padding:3px 8px;border:1px solid var(--border);border-radius:5px;background:var(--bg-subtle);width:200px;outline:none}
+.filter-box input:focus{border-color:var(--accent);background:var(--bg-surface)}
+.items-count{margin-left:auto;font-size:12px;color:var(--text-muted);font-variant-numeric:tabular-nums}
+/* Workspace split (content + right context panel) */
+#workspace{flex:1;display:flex;min-height:0;overflow:hidden;background:var(--bg-surface)}
+#content-pane{flex:1;overflow:auto;position:relative;min-width:0}
+#right-panel{width:196px;min-width:196px;background:var(--bg-subtle);border-left:1px solid var(--border);padding:10px 10px;overflow-y:auto;display:flex;flex-direction:column;gap:14px}
+#right-panel.hidden{display:none}
+.rp-sec-title{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:700;color:var(--text-strong);margin-bottom:5px;padding:0 4px}
+.rp-sec-title svg{width:13px;height:13px;color:var(--icon)}
+.rp-btn{display:block;width:100%;text-align:left;padding:5px 8px;border:0;background:transparent;border-radius:5px;cursor:pointer;font-size:12px;color:var(--text)}
+.rp-btn:hover{background:var(--bg-hover);color:var(--text-strong)}
+.rp-btn.danger:hover{color:var(--danger)}
+/* Data table (MikroTik WebFig 7 exact density) */
+.ros-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.ros-table thead th{position:sticky;top:0;z-index:5;background:var(--bg-surface);border-bottom:1px solid var(--border);text-align:left;padding:6px 8px;font-weight:600;font-size:12px;color:var(--text-strong);white-space:nowrap;cursor:pointer;user-select:none}
+.ros-table thead th.sorted{border-bottom:2px solid var(--accent)}
+.ros-table thead th:hover{background:var(--bg-subtle)}
+.ros-table tbody tr.data-row{border-bottom:1px solid var(--border-light);cursor:pointer}
+.ros-table tbody tr.data-row:hover{background:var(--bg-hover)}
+.ros-table tbody tr.data-row.selected{background:var(--accent-soft)}
+.ros-table tbody tr.data-row.disabled-row{color:var(--text-muted)}
+.ros-table tbody tr.comment-row td{padding:3px 8px 2px 32px;font-size:11.5px;color:#0f766e;background:var(--bg-subtle);border-bottom:0;font-style:italic}
+[data-theme="dark"] .ros-table tbody tr.comment-row td{color:#5eead4}
+.ros-table tbody tr.warn-row td{padding:3px 8px 2px 10px;font-size:11.5px;color:var(--text-warn);background:var(--bg-warn-row);font-weight:600;border-bottom:0}
+.ros-table td{padding:5px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:300px;font-variant-numeric:tabular-nums}
+.col-chk{width:28px;text-align:center}
+.col-flags{width:54px;white-space:nowrap}
+.flag-b{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:50%;font-size:10px;font-weight:700;margin-right:2px;background:var(--bg-pill);color:var(--text-strong)}
+.flag-b.R{background:#dcfce7;color:#15803d}
+.flag-b.X{background:#e2e8f0;color:#64748b}
+.flag-b.D{background:#dbeafe;color:#1d4ed8}
+.flag-b.S{background:#fef3c7;color:#b45309}
+.flag-b.I{background:#fee2e2;color:#b91c1c}
+[data-theme="dark"] .flag-b.R{background:rgba(34,197,94,.2);color:#4ade80}
+[data-theme="dark"] .flag-b.X{background:rgba(148,163,184,.18);color:#94a3b8}
+[data-theme="dark"] .flag-b.D{background:rgba(59,130,246,.22);color:#60a5fa}
+.name-cell{display:inline-flex;align-items:center;gap:6px;font-weight:500;color:var(--text-strong)}
+.disabled-row .name-cell{color:var(--text-muted)}
+.name-cell svg{width:13px;height:13px;color:var(--icon);flex-shrink:0}
+/* Empty state */
+.empty-state{padding:44px 20px;text-align:center;color:var(--text-muted)}
+.empty-state b{display:block;color:var(--text-strong);margin-bottom:4px;font-size:13.5px}
+/* Cards / Forms / Quick Set / Settings */
+.pane-pad{padding:16px 20px;max-width:1100px}
+.card{background:var(--bg-surface);border:1px solid var(--border);border-radius:8px;padding:14px 16px;margin-bottom:14px;box-shadow:var(--shadow-sm)}
+.card h3{margin:0 0 12px;font-size:13.5px;color:var(--text-strong);display:flex;align-items:center;justify-content:space-between;gap:8px}
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+.grid-4{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:14px}
+.kpi{background:var(--bg-subtle);border:1px solid var(--border-light);border-radius:7px;padding:11px 13px}
+.kpi .k-lbl{font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px}
+.kpi .k-val{font-size:18px;font-weight:700;color:var(--text-strong);margin-top:3px;font-variant-numeric:tabular-nums}
+.kpi .k-sub{font-size:11px;color:var(--text-muted);margin-top:2px}
+.prog{height:6px;background:var(--bg-pill);border-radius:999px;overflow:hidden;margin-top:6px}
+.prog > i{display:block;height:100%;background:var(--accent);border-radius:999px;transition:width .3s}
+/* Form layout */
+.form-grid{display:grid;grid-template-columns:180px 1fr;gap:8px 14px;align-items:center;max-width:680px}
+.form-grid label{text-align:right;font-weight:500;color:var(--text-muted);font-size:12px}
+.form-grid input,.form-grid select,.form-grid textarea{width:100%;padding:6px 9px;border:1px solid var(--border);border-radius:5px;background:var(--bg-surface);outline:none}
+.form-grid input:focus,.form-grid select:focus,.form-grid textarea:focus{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.form-grid textarea{font-family:var(--mono);min-height:110px;resize:vertical}
+.form-actions{display:flex;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border-light)}
+.btn{padding:6px 13px;border-radius:5px;border:1px solid var(--border);background:var(--bg-surface);color:var(--text-strong);cursor:pointer;font-weight:600;font-size:12px;display:inline-flex;align-items:center;gap:5px}
+.btn:hover{background:var(--bg-hover)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{background:var(--accent-hover)}
+.btn.danger{background:var(--danger);border-color:var(--danger);color:#fff}
+.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--bg-pill);color:var(--text-strong)}
+.badge.ok{background:#dcfce7;color:#15803d}
+.badge.err{background:#fee2e2;color:#b91c1c}
+[data-theme="dark"] .badge.ok{background:rgba(34,197,94,.2);color:#4ade80}
+[data-theme="dark"] .badge.err{background:rgba(239,68,68,.2);color:#f87171}
+/* Editor Drawer / Modal */
+#modal-bg{position:fixed;inset:0;background:rgba(15,23,42,.35);display:none;align-items:center;justify-content:center;z-index:80}
+#modal-bg.open{display:flex}
+#modal-card{background:var(--bg-surface);border:1px solid var(--border);border-radius:9px;width:min(640px,94vw);max-height:88vh;display:flex;flex-direction:column;box-shadow:var(--shadow-md);overflow:hidden}
+#modal-hdr{padding:10px 14px;background:var(--bg-topbar);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-weight:700;color:var(--text-strong)}
+#modal-body{padding:16px;overflow-y:auto}
+#modal-ftr{padding:10px 14px;background:var(--bg-subtle);border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px}
+/* Terminal Drawer */
+#term-drawer{position:fixed;left:0;right:0;bottom:0;height:44vh;min-height:240px;background:#0b111a;color:#e2e8f0;border-top:2px solid var(--accent);display:none;flex-direction:column;z-index:60;box-shadow:0 -8px 28px rgba(0,0,0,.35)}
+#term-drawer.open{display:flex}
+#term-hdr{display:flex;align-items:center;justify-content:space-between;padding:6px 12px;background:#111926;border-bottom:1px solid #1e293b;font-size:12px;font-weight:600}
+#term-out{flex:1;margin:0;padding:10px 14px;overflow:auto;font-family:var(--mono);font-size:12px;line-height:1.45;white-space:pre-wrap;color:#d1fae5}
+#term-in-row{display:flex;align-items:center;gap:8px;padding:6px 12px;background:#0f172a;border-top:1px solid #1e293b}
+#term-prompt{font-family:var(--mono);font-size:12px;color:#38bdf8;white-space:nowrap}
+#term-in{flex:1;background:transparent;border:0;color:#f8fafc;font-family:var(--mono);font-size:12.5px;outline:none}
+/* Code / Raw config editor */
+.code-area{width:100%;min-height:360px;font-family:var(--mono);font-size:12px;line-height:1.45;padding:12px;border:1px solid var(--border);border-radius:6px;background:var(--bg-subtle);color:var(--text-strong);resize:vertical}
+/* Login Overlay */
+#login-screen{position:fixed;inset:0;background:var(--bg-app);display:flex;align-items:center;justify-content:center;z-index:100}
+#login-screen.hidden{display:none}
+.login-box{width:min(360px,92vw);background:var(--bg-surface);border:1px solid var(--border);border-radius:10px;padding:24px;box-shadow:var(--shadow-md)}
+.login-logo{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+.login-logo .mark{width:34px;height:34px;border-radius:8px;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:16px}
+.login-box h1{margin:0;font-size:16px;color:var(--text-strong)}
+.login-box p{margin:2px 0 0;font-size:11.5px;color:var(--text-muted)}
+.login-field{margin-bottom:12px}
+.login-field label{display:block;font-size:11.5px;font-weight:600;color:var(--text-muted);margin-bottom:4px}
+.login-field input{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg-subtle);outline:none}
+.login-field input:focus{border-color:var(--accent);background:var(--bg-surface)}
+#login-err{color:var(--danger);font-size:12px;min-height:16px;margin-bottom:8px}
+/* Toast */
+#toast{position:fixed;right:16px;bottom:16px;background:#0f172a;color:#f8fafc;padding:9px 14px;border-radius:7px;font-size:12.5px;box-shadow:var(--shadow-md);opacity:0;pointer-events:none;transform:translateY(8px);transition:all .18s;z-index:120}
+#toast.show{opacity:1;transform:translateY(0)}
+#toast.err{background:#991b1b}
+/* Dropdown menu */
+.pop-menu{position:fixed;top:40px;right:10px;background:var(--bg-surface);border:1px solid var(--border);border-radius:7px;box-shadow:var(--shadow-md);min-width:170px;padding:4px;display:none;z-index:90}
+.pop-menu.open{display:block}
+.pop-menu button{display:flex;align-items:center;gap:8px;width:100%;padding:6px 10px;border:0;background:transparent;border-radius:5px;cursor:pointer;text-align:left;font-size:12px;color:var(--text)}
+.pop-menu button:hover{background:var(--bg-hover)}
+@media (max-width:900px){
+  #right-panel{display:none}
+  .tb-rate{display:none}
+}
+</style>
+</head>
+<body>
+
+<!-- Login Screen -->
+<div id="login-screen">
+  <form class="login-box" onsubmit="doLogin(event)">
+    <div class="login-logo">
+      <div class="mark">OR</div>
+      <div>
+        <h1>OpenROS-Rust WebFig</h1>
+        <p>RouterOS 7 Compatible Web Interface</p>
+      </div>
+    </div>
+    <div class="login-field">
+      <label>Login</label>
+      <input id="login-u" value="admin" autocomplete="username" autofocus>
+    </div>
+    <div class="login-field">
+      <label>Password</label>
+      <input id="login-p" type="password" value="" placeholder="(empty default)" autocomplete="current-password">
+    </div>
+    <div id="login-err"></div>
+    <button class="btn primary" style="width:100%;justify-content:center;padding:8px" type="submit">Login</button>
+  </form>
+</div>
+
+<!-- Main App Shell -->
+<div id="app">
+  <!-- Left Sidebar -->
+  <aside id="sidebar">
+    <div class="sb-search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="nav-search" placeholder="Search" oninput="filterNav(this.value)">
+    </div>
+    <nav id="nav-tree"></nav>
+  </aside>
+
+  <!-- Main Column -->
+  <div id="main-col">
+    <!-- Top Header Bar -->
+    <header id="topbar">
+      <button class="tb-icon-btn" title="Toggle Sidebar" onclick="toggleSidebar()">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+      <div class="tb-identity" id="tb-identity" title="Click to change System Identity" onclick="navigate('system/identity')">OpenROS-Rust</div>
+      <div class="tb-rate" id="tb-rate">Tx: 0 bps<br>Rx: 0 bps</div>
+      <div class="tb-group">
+        <button title="Undo (/undo)" onclick="quickExec('/undo')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+        </button>
+        <button title="Redo (/redo)" onclick="quickExec('/redo')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
+        </button>
+      </div>
+      <div class="sw-wrap" onclick="toggleSafeMode()" title="Toggle Safe Mode">
+        <div class="sw" id="sw-safe"></div>
+        <span>Safe Mode</span>
+      </div>
+      <div class="tb-group">
+        <button id="btn-quickset" onclick="navigate('quickset')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          Quick Set
+        </button>
+        <button id="btn-advanced" class="active" onclick="navigate('interfaces')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          Advanced
+        </button>
+        <button id="btn-terminal" onclick="toggleTerminal()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          Terminal
+        </button>
+      </div>
+      <button class="tb-icon-btn" title="More / Theme / Logout" onclick="toggleMoreMenu(event)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="12" cy="19" r="1.4"/></svg>
+      </button>
+    </header>
+
+    <!-- Sub-Tab Bar -->
+    <div id="subtab-bar"></div>
+
+    <!-- Action Toolbar -->
+    <div id="action-bar"></div>
+
+    <!-- Content + Right Context Panel -->
+    <div id="workspace">
+      <div id="content-pane"></div>
+      <aside id="right-panel"></aside>
+    </div>
+  </div>
+</div>
+
+<!-- More Popover Menu -->
+<div id="pop-menu" class="pop-menu">
+  <button onclick="toggleTheme()">Toggle Light / Dark Theme</button>
+  <button onclick="refreshCurrent()">Refresh Now</button>
+  <button onclick="navigate('system/resources')">System Resources</button>
+  <button onclick="navigate('export')">Export Configuration</button>
+  <button style="color:var(--danger)" onclick="doLogout()">Logout</button>
+</div>
+
+<!-- Modal Form Editor -->
+<div id="modal-bg" onclick="if(event.target===this)closeModal()">
+  <div id="modal-card">
+    <div id="modal-hdr">
+      <span id="modal-title">Edit Item</span>
+      <button class="tb-icon-btn" onclick="closeModal()">✕</button>
+    </div>
+    <div id="modal-body"></div>
+    <div id="modal-ftr"></div>
+  </div>
+</div>
+
+<!-- Interactive Terminal Drawer -->
+<div id="term-drawer">
+  <div id="term-hdr">
+    <span>OpenROS-Rust Interactive Terminal</span>
+    <div style="display:flex;gap:6px">
+      <button class="btn" style="padding:2px 8px;background:#1e293b;color:#cbd5e1;border-color:#334155" onclick="document.getElementById('term-out').textContent=''">Clear</button>
+      <button class="btn" style="padding:2px 8px;background:#1e293b;color:#cbd5e1;border-color:#334155" onclick="toggleTerminal()">Close</button>
+    </div>
+  </div>
+  <pre id="term-out">OpenROS-Rust Web Terminal — type any RouterOS command (e.g. /interface print, /ip address print, /tool proxy-lb print)
+</pre>
+  <div id="term-in-row">
+    <span id="term-prompt">[admin@OpenROS] &gt;</span>
+    <input id="term-in" placeholder="Enter command..." onkeydown="termKey(event)">
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+// ======================== Icons (crisp RouterOS 7 SVG set) ========================
+const ICONS = {
+  iface: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 9v4m3-4v4m4-4v4m3-4v4M8 21h8"/></svg>',
+  wg: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2 4 6v6c0 5 3.5 9.5 8 10 4.5-.5 8-5 8-10V6l-8-4z"/><path d="M9 12l2 2 4-4"/></svg>',
+  ppp: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="12" r="3"/><path d="M9 12h6"/></svg>',
+  bridge: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 16h20M4 16V9c3 0 5 3 8 3s5-3 8-3v7M8 16v-3m8 3v-3"/></svg>',
+  ip: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>',
+  ipv6: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"/><text x="8" y="15" font-size="8" fill="currentColor" stroke="none" font-weight="700">v6</text></svg>',
+  routing: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>',
+  system: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+  queues: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h12M4 18h8"/></svg>',
+  box: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96 12 12.01l8.73-5.05M12 22.08V12"/></svg>',
+  users: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+  iot: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>',
+  lb: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="9" width="6" height="6" rx="1"/><rect x="16" y="3" width="6" height="6" rx="1"/><rect x="16" y="15" width="6" height="6" rx="1"/><path d="M8 12h4l4-6m-4 6 4 6"/></svg>',
+  files: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+  log: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>',
+  tools: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+  supout: '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+  chev: '<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m9 18 6-6-6-6"/></svg>'
+};
+
+// ======================== RouterOS 7 Navigation Tree ========================
+const NAV = [
+  { id:'interfaces', label:'Interfaces', icon:'iface' },
+  { id:'wireguard', label:'WireGuard', icon:'wg' },
+  { id:'ppp', label:'PPP', icon:'ppp' },
+  { id:'bridge', label:'Bridge', icon:'bridge' },
+  { id:'ip', label:'IP', icon:'ip', children:[
+    { id:'ip/addresses', label:'Addresses' },
+    { id:'ip/arp', label:'ARP' },
+    { id:'ip/dhcp-client', label:'DHCP Client' },
+    { id:'ip/dhcp-server', label:'DHCP Server' },
+    { id:'ip/dns', label:'DNS' },
+    { id:'ip/firewall', label:'Firewall' },
+    { id:'ip/pool', label:'Pool' },
+    { id:'ip/routes', label:'Routes' },
+    { id:'ip/services', label:'Services' },
+    { id:'ip/snmp', label:'SNMP' },
+    { id:'ip/traffic-flow', label:'Traffic Flow' },
+    { id:'ip/upnp', label:'UPnP' },
+    { id:'proxy-lb', label:'Proxy-LB (HAProxy)' }
+  ]},
+  { id:'ipv6', label:'IPv6', icon:'ipv6', children:[
+    { id:'ipv6/addresses', label:'Addresses' },
+    { id:'ipv6/firewall', label:'Firewall' },
+    { id:'ipv6/nd', label:'ND (radvd)' },
+    { id:'ipv6/neighbors', label:'Neighbors' },
+    { id:'ipv6/routes', label:'Routes' }
+  ]},
+  { id:'routing', label:'Routing', icon:'routing', children:[
+    { id:'routing/bgp', label:'BGP' },
+    { id:'routing/ospf', label:'OSPF' },
+    { id:'routing/filters', label:'Filters' },
+    { id:'routing/tables', label:'Tables' },
+    { id:'routing/rules', label:'Rules' }
+  ]},
+  { id:'system', label:'System', icon:'system', children:[
+    { id:'system/resources', label:'Resources' },
+    { id:'system/identity', label:'Identity' },
+    { id:'system/clock', label:'Clock' },
+    { id:'system/packages', label:'Packages' },
+    { id:'system/users', label:'Users' },
+    { id:'system/ntp', label:'NTP Client' },
+    { id:'system/scripts', label:'Scripts' },
+    { id:'system/scheduler', label:'Scheduler' },
+    { id:'system/gps', label:'GPS' },
+    { id:'system/ups', label:'UPS' }
+  ]},
+  { id:'queues', label:'Queues', icon:'queues' },
+  { sep:true },
+  { id:'container', label:'Container', icon:'box' },
+  { id:'user-manager', label:'User Manager', icon:'users' },
+  { id:'iot', label:'IoT (MQTT)', icon:'iot' },
+  { id:'proxy-lb', label:'Proxy-LB', icon:'lb' },
+  { sep:true },
+  { id:'files', label:'Files', icon:'files' },
+  { id:'log', label:'Log', icon:'log' },
+  { id:'tools', label:'Tools', icon:'tools', children:[
+    { id:'tools/ping', label:'Ping' },
+    { id:'tools/traceroute', label:'Traceroute' },
+    { id:'tools/torch', label:'Torch' },
+    { id:'tools/netwatch', label:'Netwatch' },
+    { id:'tools/traffic-monitor', label:'Traffic Monitor' },
+    { id:'tools/email', label:'Email' }
+  ]},
+  { id:'export', label:'Make Supout / Export', icon:'supout' }
+];
+
+// ======================== View Definitions ========================
+// Each view defines sub-tabs, columns, form fields, REST endpoint, and right-panel context actions.
+const VIEWS = {
+  'interfaces': {
+    title:'Interfaces', icon:'iface',
+    tabs:[
+      { id:'all', label:'Interface', kind:'live_ifaces', filterType:null },
+      { id:'list', label:'Interface List', endpoint:'/rest/interface/list', cols:[
+        {k:'name',l:'Name'},{k:'include',l:'Include'},{k:'exclude',l:'Exclude'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true},{k:'include',l:'Include'},{k:'exclude',l:'Exclude'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'ether', label:'Ethernet', kind:'live_ifaces', filterType:'ether' },
+      { id:'bridge', label:'Bridge', endpoint:'/rest/interface/bridge', cols:[
+        {k:'name',l:'Name'},{k:'mtu',l:'MTU'},{k:'vlan-filtering',l:'VLAN Filtering'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'bridge1'},{k:'vlan-filtering',l:'VLAN Filtering',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'vlan', label:'VLAN', endpoint:'/rest/interface/vlan', cols:[
+        {k:'name',l:'Name'},{k:'vlan-id',l:'VLAN ID'},{k:'interface',l:'Interface'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'vlan10'},{k:'vlan-id',l:'VLAN ID',req:true,def:'10'},{k:'interface',l:'Interface',req:true,def:'ether1'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'vxlan', label:'VXLAN', endpoint:'/rest/interface/vxlan', cols:[
+        {k:'name',l:'Name'},{k:'vni',l:'VNI'},{k:'port',l:'Port'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'vxlan1'},{k:'vni',l:'VNI',req:true,def:'100'},{k:'port',l:'Port',def:'4789'}
+      ]},
+      { id:'gre', label:'GRE Tunnel', endpoint:'/rest/interface/gre', cols:[
+        {k:'name',l:'Name'},{k:'local-address',l:'Local Address'},{k:'remote-address',l:'Remote Address'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'gre1'},{k:'local-address',l:'Local Address'},{k:'remote-address',l:'Remote Address',req:true}
+      ]},
+      { id:'ipip', label:'IPIP Tunnel', endpoint:'/rest/interface/ipip', cols:[
+        {k:'name',l:'Name'},{k:'local-address',l:'Local Address'},{k:'remote-address',l:'Remote Address'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'ipip1'},{k:'local-address',l:'Local Address'},{k:'remote-address',l:'Remote Address',req:true}
+      ]},
+      { id:'eoip', label:'EoIP Tunnel', endpoint:'/rest/interface/eoip', cols:[
+        {k:'name',l:'Name'},{k:'tunnel-id',l:'Tunnel ID'},{k:'remote-address',l:'Remote Address'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'eoip1'},{k:'tunnel-id',l:'Tunnel ID',def:'1'},{k:'remote-address',l:'Remote Address',req:true}
+      ]},
+      { id:'vrrp', label:'VRRP', endpoint:'/rest/interface/vrrp', cols:[
+        {k:'name',l:'Name'},{k:'interface',l:'Interface'},{k:'vrid',l:'VRID'},{k:'priority',l:'Priority'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'vrrp1'},{k:'interface',l:'Interface',req:true,def:'ether1'},{k:'vrid',l:'VRID',def:'1'},{k:'priority',l:'Priority',def:'100'}
+      ]},
+      { id:'bonding', label:'Bonding', endpoint:'/rest/interface/bonding', cols:[
+        {k:'name',l:'Name'},{k:'slaves',l:'Slaves'},{k:'mode',l:'Mode'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'bond1'},{k:'slaves',l:'Slaves',req:true,def:'ether1,ether2'},{k:'mode',l:'Mode',type:'select',opts:['802.3ad','active-backup','balance-rr','balance-xor']}
+      ]}
+    ],
+    actions:[
+      { label:'Reset Traffic Counters', fn:()=>{ prevRates={}; toast('Traffic rate baseline reset'); refreshCurrent(); } }
+    ],
+    configs:[
+      { label:'Interface Lists', fn:()=>switchSubTab('list') },
+      { label:'Bridge Ports', fn:()=>navigate('bridge') },
+      { label:'IP Addresses', fn:()=>navigate('ip/addresses') }
+    ]
+  },
+
+  'wireguard': {
+    title:'WireGuard', icon:'wg',
+    tabs:[
+      { id:'ifaces', label:'WireGuard', endpoint:'/rest/interface/wireguard', cols:[
+        {k:'name',l:'Name'},{k:'listen-port',l:'Listen Port'},{k:'mtu',l:'MTU'},{k:'public-key',l:'Public Key'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'wg0'},{k:'listen-port',l:'Listen Port',def:'13231'},{k:'mtu',l:'MTU',def:'1420'}
+      ]},
+      { id:'peers', label:'Peers', endpoint:'/rest/interface/wireguard/peers', cols:[
+        {k:'interface',l:'Interface'},{k:'public-key',l:'Public Key'},{k:'allowed-address',l:'Allowed Address'},{k:'endpoint-address',l:'Endpoint'},{k:'endpoint-port',l:'Port'}
+      ], fields:[
+        {k:'interface',l:'Interface',req:true,def:'wg0'},{k:'public-key',l:'Public Key',req:true},{k:'allowed-address',l:'Allowed Address',req:true,def:'10.10.0.2/32'},{k:'endpoint-address',l:'Endpoint Address'},{k:'endpoint-port',l:'Endpoint Port',def:'13231'},{k:'persistent-keepalive',l:'Keepalive',def:'25'}
+      ]}
+    ],
+    configs:[{label:'IP Addresses',fn:()=>navigate('ip/addresses')},{label:'IP Routes',fn:()=>navigate('ip/routes')}]
+  },
+
+  'ppp': {
+    title:'PPP', icon:'ppp',
+    tabs:[
+      { id:'secrets', label:'Secrets', endpoint:'/rest/ppp/secret', cols:[
+        {k:'name',l:'Name'},{k:'service',l:'Service'},{k:'profile',l:'Profile'},{k:'local-address',l:'Local Address'},{k:'remote-address',l:'Remote Address'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true},{k:'password',l:'Password',req:true},{k:'service',l:'Service',type:'select',opts:['any','pppoe','pptp','l2tp','sstp','ovpn']},{k:'profile',l:'Profile',def:'default'},{k:'local-address',l:'Local Address'},{k:'remote-address',l:'Remote Address'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'profiles', label:'Profiles', endpoint:'/rest/ppp/profile', cols:[
+        {k:'name',l:'Name'},{k:'local-address',l:'Local Address'},{k:'remote-address',l:'Remote Address'},{k:'dns-server',l:'DNS Server'},{k:'rate-limit',l:'Rate Limit'}
+      ], fields:[
+        {k:'name',l:'Name',req:true},{k:'local-address',l:'Local Address'},{k:'remote-address',l:'Remote Pool / IP'},{k:'dns-server',l:'DNS Server'},{k:'rate-limit',l:'Rate Limit'}
+      ]},
+      { id:'active', label:'Active Connections', endpoint:'/rest/ppp/active', readonly:true, cols:[
+        {k:'name',l:'Name'},{k:'service',l:'Service'},{k:'caller-id',l:'Caller ID'},{k:'address',l:'Address'},{k:'uptime',l:'Uptime'}
+      ]},
+      { id:'pppoe', label:'PPPoE Servers', endpoint:'/rest/interface/pppoe-server/server', cols:[
+        {k:'service-name',l:'Service Name'},{k:'interface',l:'Interface'},{k:'default-profile',l:'Default Profile'}
+      ], fields:[
+        {k:'service-name',l:'Service Name',req:true,def:'service1'},{k:'interface',l:'Interface',req:true,def:'ether2'},{k:'default-profile',l:'Default Profile',def:'default'}
+      ]}
+    ],
+    configs:[{label:'IP Pools',fn:()=>navigate('ip/pool')},{label:'User Manager (RADIUS)',fn:()=>navigate('user-manager')}]
+  },
+
+  'bridge': {
+    title:'Bridge', icon:'bridge',
+    tabs:[
+      { id:'bridges', label:'Bridge', endpoint:'/rest/interface/bridge', cols:[
+        {k:'name',l:'Name'},{k:'mtu',l:'MTU'},{k:'vlan-filtering',l:'VLAN Filtering'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'bridge1'},{k:'vlan-filtering',l:'VLAN Filtering',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'ports', label:'Ports', endpoint:'/rest/interface/bridge/port', cols:[
+        {k:'interface',l:'Interface'},{k:'bridge',l:'Bridge'},{k:'pvid',l:'PVID'},{k:'frame-types',l:'Frame Types'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'interface',l:'Interface',req:true,def:'ether2'},{k:'bridge',l:'Bridge',req:true,def:'bridge1'},{k:'pvid',l:'PVID',def:'1'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'vlans', label:'VLANs', endpoint:'/rest/interface/bridge/vlan', cols:[
+        {k:'bridge',l:'Bridge'},{k:'vlan-ids',l:'VLAN IDs'},{k:'tagged',l:'Tagged'},{k:'untagged',l:'Untagged'}
+      ], fields:[
+        {k:'bridge',l:'Bridge',req:true,def:'bridge1'},{k:'vlan-ids',l:'VLAN IDs',req:true,def:'10'},{k:'tagged',l:'Tagged'},{k:'untagged',l:'Untagged'}
+      ]},
+      { id:'hosts', label:'Hosts', endpoint:'/rest/interface/bridge/host', readonly:true, cols:[
+        {k:'mac-address',l:'MAC Address'},{k:'interface',l:'On Interface'},{k:'bridge',l:'Bridge'},{k:'vid',l:'VID'}
+      ]}
+    ]
+  },
+
+  'ip/addresses': {
+    title:'Address List', icon:'ip',
+    tabs:[{ id:'list', label:'Addresses', endpoint:'/rest/ip/address', cols:[
+      {k:'address',l:'Address'},{k:'network',l:'Network'},{k:'interface',l:'Interface'},{k:'comment',l:'Comment'}
+    ], fields:[
+      {k:'address',l:'Address (CIDR)',req:true,placeholder:'192.168.88.1/24'},{k:'interface',l:'Interface',req:true,def:'ether1'},{k:'comment',l:'Comment'}
+    ]}],
+    configs:[{label:'IP Routes',fn:()=>navigate('ip/routes')},{label:'DHCP Server',fn:()=>navigate('ip/dhcp-server')}]
+  },
+
+  'ip/arp': {
+    title:'ARP List', icon:'ip',
+    tabs:[{ id:'list', label:'ARP', endpoint:'/rest/ip/arp', cols:[
+      {k:'address',l:'IP Address'},{k:'mac-address',l:'MAC Address'},{k:'interface',l:'Interface'},{k:'status',l:'Status'},{k:'comment',l:'Comment'}
+    ], fields:[
+      {k:'address',l:'IP Address',req:true},{k:'mac-address',l:'MAC Address',req:true},{k:'interface',l:'Interface',req:true,def:'ether1'},{k:'comment',l:'Comment'}
+    ]}]
+  },
+
+  'ip/dhcp-client': {
+    title:'DHCP Client', icon:'ip',
+    tabs:[{ id:'list', label:'DHCP Client', endpoint:'/rest/ip/dhcp-client', cols:[
+      {k:'interface',l:'Interface'},{k:'add-default-route',l:'Add Default Route'},{k:'use-peer-dns',l:'Use Peer DNS'},{k:'address',l:'IP Address'},{k:'status',l:'Status'}
+    ], fields:[
+      {k:'interface',l:'Interface',req:true,def:'ether1'},{k:'add-default-route',l:'Add Default Route',type:'select',opts:['yes','no']},{k:'use-peer-dns',l:'Use Peer DNS',type:'select',opts:['yes','no']},{k:'comment',l:'Comment'}
+    ]}]
+  },
+
+  'ip/dhcp-server': {
+    title:'DHCP Server', icon:'ip',
+    tabs:[
+      { id:'servers', label:'DHCP', endpoint:'/rest/ip/dhcp-server', cols:[
+        {k:'name',l:'Name'},{k:'interface',l:'Interface'},{k:'address-pool',l:'Address Pool'},{k:'lease-time',l:'Lease Time'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'dhcp1'},{k:'interface',l:'Interface',req:true,def:'ether2'},{k:'address-pool',l:'Address Pool',req:true,def:'pool1'},{k:'lease-time',l:'Lease Time',def:'10m'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'networks', label:'Networks', endpoint:'/rest/ip/dhcp-server/network', cols:[
+        {k:'address',l:'Address'},{k:'gateway',l:'Gateway'},{k:'dns-server',l:'DNS Servers'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'address',l:'Address (CIDR)',req:true,placeholder:'192.168.88.0/24'},{k:'gateway',l:'Gateway',req:true,placeholder:'192.168.88.1'},{k:'dns-server',l:'DNS Servers',def:'1.1.1.1,8.8.8.8'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'leases', label:'Leases', endpoint:'/rest/ip/dhcp-server/lease', cols:[
+        {k:'address',l:'Address'},{k:'mac-address',l:'MAC Address'},{k:'host-name',l:'Host Name'},{k:'server',l:'Server'},{k:'status',l:'Status'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'address',l:'Address',req:true},{k:'mac-address',l:'MAC Address',req:true},{k:'server',l:'Server',def:'dhcp1'},{k:'comment',l:'Comment'}
+      ]}
+    ],
+    configs:[{label:'IP Pools',fn:()=>navigate('ip/pool')},{label:'IP Addresses',fn:()=>navigate('ip/addresses')}]
+  },
+
+  'ip/dns': {
+    title:'DNS', icon:'ip',
+    tabs:[
+      { id:'settings', label:'Settings', kind:'singleton', endpoint:'/rest/ip/dns', fields:[
+        {k:'servers',l:'Servers',placeholder:'1.1.1.1,8.8.8.8'},{k:'allow-remote-requests',l:'Allow Remote Requests',type:'select',opts:['yes','no']},{k:'cache-size',l:'Cache Size (KiB)',def:'2048'}
+      ]},
+      { id:'static', label:'Static', endpoint:'/rest/ip/dns/static', cols:[
+        {k:'name',l:'Name'},{k:'address',l:'Address'},{k:'ttl',l:'TTL'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,placeholder:'router.lan'},{k:'address',l:'Address',req:true,placeholder:'192.168.88.1'},{k:'ttl',l:'TTL',def:'1d'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'cache', label:'Cache', endpoint:'/rest/ip/dns/cache', readonly:true, cols:[
+        {k:'name',l:'Name'},{k:'type',l:'Type'},{k:'data',l:'Data'},{k:'ttl',l:'TTL'}
+      ]}
+    ],
+    actions:[{ label:'Flush Cache', fn:()=>quickExec('/ip dns cache flush') }]
+  },
+
+  'ip/firewall': {
+    title:'Firewall', icon:'ip',
+    tabs:[
+      { id:'filter', label:'Filter Rules', endpoint:'/rest/ip/firewall/filter', cols:[
+        {k:'chain',l:'Chain'},{k:'action',l:'Action'},{k:'protocol',l:'Protocol'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'dst-port',l:'Dst. Port'},{k:'in-interface',l:'In. Interface'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'chain',l:'Chain',type:'select',opts:['input','forward','output']},{k:'action',l:'Action',type:'select',opts:['accept','drop','reject','fasttrack-connection','log','return']},{k:'protocol',l:'Protocol',type:'select',opts:['','tcp','udp','icmp','gre','ospf']},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'dst-port',l:'Dst. Port'},{k:'in-interface',l:'In. Interface'},{k:'out-interface',l:'Out. Interface'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'nat', label:'NAT', endpoint:'/rest/ip/firewall/nat', cols:[
+        {k:'chain',l:'Chain'},{k:'action',l:'Action'},{k:'protocol',l:'Protocol'},{k:'src-address',l:'Src. Address'},{k:'dst-port',l:'Dst. Port'},{k:'out-interface',l:'Out. Interface'},{k:'to-addresses',l:'To Addresses'},{k:'to-ports',l:'To Ports'}
+      ], fields:[
+        {k:'chain',l:'Chain',type:'select',opts:['srcnat','dstnat']},{k:'action',l:'Action',type:'select',opts:['masquerade','dst-nat','src-nat','redirect','accept']},{k:'protocol',l:'Protocol',type:'select',opts:['','tcp','udp','icmp']},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'dst-port',l:'Dst. Port'},{k:'out-interface',l:'Out. Interface'},{k:'to-addresses',l:'To Addresses'},{k:'to-ports',l:'To Ports'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'mangle', label:'Mangle', endpoint:'/rest/ip/firewall/mangle', cols:[
+        {k:'chain',l:'Chain'},{k:'action',l:'Action'},{k:'protocol',l:'Protocol'},{k:'new-packet-mark',l:'New Packet Mark'},{k:'new-routing-mark',l:'New Routing Mark'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'chain',l:'Chain',type:'select',opts:['prerouting','forward','postrouting','input','output']},{k:'action',l:'Action',type:'select',opts:['mark-packet','mark-connection','mark-routing','change-mss','accept']},{k:'protocol',l:'Protocol',type:'select',opts:['','tcp','udp','icmp']},{k:'new-packet-mark',l:'New Packet Mark'},{k:'new-routing-mark',l:'New Routing Mark'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'raw', label:'Raw', endpoint:'/rest/ip/firewall/raw', cols:[
+        {k:'chain',l:'Chain'},{k:'action',l:'Action'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'chain',l:'Chain',type:'select',opts:['prerouting','output']},{k:'action',l:'Action',type:'select',opts:['drop','notrack','accept']},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'addrlist', label:'Address Lists', endpoint:'/rest/ip/firewall/address-list', cols:[
+        {k:'list',l:'List'},{k:'address',l:'Address'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'list',l:'List',req:true},{k:'address',l:'Address',req:true},{k:'comment',l:'Comment'}
+      ]},
+      { id:'conns', label:'Connections', endpoint:'/rest/ip/firewall/connection', readonly:true, cols:[
+        {k:'protocol',l:'Protocol'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'tcp-state',l:'State'},{k:'timeout',l:'Timeout'}
+      ]}
+    ]
+  },
+
+  'ip/pool': {
+    title:'IP Pool', icon:'ip',
+    tabs:[{ id:'pools', label:'Pools', endpoint:'/rest/ip/pool', cols:[
+      {k:'name',l:'Name'},{k:'ranges',l:'Addresses'},{k:'next-pool',l:'Next Pool'}
+    ], fields:[
+      {k:'name',l:'Name',req:true,def:'pool1'},{k:'ranges',l:'Addresses',req:true,placeholder:'192.168.88.10-192.168.88.250'},{k:'next-pool',l:'Next Pool'}
+    ]}]
+  },
+
+  'ip/routes': {
+    title:'Route List', icon:'ip',
+    tabs:[{ id:'routes', label:'Routes', endpoint:'/rest/ip/route', cols:[
+      {k:'dst-address',l:'Dst. Address'},{k:'gateway',l:'Gateway'},{k:'distance',l:'Distance'},{k:'routing-table',l:'Routing Table'},{k:'comment',l:'Comment'}
+    ], fields:[
+      {k:'dst-address',l:'Dst. Address',req:true,def:'0.0.0.0/0'},{k:'gateway',l:'Gateway',req:true},{k:'distance',l:'Distance',def:'1'},{k:'routing-table',l:'Routing Table',def:'main'},{k:'comment',l:'Comment'}
+    ]}]
+  },
+
+  'ip/services': {
+    title:'IP Service List', icon:'ip',
+    tabs:[{ id:'svc', label:'Services', endpoint:'/rest/ip/service', noAdd:true, cols:[
+      {k:'name',l:'Name'},{k:'port',l:'Port'},{k:'address',l:'Available From'},{k:'vrf',l:'VRF'}
+    ], fields:[
+      {k:'port',l:'Port'},{k:'address',l:'Available From'},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']}
+    ]}]
+  },
+
+  'ip/snmp': {
+    title:'SNMP', icon:'ip',
+    tabs:[
+      { id:'settings', label:'SNMP Settings', kind:'singleton', endpoint:'/rest/snmp', fields:[
+        {k:'enabled',l:'Enabled',type:'select',opts:['yes','no']},{k:'contact',l:'Contact'},{k:'location',l:'Location'},{k:'trap-community',l:'Trap Community',def:'public'}
+      ]},
+      { id:'comm', label:'Communities', endpoint:'/rest/snmp/community', cols:[
+        {k:'name',l:'Name'},{k:'addresses',l:'Addresses'},{k:'read-access',l:'Read'},{k:'write-access',l:'Write'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'public'},{k:'addresses',l:'Addresses',def:'::/0'},{k:'read-access',l:'Read Access',type:'select',opts:['yes','no']},{k:'write-access',l:'Write Access',type:'select',opts:['no','yes']}
+      ]}
+    ]
+  },
+
+  'ip/traffic-flow': {
+    title:'Traffic Flow', icon:'ip',
+    tabs:[
+      { id:'settings', label:'Settings', kind:'singleton', endpoint:'/rest/generic/ip/traffic-flow', fields:[
+        {k:'enabled',l:'Enabled',type:'select',opts:['yes','no']},{k:'interfaces',l:'Interfaces',def:'all'},{k:'cache-entries',l:'Cache Entries',def:'64k'},{k:'active-flow-timeout',l:'Active Timeout (s)',def:'1800'},{k:'inactive-flow-timeout',l:'Inactive Timeout (s)',def:'15'}
+      ]},
+      { id:'targets', label:'Targets', endpoint:'/rest/generic/ip/traffic-flow/target', cols:[
+        {k:'dst-address',l:'Dst. Address'},{k:'port',l:'Port'},{k:'version',l:'Version'},{k:'src-address',l:'Src. Address'}
+      ], fields:[
+        {k:'dst-address',l:'Dst. Address',req:true},{k:'port',l:'Port',def:'2055'},{k:'version',l:'Version',type:'select',opts:['9','5','ipfix']},{k:'src-address',l:'Src. Address',def:'0.0.0.0'}
+      ]}
+    ]
+  },
+
+  'ip/upnp': {
+    title:'UPnP Settings', icon:'ip',
+    tabs:[{ id:'settings', label:'UPnP', kind:'singleton', endpoint:'/rest/generic/ip/upnp', fields:[
+      {k:'enabled',l:'Enabled',type:'select',opts:['no','yes']},{k:'allow-disable-external-interface',l:'Allow Disable Ext. Iface',type:'select',opts:['no','yes']},{k:'show-dummy-rule',l:'Show Dummy Rule',type:'select',opts:['yes','no']}
+    ]}]
+  },
+
+  'proxy-lb': {
+    title:'Proxy-LB (HAProxy)', icon:'lb',
+    tabs:[
+      { id:'frontends', label:'Frontends', endpoint:'/rest/tool/proxy-lb/frontend', cols:[
+        {k:'name',l:'Name'},{k:'bind-address',l:'Bind Address'},{k:'bind-port',l:'Bind Port'},{k:'mode',l:'Mode'},{k:'default-backend',l:'Default Backend'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'http_in'},{k:'bind-address',l:'Bind Address',def:'*'},{k:'bind-port',l:'Bind Port',req:true,def:'8080'},{k:'mode',l:'Mode',type:'select',opts:['http','tcp']},{k:'default-backend',l:'Default Backend',req:true,def:'app_pool'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'backends', label:'Backends', endpoint:'/rest/tool/proxy-lb/backend', cols:[
+        {k:'name',l:'Name'},{k:'balance',l:'Balance'},{k:'mode',l:'Mode'},{k:'servers',l:'Servers'},{k:'check',l:'Health Check'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'app_pool'},{k:'balance',l:'Balance',type:'select',opts:['roundrobin','leastconn','source','first']},{k:'mode',l:'Mode',type:'select',opts:['http','tcp']},{k:'servers',l:'Servers (comma-sep)',req:true,placeholder:'s1=192.168.88.10:80,s2=192.168.88.11:80'},{k:'check',l:'Health Check',type:'select',opts:['yes','no']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'settings', label:'Global Settings', kind:'singleton', endpoint:'/rest/tool/proxy-lb', fields:[
+        {k:'enabled',l:'Enabled',type:'select',opts:['no','yes']},{k:'maxconn',l:'Max Connections',def:'4096'},{k:'mode',l:'Default Mode',type:'select',opts:['http','tcp']},{k:'timeout-connect',l:'Timeout Connect',def:'5s'},{k:'timeout-client',l:'Timeout Client',def:'30s'},{k:'timeout-server',l:'Timeout Server',def:'30s'}
+      ]},
+      { id:'raw', label:'Raw haproxy.cfg', kind:'proxylb_raw' }
+    ],
+    actions:[
+      { label:'Apply & Reload HAProxy', fn:()=>quickExec('/tool proxy-lb apply') },
+      { label:'Check HAProxy Status', fn:async()=>{ const r=await api('GET','/rest/tool/proxy-lb'); const st=(Array.isArray(r)&&r[0]?.status)||'unknown'; toast('HAProxy status: '+st); } }
+    ],
+    configs:[
+      { label:'Edit Raw haproxy.cfg', fn:()=>switchSubTab('raw') },
+      { label:'Installed Packages', fn:()=>navigate('system/packages') }
+    ]
+  },
+
+  'ipv6/addresses': {
+    title:'IPv6 Addresses', icon:'ipv6',
+    tabs:[{ id:'list', label:'Addresses', endpoint:'/rest/ipv6/address', cols:[
+      {k:'address',l:'Address'},{k:'interface',l:'Interface'},{k:'advertise',l:'Advertise'},{k:'comment',l:'Comment'}
+    ], fields:[
+      {k:'address',l:'IPv6 Address',req:true,placeholder:'2001:db8:1::1/64'},{k:'interface',l:'Interface',req:true,def:'ether1'},{k:'advertise',l:'Advertise',type:'select',opts:['yes','no']},{k:'comment',l:'Comment'}
+    ]}]
+  },
+  'ipv6/firewall': {
+    title:'IPv6 Firewall', icon:'ipv6',
+    tabs:[
+      { id:'filter', label:'Filter Rules', endpoint:'/rest/ipv6/firewall/filter', cols:[
+        {k:'chain',l:'Chain'},{k:'action',l:'Action'},{k:'protocol',l:'Protocol'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'chain',l:'Chain',type:'select',opts:['input','forward','output']},{k:'action',l:'Action',type:'select',opts:['accept','drop','reject']},{k:'protocol',l:'Protocol'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'nat', label:'NAT', endpoint:'/rest/ipv6/firewall/nat', cols:[
+        {k:'chain',l:'Chain'},{k:'action',l:'Action'},{k:'out-interface',l:'Out. Interface'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'chain',l:'Chain',type:'select',opts:['srcnat','dstnat']},{k:'action',l:'Action',type:'select',opts:['masquerade','dst-nat','src-nat']},{k:'out-interface',l:'Out. Interface'},{k:'comment',l:'Comment'}
+      ]}
+    ]
+  },
+  'ipv6/nd': {
+    title:'IPv6 Neighbor Discovery (radvd)', icon:'ipv6',
+    tabs:[
+      { id:'ifaces', label:'ND Interfaces', endpoint:'/rest/generic/ipv6/nd', cols:[
+        {k:'interface',l:'Interface'},{k:'ra-interval-min',l:'RA Min'},{k:'ra-interval-max',l:'RA Max'},{k:'ra-lifetime',l:'Lifetime'},{k:'hop-limit',l:'Hop Limit'},{k:'managed-address-configuration',l:'Managed'}
+      ], fields:[
+        {k:'interface',l:'Interface',def:'all'},{k:'ra-interval-min',l:'RA Interval Min (s)',def:'200'},{k:'ra-interval-max',l:'RA Interval Max (s)',def:'600'},{k:'ra-lifetime',l:'RA Lifetime (s)',def:'1800'},{k:'hop-limit',l:'Hop Limit',def:'64'},{k:'managed-address-configuration',l:'Managed (M-bit)',type:'select',opts:['no','yes']},{k:'other-configuration',l:'Other Config (O-bit)',type:'select',opts:['no','yes']}
+      ]},
+      { id:'prefixes', label:'Prefixes', endpoint:'/rest/generic/ipv6/nd/prefix', cols:[
+        {k:'prefix',l:'Prefix'},{k:'interface',l:'Interface'},{k:'on-link',l:'On-Link'},{k:'autonomous',l:'Autonomous'},{k:'valid-lifetime',l:'Valid Lifetime'}
+      ], fields:[
+        {k:'prefix',l:'Prefix',req:true,placeholder:'2001:db8:1::/64'},{k:'interface',l:'Interface',def:'ether1'},{k:'on-link',l:'On-Link',type:'select',opts:['yes','no']},{k:'autonomous',l:'Autonomous (SLAAC)',type:'select',opts:['yes','no']},{k:'valid-lifetime',l:'Valid Lifetime',def:'2592000'},{k:'preferred-lifetime',l:'Preferred Lifetime',def:'604800'}
+      ]}
+    ]
+  },
+  'ipv6/neighbors': {
+    title:'IPv6 Neighbors', icon:'ipv6',
+    tabs:[{ id:'list', label:'Neighbors', endpoint:'/rest/ipv6/neighbor', readonly:true, cols:[
+      {k:'address',l:'Address'},{k:'mac-address',l:'MAC Address'},{k:'interface',l:'Interface'},{k:'status',l:'Status'}
+    ]}]
+  },
+  'ipv6/routes': {
+    title:'IPv6 Routes', icon:'ipv6',
+    tabs:[{ id:'list', label:'Routes', endpoint:'/rest/ipv6/route', cols:[
+      {k:'dst-address',l:'Dst. Address'},{k:'gateway',l:'Gateway'},{k:'distance',l:'Distance'}
+    ], fields:[
+      {k:'dst-address',l:'Dst. Address',req:true,def:'::/0'},{k:'gateway',l:'Gateway',req:true},{k:'distance',l:'Distance',def:'1'}
+    ]}]
+  },
+
+  'routing/bgp': {
+    title:'BGP', icon:'routing',
+    tabs:[{ id:'conns', label:'Connections', endpoint:'/rest/routing/bgp/connection', cols:[
+      {k:'name',l:'Name'},{k:'as',l:'AS'},{k:'remote.address',l:'Remote Address'},{k:'remote.as',l:'Remote AS'},{k:'router-id',l:'Router ID'}
+    ], fields:[
+      {k:'name',l:'Name',req:true},{k:'as',l:'Local AS',req:true,def:'65001'},{k:'router-id',l:'Router ID',placeholder:'1.1.1.1'},{k:'remote.address',l:'Remote Address',req:true},{k:'remote.as',l:'Remote AS',req:true}
+    ]}]
+  },
+  'routing/ospf': {
+    title:'OSPF', icon:'routing',
+    tabs:[
+      { id:'inst', label:'Instances', endpoint:'/rest/routing/ospf/instance', cols:[{k:'name',l:'Name'},{k:'router-id',l:'Router ID'},{k:'version',l:'Version'}], fields:[{k:'name',l:'Name',req:true,def:'default-v2'},{k:'router-id',l:'Router ID',req:true},{k:'version',l:'Version',def:'2'}]},
+      { id:'areas', label:'Areas', endpoint:'/rest/routing/ospf/area', cols:[{k:'name',l:'Name'},{k:'area-id',l:'Area ID'},{k:'instance',l:'Instance'}], fields:[{k:'name',l:'Name',req:true,def:'backbone'},{k:'area-id',l:'Area ID',def:'0.0.0.0'},{k:'instance',l:'Instance',def:'default-v2'}]},
+      { id:'tpl', label:'Interface Templates', endpoint:'/rest/routing/ospf/interface-template', cols:[{k:'area',l:'Area'},{k:'interfaces',l:'Interfaces'},{k:'networks',l:'Networks'}], fields:[{k:'area',l:'Area',def:'backbone'},{k:'interfaces',l:'Interfaces',def:'ether1'},{k:'networks',l:'Networks'}]}
+    ]
+  },
+  'routing/filters': {
+    title:'Routing Filters', icon:'routing',
+    tabs:[{ id:'rules', label:'Rules', endpoint:'/rest/routing/filter/rule', cols:[{k:'chain',l:'Chain'},{k:'rule',l:'Rule'},{k:'comment',l:'Comment'}], fields:[{k:'chain',l:'Chain',req:true},{k:'rule',l:'Rule',req:true},{k:'comment',l:'Comment'}]}]
+  },
+  'routing/tables': {
+    title:'Routing Tables', icon:'routing',
+    tabs:[{ id:'list', label:'Tables', endpoint:'/rest/routing/table', cols:[{k:'name',l:'Name'},{k:'fib',l:'FIB'},{k:'comment',l:'Comment'}], fields:[{k:'name',l:'Name',req:true},{k:'fib',l:'FIB',type:'select',opts:['yes','no']},{k:'comment',l:'Comment'}]}]
+  },
+  'routing/rules': {
+    title:'Routing Rules', icon:'routing',
+    tabs:[{ id:'list', label:'Rules', endpoint:'/rest/routing/rule', cols:[{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'action',l:'Action'},{k:'table',l:'Table'}], fields:[{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'action',l:'Action',type:'select',opts:['lookup','lookup-only-in-table','drop']},{k:'table',l:'Table',def:'main'}]}]
+  },
+
+  'system/resources': { title:'System Resources', icon:'system', tabs:[{ id:'res', label:'Resources', kind:'resources' }],
+    actions:[{label:'Reboot',danger:true,fn:()=>confirmExec('Reboot router now?','/system reboot')},{label:'Shutdown',danger:true,fn:()=>confirmExec('Shutdown router now?','/system shutdown')}]
+  },
+  'system/identity': { title:'System Identity', icon:'system', tabs:[{ id:'id', label:'Identity', kind:'singleton', endpoint:'/rest/system/identity', fields:[{k:'name',l:'Identity',req:true}]}] },
+  'system/clock': { title:'System Clock', icon:'system', tabs:[{ id:'clk', label:'Clock', kind:'singleton', endpoint:'/rest/system/clock', fields:[{k:'time-zone-name',l:'Time Zone Name',def:'Asia/Jakarta'}]}] },
+  'system/packages': {
+    title:'Packages', icon:'system',
+    tabs:[{ id:'list', label:'Packages', endpoint:'/rest/system/package', readonly:true, cols:[
+      {k:'name',l:'Name'},{k:'version',l:'Version'},{k:'installed',l:'Installed'},{k:'build-time',l:'Build Time'},{k:'scheduled',l:'Scheduled'}
+    ]}],
+    actions:[
+      { label:'Check For Updates', fn:()=>quickExec('/system package update check-for-updates') },
+      { label:'Reboot to Apply', danger:true, fn:()=>confirmExec('Reboot to apply scheduled packages?','/system reboot') }
+    ],
+    configs:[{ label:'Upload .orospkg in Files', fn:()=>navigate('files') }]
+  },
+  'system/users': {
+    title:'User List', icon:'system',
+    tabs:[
+      { id:'users', label:'Users', endpoint:'/rest/user', cols:[{k:'name',l:'Name'},{k:'group',l:'Group'},{k:'comment',l:'Comment'}], fields:[{k:'name',l:'Name',req:true},{k:'group',l:'Group',type:'select',opts:['full','write','read']},{k:'password',l:'Password',type:'password'},{k:'comment',l:'Comment'}]},
+      { id:'groups', label:'Groups', endpoint:'/rest/user/group', readonly:true, cols:[{k:'name',l:'Name'},{k:'policy',l:'Policies'}]}
+    ]
+  },
+  'system/ntp': {
+    title:'NTP Client', icon:'system',
+    tabs:[{ id:'ntp', label:'NTP Client', kind:'singleton', endpoint:'/rest/system/ntp/client', fields:[{k:'enabled',l:'Enabled',type:'select',opts:['yes','no']},{k:'servers',l:'Servers',placeholder:'pool.ntp.org,time.google.com'}]}]
+  },
+  'system/scripts': {
+    title:'Script List', icon:'system',
+    tabs:[{ id:'scripts', label:'Scripts', endpoint:'/rest/system/script', cols:[{k:'name',l:'Name'},{k:'policy',l:'Policy'},{k:'comment',l:'Comment'}], fields:[{k:'name',l:'Name',req:true},{k:'source',l:'Source',type:'textarea'},{k:'comment',l:'Comment'}]}]
+  },
+  'system/scheduler': {
+    title:'Scheduler', icon:'system',
+    tabs:[{ id:'sched', label:'Scheduler', endpoint:'/rest/system/scheduler', cols:[{k:'name',l:'Name'},{k:'interval',l:'Interval'},{k:'on-event',l:'On Event'},{k:'comment',l:'Comment'}], fields:[{k:'name',l:'Name',req:true},{k:'interval',l:'Interval',def:'1m'},{k:'on-event',l:'On Event',type:'textarea'},{k:'comment',l:'Comment'}]}]
+  },
+  'system/gps': {
+    title:'GPS (gpsd)', icon:'system',
+    tabs:[{ id:'gps', label:'GPS Settings', kind:'singleton', endpoint:'/rest/generic/system/gps', fields:[
+      {k:'enabled',l:'Enabled',type:'select',opts:['no','yes']},{k:'port',l:'Port',type:'select',opts:['usb1','usb0','serial0','serial1']},{k:'set-system-time',l:'Set System Time',type:'select',opts:['no','yes']},{k:'init-string',l:'Init String'}
+    ]}]
+  },
+  'system/ups': {
+    title:'UPS (NUT)', icon:'system',
+    tabs:[{ id:'ups', label:'UPS', endpoint:'/rest/generic/system/ups', cols:[
+      {k:'name',l:'Name'},{k:'port-id',l:'Port ID'},{k:'offline-time',l:'Offline Time'},{k:'min-runtime',l:'Min Runtime'},{k:'comment',l:'Comment'}
+    ], fields:[
+      {k:'name',l:'Name',req:true,def:'ups1'},{k:'port-id',l:'Port ID (100=USB HID)',def:'100'},{k:'offline-time',l:'Offline Time (s)',def:'300'},{k:'min-runtime',l:'Min Runtime (s)',def:'300'},{k:'comment',l:'Comment'}
+    ]}]
+  },
+
+  'queues': {
+    title:'Queues', icon:'queues',
+    tabs:[
+      { id:'simple', label:'Simple Queues', endpoint:'/rest/queue/simple', cols:[
+        {k:'name',l:'Name'},{k:'target',l:'Target'},{k:'max-limit',l:'Max Limit'},{k:'priority',l:'Priority'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'queue1'},{k:'target',l:'Target',req:true,placeholder:'192.168.88.0/24'},{k:'max-limit',l:'Max Limit (Up/Down)',req:true,placeholder:'10M/20M'},{k:'priority',l:'Priority',def:'8/8'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'tree', label:'Queue Tree', endpoint:'/rest/queue/tree', cols:[
+        {k:'name',l:'Name'},{k:'parent',l:'Parent'},{k:'packet-mark',l:'Packet Marks'},{k:'queue',l:'Queue Type'},{k:'max-limit',l:'Max Limit'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'qtree1'},{k:'parent',l:'Parent',def:'global'},{k:'packet-mark',l:'Packet Mark'},{k:'queue',l:'Queue Type',def:'default-small'},{k:'max-limit',l:'Max Limit',placeholder:'50M'}
+      ]},
+      { id:'types', label:'Queue Types', endpoint:'/rest/queue/type', cols:[
+        {k:'name',l:'Type Name'},{k:'kind',l:'Kind'}
+      ], fields:[
+        {k:'name',l:'Type Name',req:true},{k:'kind',l:'Kind',type:'select',opts:['pfifo','bfifo','pcq','sfq','red','cake','fq-codel']}
+      ]}
+    ]
+  },
+
+  'container': {
+    title:'Container (crun)', icon:'box',
+    tabs:[
+      { id:'list', label:'Containers', endpoint:'/rest/generic/container/list', cols:[
+        {k:'name',l:'Name'},{k:'status',l:'Status'},{k:'remote-image',l:'Remote Image'},{k:'root-dir',l:'Root Dir'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'app1'},{k:'remote-image',l:'Remote Image',placeholder:'alpine:latest'},{k:'root-dir',l:'Root Dir',def:'/rw/containers/app1'},{k:'entrypoint',l:'Entrypoint'},{k:'cmd',l:'Cmd'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'mounts', label:'Mounts', endpoint:'/rest/generic/container/mounts', cols:[{k:'name',l:'Name'},{k:'src',l:'Src'},{k:'dst',l:'Dst'}], fields:[{k:'name',l:'Name',req:true},{k:'src',l:'Src',req:true},{k:'dst',l:'Dst',req:true}]},
+      { id:'envs', label:'Envs', endpoint:'/rest/generic/container/envs', cols:[{k:'name',l:'List'},{k:'key',l:'Key'},{k:'value',l:'Value'}], fields:[{k:'name',l:'List',req:true},{k:'key',l:'Key',req:true},{k:'value',l:'Value'}]},
+      { id:'cfg', label:'Config', kind:'singleton', endpoint:'/rest/generic/container/config', fields:[{k:'layer-dir',l:'Layer Dir',def:'/rw/containers/layers'},{k:'tmp-dir',l:'Tmp Dir',def:'/rw/containers/tmp'},{k:'username',l:'Registry Username'}]}
+    ]
+  },
+
+  'user-manager': {
+    title:'User Manager (FreeRADIUS)', icon:'users',
+    tabs:[
+      { id:'users', label:'Users', endpoint:'/rest/generic/user-manager/user', cols:[
+        {k:'name',l:'Name'},{k:'shared-users',l:'Shared Users'},{k:'caller-id',l:'Caller ID'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Username',req:true},{k:'password',l:'Password',req:true},{k:'shared-users',l:'Shared Users',def:'1'},{k:'caller-id',l:'Caller ID'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'routers', label:'Routers (NAS)', endpoint:'/rest/generic/user-manager/router', cols:[
+        {k:'name',l:'Name'},{k:'address',l:'Address'},{k:'shared-secret',l:'Shared Secret'},{k:'coa-port',l:'CoA Port'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'router1'},{k:'address',l:'IP Address',req:true,def:'127.0.0.1'},{k:'shared-secret',l:'Shared Secret',req:true,def:'openros-radius-secret'},{k:'coa-port',l:'CoA Port',def:'3799'}
+      ]},
+      { id:'profiles', label:'Profiles', endpoint:'/rest/generic/user-manager/profile', cols:[
+        {k:'name',l:'Name'},{k:'name-for-users',l:'Display Name'},{k:'validity',l:'Validity (s)'},{k:'price',l:'Price'}
+      ], fields:[
+        {k:'name',l:'Name',req:true},{k:'name-for-users',l:'Display Name'},{k:'validity',l:'Validity (s)',def:'2592000'},{k:'price',l:'Price',def:'0'}
+      ]},
+      { id:'limits', label:'Limitations', endpoint:'/rest/generic/user-manager/limitation', cols:[
+        {k:'name',l:'Name'},{k:'rate-limit-rx',l:'Rate Rx (bps)'},{k:'rate-limit-tx',l:'Rate Tx (bps)'},{k:'session-limit',l:'Session Limit'}
+      ], fields:[
+        {k:'name',l:'Name',req:true},{k:'rate-limit-rx',l:'Rate Rx (bps)',def:'10000000'},{k:'rate-limit-tx',l:'Rate Tx (bps)',def:'10000000'},{k:'session-limit',l:'Session Limit (s)',def:'0'}
+      ]},
+      { id:'settings', label:'Settings', kind:'singleton', endpoint:'/rest/generic/user-manager/settings', fields:[
+        {k:'enabled',l:'Enabled',type:'select',opts:['yes','no']},{k:'auth-port',l:'Auth Port',def:'1812'},{k:'acct-port',l:'Acct Port',def:'1813'},{k:'use-profiles',l:'Use Profiles',type:'select',opts:['yes','no']}
+      ]}
+    ]
+  },
+
+  'iot': {
+    title:'IoT (MQTT / Mosquitto)', icon:'iot',
+    tabs:[
+      { id:'brokers', label:'Brokers', endpoint:'/rest/generic/iot/mqtt/brokers', cols:[
+        {k:'name',l:'Name'},{k:'address',l:'Address'},{k:'port',l:'Port'},{k:'username',l:'Username'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'local-broker'},{k:'address',l:'Address',req:true,def:'127.0.0.1'},{k:'port',l:'Port',def:'1883'},{k:'username',l:'Username'},{k:'password',l:'Password',type:'password'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'subs', label:'Subscriptions', endpoint:'/rest/generic/iot/mqtt/subscriptions', cols:[
+        {k:'topic',l:'Topic'},{k:'qos',l:'QoS'},{k:'on-message',l:'On Message'}
+      ], fields:[
+        {k:'topic',l:'Topic',req:true,def:'sensors/#'},{k:'qos',l:'QoS',type:'select',opts:['0','1','2']},{k:'on-message',l:'On Message Script'}
+      ]}
+    ]
+  },
+
+  'files': { title:'Files', icon:'files', tabs:[{ id:'list', label:'File List', kind:'files' }] },
+  'log': { title:'Log', icon:'log', tabs:[{ id:'log', label:'Log', endpoint:'/rest/log', readonly:true, cols:[{k:'time',l:'Time'},{k:'topics',l:'Topics'},{k:'message',l:'Message'}] }] },
+
+  'tools/ping': { title:'Ping', icon:'tools', tabs:[{ id:'ping', label:'Ping', kind:'tool_cmd', cmdPrefix:'/ping', fields:[{k:'address',l:'Ping To',def:'1.1.1.1',req:true},{k:'count',l:'Count',def:'4'}]}] },
+  'tools/traceroute': { title:'Traceroute', icon:'tools', tabs:[{ id:'tr', label:'Traceroute', kind:'tool_cmd', cmdPrefix:'/tool traceroute', fields:[{k:'address',l:'Traceroute To',def:'8.8.8.8',req:true},{k:'count',l:'Count',def:'1'}]}] },
+  'tools/torch': { title:'Torch', icon:'tools', tabs:[{ id:'torch', label:'Torch', kind:'tool_cmd', cmdPrefix:'/tool torch', fields:[{k:'interface',l:'Interface',def:'ether1',req:true},{k:'duration',l:'Duration (s)',def:'3'}]}] },
+  'tools/netwatch': { title:'Netwatch', icon:'tools', tabs:[{ id:'nw', label:'Netwatch', endpoint:'/rest/tool/netwatch', cols:[{k:'host',l:'Host'},{k:'interval',l:'Interval'},{k:'status',l:'Status'},{k:'comment',l:'Comment'}], fields:[{k:'host',l:'Host',req:true},{k:'interval',l:'Interval',def:'30s'},{k:'comment',l:'Comment'}]}] },
+  'tools/traffic-monitor': { title:'Traffic Monitor', icon:'tools', tabs:[{ id:'tm', label:'Traffic Monitor', endpoint:'/rest/generic/tool/traffic-monitor', cols:[{k:'name',l:'Name'},{k:'interface',l:'Interface'},{k:'traffic',l:'Traffic'},{k:'trigger',l:'Trigger'},{k:'threshold',l:'Threshold'}], fields:[{k:'name',l:'Name',req:true,def:'tmon1'},{k:'interface',l:'Interface',def:'ether1'},{k:'traffic',l:'Traffic',type:'select',opts:['transmitted','received']},{k:'trigger',l:'Trigger',type:'select',opts:['above','below','always']},{k:'threshold',l:'Threshold (bps)',def:'10000000'}]}] },
+  'tools/email': { title:'Email Settings', icon:'tools', tabs:[{ id:'em', label:'Email', kind:'singleton', endpoint:'/rest/generic/tool/e-mail', fields:[{k:'server',l:'Server'},{k:'port',l:'Port',def:'587'},{k:'tls',l:'TLS',type:'select',opts:['starttls','yes','no']},{k:'from',l:'From'},{k:'user',l:'User'},{k:'password',l:'Password',type:'password'}]}] },
+
+  'quickset': { title:'Quick Set', icon:'system', tabs:[{ id:'qs', label:'Quick Set', kind:'quickset' }] },
+  'export': { title:'Export / Supout', icon:'supout', tabs:[{ id:'exp', label:'Configuration Export', kind:'export' }] }
+};
+
+// ======================== App State ========================
+let creds = null; // { user, pass }
+let currentViewId = 'interfaces';
+let currentSubTabId = null;
+let currentRows = [];
+let selectedIds = new Set();
+let sortCol = null;
+let sortAsc = true;
+let filterText = '';
+let filterOpen = false;
+let overviewData = null;
+let prevRates = {}; // name -> { rx_bytes, tx_bytes, rx_packets, tx_packets, ts, rx_bps, tx_bps, rx_pps, tx_pps }
+let termHistory = [];
+let termHistIdx = -1;
+let openGroups = new Set(['ip','system']);
+
+// Theme init
+const savedTheme = localStorage.getItem('openros_webfig_theme') || 'light';
+document.documentElement.setAttribute('data-theme', savedTheme);
+
+function toggleTheme(){
+  const cur = document.documentElement.getAttribute('data-theme') || 'light';
+  const next = cur === 'light' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  localStorage.setItem('openros_webfig_theme', next);
+  closeMoreMenu();
+}
+
+function toast(msg, isErr=false){
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'show' + (isErr ? ' err' : '');
+  clearTimeout(el._t);
+  el._t = setTimeout(()=>{ el.className = ''; }, 3000);
+}
+
+function esc(s){
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtBps(bps){
+  if(!bps || bps < 0) return '0 bps';
+  if(bps >= 1e9) return (bps/1e9).toFixed(2)+' Gbps';
+  if(bps >= 1e6) return (bps/1e6).toFixed(1)+' Mbps';
+  if(bps >= 1e3) return (bps/1e3).toFixed(1)+' kbps';
+  return Math.round(bps)+' bps';
+}
+
+function fmtBytes(b){
+  if(!b) return '0 B';
+  const u=['B','KiB','MiB','GiB']; let i=0, v=Number(b);
+  while(v>=1024 && i<u.length-1){ v/=1024; i++; }
+  return v.toFixed(i?1:0)+' '+u[i];
+}
+
+function fmtUptime(s){
+  s = Number(s||0);
+  const d = Math.floor(s/86400), h = Math.floor((s%86400)/3600), m = Math.floor((s%3600)/60), sec = s%60;
+  return (d?d+'d ':'')+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+String(sec).padStart(2,'0');
+}
+
+// ======================== Auth & API ========================
+function authHeaders(){
+  if(!creds) return {'X-OpenROS-Request':'1','Content-Type':'application/json'};
+  return {
+    'Authorization':'Basic '+btoa(creds.user+':'+creds.pass),
+    'X-OpenROS-Request':'1',
+    'Content-Type':'application/json'
+  };
+}
+
+async function api(method, path, body){
+  const opts = { method, headers: authHeaders() };
+  if(body !== undefined) opts.body = JSON.stringify(body);
+  const r = await fetch(path, opts);
+  if(r.status === 401){
+    showLogin('Authentication required');
+    throw new Error('Unauthorized');
+  }
+  const txt = await r.text();
+  let data; try{ data = JSON.parse(txt); }catch{ data = txt; }
+  if(!r.ok) throw new Error((data && data.message) || ('HTTP '+r.status));
+  return data;
+}
+
+function showLogin(err=''){
+  document.getElementById('login-screen').classList.remove('hidden');
+  document.getElementById('login-err').textContent = err;
+}
+
+async function doLogin(ev){
+  if(ev) ev.preventDefault();
+  const u = document.getElementById('login-u').value.trim() || 'admin';
+  const p = document.getElementById('login-p').value;
+  creds = { user: u, pass: p };
+  try{
+    await pollOverview();
+    sessionStorage.setItem('openros_webfig_creds', JSON.stringify(creds));
+    document.getElementById('login-screen').classList.add('hidden');
+    document.getElementById('login-err').textContent = '';
+    initAfterLogin();
+  }catch(e){
+    creds = null;
+    document.getElementById('login-err').textContent = 'Invalid username or password';
+  }
+}
+
+function doLogout(){
+  sessionStorage.removeItem('openros_webfig_creds');
+  creds = null;
+  closeMoreMenu();
+  showLogin('');
+}
+
+// ======================== Navigation Sidebar ========================
+function renderNav(filter=''){
+  const f = filter.trim().toLowerCase();
+  const el = document.getElementById('nav-tree');
+  let html = '';
+  for(const item of NAV){
+    if(item.sep){
+      if(!f) html += '<div class="nav-sep"></div>';
+      continue;
+    }
+    if(item.children){
+      const kids = item.children.filter(c => !f || c.label.toLowerCase().includes(f) || item.label.toLowerCase().includes(f));
+      if(f && !kids.length) continue;
+      const isOpen = f ? true : openGroups.has(item.id);
+      html += `<button class="nav-item ${isOpen?'open':''}" onclick="toggleNavGroup('${item.id}')">${ICONS[item.icon]||''}<span class="lbl">${esc(item.label)}</span>${ICONS.chev}</button>`;
+      html += `<div class="nav-sub ${isOpen?'open':''}">`;
+      for(const k of kids){
+        const act = currentViewId === k.id ? 'active' : '';
+        html += `<button class="nav-item ${act}" onclick="navigate('${k.id}')"><span class="lbl">${esc(k.label)}</span></button>`;
+      }
+      html += '</div>';
+    }else{
+      if(f && !item.label.toLowerCase().includes(f)) continue;
+      const act = currentViewId === item.id ? 'active' : '';
+      html += `<button class="nav-item ${act}" onclick="navigate('${item.id}')">${ICONS[item.icon]||''}<span class="lbl">${esc(item.label)}</span></button>`;
+    }
+  }
+  el.innerHTML = html;
+}
+
+function toggleNavGroup(id){
+  if(openGroups.has(id)) openGroups.delete(id); else openGroups.add(id);
+  renderNav(document.getElementById('nav-search').value);
+}
+
+function filterNav(v){ renderNav(v); }
+function toggleSidebar(){ document.getElementById('sidebar').classList.toggle('collapsed'); }
+function toggleMoreMenu(ev){ ev.stopPropagation(); document.getElementById('pop-menu').classList.toggle('open'); }
+function closeMoreMenu(){ document.getElementById('pop-menu').classList.remove('open'); }
+document.addEventListener('click', closeMoreMenu);
+
+// ======================== Routing & View Rendering ========================
+function navigate(viewId, subTabId=null){
+  if(!VIEWS[viewId]) viewId = 'interfaces';
+  currentViewId = viewId;
+  const v = VIEWS[viewId];
+  currentSubTabId = (subTabId && v.tabs.some(t=>t.id===subTabId)) ? subTabId : v.tabs[0].id;
+  selectedIds.clear();
+  sortCol = null;
+  filterText = '';
+  // Expand parent group if applicable
+  for(const n of NAV){
+    if(n.children && n.children.some(c=>c.id===viewId)) openGroups.add(n.id);
+  }
+  location.hash = '#' + viewId + (v.tabs.length>1 ? ':'+currentSubTabId : '');
+  document.getElementById('btn-quickset').classList.toggle('active', viewId==='quickset');
+  document.getElementById('btn-advanced').classList.toggle('active', viewId!=='quickset');
+  renderNav(document.getElementById('nav-search').value);
+  renderSubTabs();
+  renderRightPanel();
+  refreshCurrent();
+}
+
+function switchSubTab(subId){
+  currentSubTabId = subId;
+  selectedIds.clear();
+  sortCol = null;
+  const v = VIEWS[currentViewId];
+  location.hash = '#' + currentViewId + (v.tabs.length>1 ? ':'+currentSubTabId : '');
+  renderSubTabs();
+  refreshCurrent();
+}
+
+function activeTabSpec(){
+  const v = VIEWS[currentViewId];
+  return v.tabs.find(t=>t.id===currentSubTabId) || v.tabs[0];
+}
+
+function renderSubTabs(){
+  const v = VIEWS[currentViewId];
+  const bar = document.getElementById('subtab-bar');
+  let html = `<span class="st-title">${ICONS[v.icon]||''}${esc(v.title)}</span>`;
+  for(const t of v.tabs){
+    html += `<button class="st-pill ${t.id===currentSubTabId?'active':''}" onclick="switchSubTab('${t.id}')">${esc(t.label)}</button>`;
+  }
+  bar.innerHTML = html;
+}
+
+function renderActionBar(){
+  const tab = activeTabSpec();
+  const bar = document.getElementById('action-bar');
+  const isTable = !tab.kind || tab.kind === 'live_ifaces';
+  if(!isTable){
+    bar.style.display = 'none';
+    return;
+  }
+  bar.style.display = 'flex';
+  const hasSel = selectedIds.size > 0;
+  const canAdd = !tab.readonly && !tab.noAdd && tab.fields && tab.kind !== 'live_ifaces';
+  const canEdit = !tab.readonly && (tab.endpoint || tab.kind === 'live_ifaces');
+  const canRemove = !tab.readonly && !tab.noAdd && tab.kind !== 'live_ifaces';
+  bar.innerHTML = `
+    ${canAdd ? `<button class="act-btn primary" onclick="openFormModal(null)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>New
+    </button>` : ''}
+    ${canEdit ? `<button class="act-btn" ${hasSel?'':'disabled'} onclick="bulkToggle(false)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6 4 20 12 6 20 6 4"/></svg>Enable
+    </button>
+    <button class="act-btn" ${hasSel?'':'disabled'} onclick="bulkToggle(true)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>Disable
+    </button>` : ''}
+    ${canRemove ? `<button class="act-btn danger" ${hasSel?'':'disabled'} onclick="bulkRemove()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/></svg>Remove
+    </button>` : ''}
+    <div class="sw-wrap" onclick="toggleFilterBox()" style="margin-left:4px">
+      <div class="sw ${filterOpen?'on':''}"></div><span>Filter</span>
+    </div>
+    <div class="filter-box ${filterOpen?'open':''}">
+      <input id="tbl-filter" value="${esc(filterText)}" placeholder="Filter rows..." oninput="filterText=this.value;renderTableBody()">
+    </div>
+    <span class="items-count" id="items-count">${currentRows.length} items</span>
+  `;
+}
+
+function toggleFilterBox(){
+  filterOpen = !filterOpen;
+  if(!filterOpen) filterText = '';
+  renderActionBar();
+  if(filterOpen){ const i=document.getElementById('tbl-filter'); if(i) i.focus(); }
+  else renderTableBody();
+}
+
+function renderRightPanel(){
+  const v = VIEWS[currentViewId];
+  const rp = document.getElementById('right-panel');
+  const acts = v.actions || [];
+  const cfgs = v.configs || [];
+  if(!acts.length && !cfgs.length){
+    rp.classList.add('hidden');
+    return;
+  }
+  rp.classList.remove('hidden');
+  let html = '';
+  if(acts.length){
+    html += `<div><div class="rp-sec-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Actions</div>`;
+    acts.forEach((a,i)=>{ html += `<button class="rp-btn ${a.danger?'danger':''}" onclick="runRightAction(${i})">${esc(a.label)}</button>`; });
+    html += '</div>';
+  }
+  if(cfgs.length){
+    html += `<div><div class="rp-sec-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M2 12h3m14 0h3M4.9 19.1l2.1-2.1m10-10 2.1-2.1"/></svg>Configuration</div>`;
+    cfgs.forEach((c,i)=>{ html += `<button class="rp-btn" onclick="runRightConfig(${i})">${esc(c.label)}</button>`; });
+    html += '</div>';
+  }
+  rp.innerHTML = html;
+}
+function runRightAction(i){ const a=VIEWS[currentViewId].actions?.[i]; if(a) a.fn(); }
+function runRightConfig(i){ const c=VIEWS[currentViewId].configs?.[i]; if(c) c.fn(); }
+
+// ======================== Live Telemetry Polling ========================
+async function pollOverview(){
+  if(!creds) return;
+  const ov = await api('GET', '/rest/webfig/overview');
+  overviewData = ov;
+  const now = Date.now();
+  let totalRx = 0, totalTx = 0;
+  for(const iface of (ov.interfaces || [])){
+    const prev = prevRates[iface.name];
+    let rx_bps = 0, tx_bps = 0, rx_pps = 0, tx_pps = 0;
+    if(prev && now > prev.ts){
+      const dt = (now - prev.ts) / 1000;
+      rx_bps = Math.max(0, ((iface.rx_bytes - prev.rx_bytes) * 8) / dt);
+      tx_bps = Math.max(0, ((iface.tx_bytes - prev.tx_bytes) * 8) / dt);
+      rx_pps = Math.max(0, Math.round((iface.rx_packets - prev.rx_packets) / dt));
+      tx_pps = Math.max(0, Math.round((iface.tx_packets - prev.tx_packets) / dt));
+    }
+    prevRates[iface.name] = {
+      rx_bytes: iface.rx_bytes, tx_bytes: iface.tx_bytes,
+      rx_packets: iface.rx_packets, tx_packets: iface.tx_packets,
+      ts: now, rx_bps, tx_bps, rx_pps, tx_pps
+    };
+    if(iface.name !== 'lo'){ totalRx += rx_bps; totalTx += tx_bps; }
+  }
+  document.getElementById('tb-identity').textContent = ov.identity || 'OpenROS-Rust';
+  document.getElementById('term-prompt').textContent = `[${creds.user}@${ov.identity||'OpenROS'}] >`;
+  document.getElementById('tb-rate').innerHTML = `Tx: ${fmtBps(totalTx)}<br>Rx: ${fmtBps(totalRx)}`;
+  const sw = document.getElementById('sw-safe');
+  sw.className = 'sw' + (ov.safe_mode ? ' on safe' : '');
+
+  // Live refresh Interfaces table if visible and modal closed
+  const tab = activeTabSpec();
+  if(tab && tab.kind === 'live_ifaces' && !document.getElementById('modal-bg').classList.contains('open')){
+    renderLiveIfacesTable();
+  }
+}
+
+async function refreshCurrent(){
+  if(!creds) return;
+  const tab = activeTabSpec();
+  renderActionBar();
+  const pane = document.getElementById('content-pane');
+  try{
+    if(tab.kind === 'live_ifaces'){
+      await pollOverview();
+      renderLiveIfacesTable();
+    }else if(tab.kind === 'singleton'){
+      await renderSingletonForm(tab);
+    }else if(tab.kind === 'resources'){
+      await pollOverview();
+      renderResourcesView();
+    }else if(tab.kind === 'quickset'){
+      await pollOverview();
+      await renderQuickSetView();
+    }else if(tab.kind === 'proxylb_raw'){
+      await renderProxyLbRaw();
+    }else if(tab.kind === 'files'){
+      await renderFilesView();
+    }else if(tab.kind === 'tool_cmd'){
+      renderToolCmdView(tab);
+    }else if(tab.kind === 'export'){
+      await renderExportView();
+    }else{
+      const rows = await api('GET', tab.endpoint);
+      currentRows = Array.isArray(rows) ? rows : (rows ? [rows] : []);
+      renderTableBody();
+    }
+  }catch(e){
+    pane.innerHTML = `<div class="empty-state"><b>Unable to load ${esc(tab.label)}</b><span>${esc(e.message)}</span></div>`;
+  }
+}
+
+// ======================== Live Interfaces Table (Exact Screenshot Layout) ========================
+function renderLiveIfacesTable(){
+  const tab = activeTabSpec();
+  const all = (overviewData && overviewData.interfaces) || [];
+  currentRows = all.filter(i => !tab.filterType || (i.type||'').toLowerCase().includes(tab.filterType)).map(i => {
+    const r = prevRates[i.name] || {};
+    return {
+      '.id': i.name,
+      name: i.name,
+      type: i.type,
+      mtu: i.mtu,
+      l2mtu: i.l2mtu || 1514,
+      mac: i.mac,
+      running: i.running ? 'yes' : 'no',
+      disabled: i.disabled ? 'yes' : 'no',
+      comment: i.comment || '',
+      tx_bps: fmtBps(r.tx_bps || 0),
+      rx_bps: fmtBps(r.rx_bps || 0),
+      tx_pps: r.tx_pps || 0,
+      rx_pps: r.rx_pps || 0
+    };
+  });
+  const cols = [
+    {k:'name',l:'Name',isName:true},
+    {k:'type',l:'Type'},
+    {k:'mtu',l:'Actual MTU'},
+    {k:'l2mtu',l:'L2 MTU'},
+    {k:'tx_bps',l:'Tx'},
+    {k:'rx_bps',l:'Rx'},
+    {k:'tx_pps',l:'Tx Packet (p/s)'},
+    {k:'rx_pps',l:'Rx Packet (p/s)'},
+    {k:'mac',l:'MAC Address'}
+  ];
+  renderGenericTable(cols, true);
+}
+
+function renderTableBody(){
+  const tab = activeTabSpec();
+  renderGenericTable(tab.cols || [], false);
+}
+
+function renderGenericTable(cols, isIface){
+  const pane = document.getElementById('content-pane');
+  const f = filterText.trim().toLowerCase();
+  let rows = currentRows.filter(r => !f || Object.values(r).some(v => String(v??'').toLowerCase().includes(f)));
+  if(sortCol){
+    rows = [...rows].sort((a,b)=>{
+      const av = String(a[sortCol]??''), bv = String(b[sortCol]??'');
+      return sortAsc ? av.localeCompare(bv, undefined, {numeric:true}) : bv.localeCompare(av, undefined, {numeric:true});
+    });
+  }
+  const cnt = document.getElementById('items-count');
+  if(cnt) cnt.textContent = `${rows.length} items`;
+
+  let thead = `<thead><tr><th class="col-chk"><input type="checkbox" onchange="toggleSelectAll(this.checked)"></th><th class="col-flags"></th>`;
+  for(const c of cols){
+    thead += `<th class="${sortCol===c.k?'sorted':''}" onclick="sortBy('${c.k}')">${esc(c.l)}</th>`;
+  }
+  thead += '</tr></thead>';
+
+  if(!rows.length){
+    pane.innerHTML = `<table class="ros-table">${thead}</table><div class="empty-state"><b>No entries</b><span>Click "+ New" to create an entry.</span></div>`;
+    return;
+  }
+
+  let tbody = '<tbody>';
+  for(const r of rows){
+    const id = r['.id'] || r.name || JSON.stringify(r);
+    const dis = r.disabled === 'yes' || r.disabled === true;
+    const run = r.running === 'yes' || r.running === true;
+    const dyn = r.dynamic === 'yes' || r.dynamic === true;
+    const inv = r.invalid === 'yes' || r.invalid === true;
+    const sel = selectedIds.has(id);
+
+    if(r.comment){
+      tbody += `<tr class="comment-row"><td colspan="${cols.length+2}">;;; ${esc(r.comment)}</td></tr>`;
+    }
+    let flags = '';
+    if(dis) flags += '<span class="flag-b X" title="Disabled">X</span>';
+    else if(run) flags += '<span class="flag-b R" title="Running">R</span>';
+    if(dyn) flags += '<span class="flag-b D" title="Dynamic">D</span>';
+    if(inv) flags += '<span class="flag-b I" title="Invalid">I</span>';
+
+    tbody += `<tr class="data-row ${dis?'disabled-row':''} ${sel?'selected':''}" onclick="onRowClick(event,'${esc(id)}')">`;
+    tbody += `<td class="col-chk" onclick="event.stopPropagation()"><input type="checkbox" ${sel?'checked':''} onchange="toggleSelectRow('${esc(id)}',this.checked)"></td>`;
+    tbody += `<td class="col-flags">${flags}</td>`;
+    for(const c of cols){
+      const val = r[c.k] ?? '';
+      if(c.isName){
+        tbody += `<td><span class="name-cell">${ICONS.iface}${esc(val)}</span></td>`;
+      }else{
+        tbody += `<td title="${esc(val)}">${esc(val)}</td>`;
+      }
+    }
+    tbody += '</tr>';
+  }
+  tbody += '</tbody>';
+  pane.innerHTML = `<table class="ros-table">${thead}${tbody}</table>`;
+}
+
+function sortBy(col){
+  if(sortCol === col) sortAsc = !sortAsc; else { sortCol = col; sortAsc = true; }
+  renderTableBody();
+}
+function toggleSelectRow(id, chk){
+  if(chk) selectedIds.add(id); else selectedIds.delete(id);
+  renderActionBar();
+  renderTableBody();
+}
+function toggleSelectAll(chk){
+  selectedIds.clear();
+  if(chk) currentRows.forEach(r => selectedIds.add(r['.id'] || r.name));
+  renderActionBar();
+  renderTableBody();
+}
+function onRowClick(ev, id){
+  const tab = activeTabSpec();
+  const row = currentRows.find(r => (r['.id'] || r.name) === id);
+  if(!row) return;
+  if(tab.kind === 'live_ifaces'){
+    openIfaceModal(row);
+    return;
+  }
+  if(!tab.readonly && tab.fields){
+    openFormModal(row);
+  }
+}
+
+// ======================== Bulk Enable / Disable / Remove ========================
+async function bulkToggle(disable){
+  const tab = activeTabSpec();
+  const ids = [...selectedIds];
+  if(!ids.length) return;
+  try{
+    for(const id of ids){
+      if(tab.kind === 'live_ifaces'){
+        await api('POST', '/rest/exec', { command: `/interface ${disable?'disable':'enable'} "${id}"` });
+      }else{
+        await api('PATCH', `${tab.endpoint}/${encodeURIComponent(id)}`, { disabled: disable ? 'yes' : 'no' });
+      }
+    }
+    toast(`${disable?'Disabled':'Enabled'} ${ids.length} item(s)`);
+    selectedIds.clear();
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function bulkRemove(){
+  const tab = activeTabSpec();
+  const ids = [...selectedIds];
+  if(!ids.length) return;
+  if(!confirm(`Remove ${ids.length} selected item(s)?`)) return;
+  try{
+    for(const id of ids){
+      await api('DELETE', `${tab.endpoint}/${encodeURIComponent(id)}`);
+    }
+    toast(`Removed ${ids.length} item(s)`);
+    selectedIds.clear();
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+// ======================== Modal Add/Edit Form ========================
+function openIfaceModal(row){
+  document.getElementById('modal-title').textContent = `Interface <${row.name}>`;
+  document.getElementById('modal-body').innerHTML = `
+    <div class="form-grid">
+      <label>Name</label><input id="mf-name" value="${esc(row.name)}" disabled>
+      <label>Type</label><input value="${esc(row.type)}" disabled>
+      <label>MTU</label><input id="mf-mtu" value="${esc(row.mtu)}">
+      <label>MAC Address</label><input value="${esc(row.mac)}" disabled>
+      <label>Status</label><input value="${row.disabled==='yes'?'Disabled':(row.running==='yes'?'Running':'Link Down')}" disabled>
+      <label>Enabled</label><select id="mf-dis"><option value="no" ${row.disabled!=='yes'?'selected':''}>Yes</option><option value="yes" ${row.disabled==='yes'?'selected':''}>No (Disabled)</option></select>
+      <label>Comment</label><input id="mf-cmt" value="${esc(row.comment||'')}">
+    </div>`;
+  document.getElementById('modal-ftr').innerHTML = `
+    <button class="btn" onclick="closeModal()">Cancel</button>
+    <button class="btn primary" onclick="saveIfaceModal('${esc(row.name)}')">OK</button>`;
+  document.getElementById('modal-bg').classList.add('open');
+}
+
+async function saveIfaceModal(name){
+  const mtu = document.getElementById('mf-mtu').value.trim();
+  const dis = document.getElementById('mf-dis').value;
+  try{
+    await api('POST', '/rest/exec', { command: `/interface set "${name}" mtu=${mtu} disabled=${dis}` });
+    closeModal();
+    toast(`Updated interface ${name}`);
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+function openFormModal(existing){
+  const tab = activeTabSpec();
+  const isEdit = !!existing;
+  const id = isEdit ? (existing['.id'] || existing.name) : null;
+  document.getElementById('modal-title').textContent = (isEdit ? 'Edit ' : 'New ') + tab.label;
+  let fieldsHtml = '<div class="form-grid">';
+  if(isEdit && !tab.fields.some(f=>f.k==='disabled')){
+    const dis = existing.disabled === 'yes';
+    fieldsHtml += `<label>Enabled</label><select id="ef-disabled"><option value="no" ${!dis?'selected':''}>Yes</option><option value="yes" ${dis?'selected':''}>No (Disabled)</option></select>`;
+  }
+  for(const f of tab.fields){
+    const val = isEdit ? (existing[f.k] ?? '') : (f.def ?? '');
+    fieldsHtml += `<label>${esc(f.l)}${f.req?' *':''}</label>`;
+    if(f.type === 'select'){
+      fieldsHtml += `<select id="ef-${f.k}">${f.opts.map(o=>`<option value="${esc(o)}" ${String(val)===o?'selected':''}>${esc(o||'(none)')}</option>`).join('')}</select>`;
+    }else if(f.type === 'textarea'){
+      fieldsHtml += `<textarea id="ef-${f.k}" placeholder="${esc(f.placeholder||'')}">${esc(val)}</textarea>`;
+    }else{
+      fieldsHtml += `<input id="ef-${f.k}" type="${f.type||'text'}" value="${esc(val)}" placeholder="${esc(f.placeholder||'')}">`;
+    }
+  }
+  fieldsHtml += '</div>';
+  document.getElementById('modal-body').innerHTML = fieldsHtml;
+  document.getElementById('modal-ftr').innerHTML = `
+    ${isEdit && !tab.noAdd ? `<button class="btn danger" style="margin-right:auto" onclick="deleteFromModal('${esc(id)}')">Remove</button>` : ''}
+    <button class="btn" onclick="closeModal()">Cancel</button>
+    <button class="btn primary" onclick="saveFormModal(${isEdit?`'${esc(id)}'`:'null'})">OK</button>`;
+  document.getElementById('modal-bg').classList.add('open');
+}
+
+function closeModal(){ document.getElementById('modal-bg').classList.remove('open'); }
+
+async function saveFormModal(editId){
+  const tab = activeTabSpec();
+  const body = {};
+  const disEl = document.getElementById('ef-disabled');
+  if(disEl) body.disabled = disEl.value;
+  for(const f of tab.fields){
+    const el = document.getElementById('ef-'+f.k);
+    if(!el) continue;
+    const v = el.value;
+    if(f.req && !v.trim()){ toast(`Field "${f.l}" is required`, true); return; }
+    if(v !== '' || editId) body[f.k] = v;
+  }
+  try{
+    if(editId){
+      await api('PATCH', `${tab.endpoint}/${encodeURIComponent(editId)}`, body);
+      toast('Saved changes');
+    }else{
+      await api('PUT', tab.endpoint, body);
+      toast('Created entry');
+    }
+    closeModal();
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function deleteFromModal(id){
+  const tab = activeTabSpec();
+  if(!confirm('Remove this entry?')) return;
+  try{
+    await api('DELETE', `${tab.endpoint}/${encodeURIComponent(id)}`);
+    closeModal();
+    toast('Removed entry');
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+// ======================== Singleton Settings Form ========================
+async function renderSingletonForm(tab){
+  const pane = document.getElementById('content-pane');
+  const data = await api('GET', tab.endpoint);
+  const row = Array.isArray(data) ? (data[0] || {}) : (data || {});
+  let html = `<div class="pane-pad"><div class="card"><h3>${esc(tab.label)}</h3><div class="form-grid">`;
+  for(const f of tab.fields){
+    const val = row[f.k] ?? f.def ?? '';
+    html += `<label>${esc(f.l)}</label>`;
+    if(f.type === 'select'){
+      html += `<select id="sf-${f.k}">${f.opts.map(o=>`<option value="${esc(o)}" ${String(val)===o?'selected':''}>${esc(o)}</option>`).join('')}</select>`;
+    }else{
+      html += `<input id="sf-${f.k}" type="${f.type||'text'}" value="${esc(val)}" placeholder="${esc(f.placeholder||'')}">`;
+    }
+  }
+  html += `</div><div class="form-actions"><button class="btn primary" onclick="saveSingleton()">Apply &amp; Save</button></div></div></div>`;
+  pane.innerHTML = html;
+}
+
+async function saveSingleton(){
+  const tab = activeTabSpec();
+  const body = {};
+  for(const f of tab.fields){
+    const el = document.getElementById('sf-'+f.k);
+    if(el) body[f.k] = el.value;
+  }
+  try{
+    await api('POST', tab.endpoint, body);
+    toast('Settings saved');
+    pollOverview();
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+// ======================== Specialized Views ========================
+function renderResourcesView(){
+  const ov = overviewData || {};
+  const r = ov.resources || {};
+  const usedMem = Math.max(0, (r.total_memory_kib||0) - (r.free_memory_kib||0));
+  const memPct = r.total_memory_kib ? Math.round((usedMem / r.total_memory_kib) * 100) : 0;
+  document.getElementById('content-pane').innerHTML = `
+    <div class="pane-pad">
+      <div class="grid-4">
+        <div class="kpi"><div class="k-lbl">Version</div><div class="k-val">${esc(ov.version||'0.3.6')}</div><div class="k-sub">${esc(r.architecture||'x86_64')}</div></div>
+        <div class="kpi"><div class="k-lbl">Uptime</div><div class="k-val">${fmtUptime(r.uptime_secs)}</div><div class="k-sub">Kernel ${esc(r.kernel||'Linux')}</div></div>
+        <div class="kpi"><div class="k-lbl">CPU Cores</div><div class="k-val">${r.cpu_count||1}</div><div class="k-sub">Identity: ${esc(ov.identity||'OpenROS')}</div></div>
+        <div class="kpi"><div class="k-lbl">Memory Used</div><div class="k-val">${memPct}%</div><div class="k-sub">${fmtBytes(usedMem*1024)} / ${fmtBytes((r.total_memory_kib||0)*1024)}</div><div class="prog"><i style="width:${memPct}%"></i></div></div>
+      </div>
+      <div class="card">
+        <h3>System Details</h3>
+        <div class="form-grid">
+          <label>Board Name</label><input value="OpenROS-Rust x86_64" disabled>
+          <label>Version</label><input value="${esc(r.version||ov.version)}" disabled>
+          <label>Kernel</label><input value="${esc(r.kernel||'')}" disabled>
+          <label>Free Memory</label><input value="${fmtBytes((r.free_memory_kib||0)*1024)}" disabled>
+          <label>Total Memory</label><input value="${fmtBytes((r.total_memory_kib||0)*1024)}" disabled>
+        </div>
+      </div>
+    </div>`;
+}
+
+async function renderQuickSetView(){
+  const ov = overviewData || {};
+  const [addrs, routes, dns] = await Promise.all([
+    api('GET','/rest/ip/address').catch(()=>[]),
+    api('GET','/rest/ip/route').catch(()=>[]),
+    api('GET','/rest/ip/dns').catch(()=>[{}])
+  ]);
+  const defGw = (routes||[]).find(x=>x['dst-address']==='0.0.0.0/0')?.gateway || '';
+  const dnsSrv = (Array.isArray(dns)?dns[0]:dns)?.servers || '';
+  document.getElementById('content-pane').innerHTML = `
+    <div class="pane-pad">
+      <div class="grid-2">
+        <div class="card">
+          <h3>Router Identity &amp; System</h3>
+          <div class="form-grid" style="grid-template-columns:130px 1fr">
+            <label>Router Name</label><input id="qs-id" value="${esc(ov.identity||'OpenROS')}">
+            <label>DNS Servers</label><input id="qs-dns" value="${esc(dnsSrv)}" placeholder="1.1.1.1,8.8.8.8">
+            <label>Default Gateway</label><input value="${esc(defGw)}" disabled>
+            <label>Version</label><input value="OpenROS-Rust ${esc(ov.version||'')}" disabled>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" onclick="saveQuickSet()">Apply Configuration</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Active IP Addresses</h3>
+          <table class="ros-table">
+            <thead><tr><th>Address</th><th>Interface</th></tr></thead>
+            <tbody>${(addrs||[]).map(a=>`<tr><td>${esc(a.address)}</td><td>${esc(a.interface)}</td></tr>`).join('') || '<tr><td colspan="2">No IP addresses configured</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>`;
+}
+
+async function saveQuickSet(){
+  try{
+    const id = document.getElementById('qs-id').value.trim();
+    const dns = document.getElementById('qs-dns').value.trim();
+    if(id) await api('POST','/rest/system/identity',{name:id});
+    if(dns) await api('POST','/rest/ip/dns',{servers:dns});
+    toast('Quick Set applied');
+    pollOverview();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function renderProxyLbRaw(){
+  const pane = document.getElementById('content-pane');
+  const [st, raw] = await Promise.all([
+    api('GET','/rest/tool/proxy-lb').catch(()=>[{}]),
+    api('GET','/rest/tool/proxy-lb/raw-config')
+  ]);
+  const status = (Array.isArray(st)?st[0]?.status:'') || 'unknown';
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3>HAProxy Configuration (${esc(raw.path||'/rw/etc/haproxy/haproxy.cfg')})
+          <span class="badge ${status==='running'?'ok':''}">${esc(status)}</span>
+        </h3>
+        <textarea id="haproxy-raw" class="code-area">${esc(raw.content||'')}</textarea>
+        <div class="form-actions">
+          <button class="btn primary" onclick="saveProxyLbRaw()">Validate, Save &amp; Reload HAProxy</button>
+          <button class="btn" onclick="quickExec('/tool proxy-lb apply')">Regenerate from Frontends/Backends</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+async function saveProxyLbRaw(){
+  try{
+    const content = document.getElementById('haproxy-raw').value;
+    const r = await api('POST','/rest/tool/proxy-lb/raw-config',{content});
+    toast(r.message || 'Saved & reloaded HAProxy');
+    renderProxyLbRaw();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function renderFilesView(){
+  const pane = document.getElementById('content-pane');
+  const rows = await api('GET','/rest/file').catch(()=>[]);
+  const list = Array.isArray(rows) ? rows : [];
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3>Upload File / Upgrade Package (.orospkg)</h3>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <input type="file" id="file-up-in">
+          <button class="btn primary" onclick="uploadWebFile()">Upload to /rw/files</button>
+        </div>
+      </div>
+      <div class="card" style="padding:0;overflow:hidden">
+        <table class="ros-table">
+          <thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Modified</th></tr></thead>
+          <tbody>${list.map(f=>`<tr><td>${esc(f.name)}</td><td>${esc(f.type||'file')}</td><td>${esc(f.size||'')}</td><td>${esc(f['creation-time']||f.modified||'')}</td></tr>`).join('') || '<tr><td colspan="4" style="padding:18px;text-align:center;color:var(--text-muted)">No files in /rw/files</td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+async function uploadWebFile(){
+  const inp = document.getElementById('file-up-in');
+  if(!inp.files.length){ toast('Select a file first', true); return; }
+  const f = inp.files[0];
+  try{
+    toast(`Uploading ${f.name}...`);
+    const buf = await f.arrayBuffer();
+    const r = await fetch(`/rest/files/upload?name=${encodeURIComponent(f.name)}`, {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Basic '+btoa(creds.user+':'+creds.pass),
+        'X-OpenROS-Request': '1',
+        'Content-Type': 'application/octet-stream'
+      },
+      body: buf
+    });
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.message || 'Upload failed');
+    toast(`Uploaded ${f.name} (${fmtBytes(f.size)})`);
+    renderFilesView();
+  }catch(e){ toast(e.message, true); }
+}
+
+function renderToolCmdView(tab){
+  const pane = document.getElementById('content-pane');
+  let html = `<div class="pane-pad"><div class="card"><h3>${esc(tab.label)}</h3><div class="form-grid">`;
+  for(const f of tab.fields){
+    html += `<label>${esc(f.l)}</label><input id="tc-${f.k}" value="${esc(f.def||'')}">`;
+  }
+  html += `</div><div class="form-actions"><button class="btn primary" onclick="runToolCmd()">Start</button></div></div>
+    <div class="card"><h3>Output</h3><pre id="tc-out" style="margin:0;font-family:var(--mono);font-size:12px;white-space:pre-wrap;min-height:140px;color:var(--text-strong)">Ready.</pre></div></div>`;
+  pane.innerHTML = html;
+}
+
+async function runToolCmd(){
+  const tab = activeTabSpec();
+  const args = tab.fields.map(f => {
+    const v = document.getElementById('tc-'+f.k).value.trim();
+    return v ? `${f.k}=${v}` : '';
+  }).filter(Boolean).join(' ');
+  const outEl = document.getElementById('tc-out');
+  outEl.textContent = `Running ${tab.cmdPrefix} ${args}...`;
+  try{
+    const r = await api('POST','/rest/exec',{command:`${tab.cmdPrefix} ${args}`});
+    outEl.textContent = r.text || JSON.stringify(r.rows, null, 2) || '(no output)';
+  }catch(e){ outEl.textContent = 'Error: '+e.message; }
+}
+
+async function renderExportView(){
+  const pane = document.getElementById('content-pane');
+  const r = await api('POST','/rest/exec',{command:'/export'});
+  const txt = r.text || '';
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3>Configuration Export (.rsc)
+          <button class="btn primary" onclick="downloadExport()">Download openros-backup.rsc</button>
+        </h3>
+        <textarea id="exp-txt" class="code-area" readonly>${esc(txt)}</textarea>
+      </div>
+    </div>`;
+}
+function downloadExport(){
+  const txt = document.getElementById('exp-txt').value;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([txt],{type:'text/plain'}));
+  a.download = 'openros-export.rsc';
+  a.click();
+}
+
+// ======================== Quick Commands, Safe Mode, Terminal ========================
+async function quickExec(cmd){
+  try{
+    const r = await api('POST','/rest/exec',{command:cmd});
+    toast(r.text ? r.text.split('\n')[0].slice(0,90) : 'Command executed');
+    pollOverview();
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+function confirmExec(question, cmd){
+  if(confirm(question)) quickExec(cmd);
+}
+
+async function toggleSafeMode(){
+  const active = !!(overviewData && overviewData.safe_mode);
+  await quickExec(active ? 'safe-mode release' : 'safe-mode take');
+}
+
+function toggleTerminal(){
+  const d = document.getElementById('term-drawer');
+  const open = d.classList.toggle('open');
+  document.getElementById('btn-terminal').classList.toggle('active', open);
+  if(open) document.getElementById('term-in').focus();
+}
+
+async function termKey(ev){
+  const inp = ev.target;
+  if(ev.key === 'ArrowUp'){
+    ev.preventDefault();
+    if(termHistory.length && termHistIdx < termHistory.length-1){
+      termHistIdx++;
+      inp.value = termHistory[termHistory.length-1-termHistIdx];
+    }
+    return;
+  }
+  if(ev.key === 'ArrowDown'){
+    ev.preventDefault();
+    if(termHistIdx > 0){
+      termHistIdx--;
+      inp.value = termHistory[termHistory.length-1-termHistIdx];
+    }else{ termHistIdx = -1; inp.value = ''; }
+    return;
+  }
+  if(ev.key !== 'Enter') return;
+  const cmd = inp.value.trim();
+  if(!cmd) return;
+  inp.value = '';
+  termHistory.push(cmd);
+  termHistIdx = -1;
+  const out = document.getElementById('term-out');
+  out.textContent += `\n${document.getElementById('term-prompt').textContent} ${cmd}\n`;
+  try{
+    const r = await api('POST','/rest/exec',{command:cmd});
+    if(r.text) out.textContent += r.text + '\n';
+    pollOverview();
+  }catch(e){
+    out.textContent += `error: ${e.message}\n`;
+  }
+  out.scrollTop = out.scrollHeight;
+}
+
+// ======================== Boot / Hash Init ========================
+function initAfterLogin(){
+  renderNav();
+  const h = (location.hash || '').replace(/^#/, '');
+  const [vid, sub] = h.split(':');
+  navigate(VIEWS[vid] ? vid : 'interfaces', sub || null);
+  if(!window._pollTimer){
+    window._pollTimer = setInterval(()=>{ if(creds) pollOverview().catch(()=>{}); }, 2000);
+  }
+}
+
+window.addEventListener('hashchange', ()=>{
+  if(!creds) return;
+  const h = (location.hash || '').replace(/^#/, '');
+  const [vid, sub] = h.split(':');
+  if(VIEWS[vid] && (vid !== currentViewId || (sub && sub !== currentSubTabId))){
+    navigate(vid, sub || null);
+  }
+});
+
+// Auto-resume saved session or try default admin/empty password
+(async function boot(){
+  const saved = sessionStorage.getItem('openros_webfig_creds');
+  if(saved){
+    try{
+      creds = JSON.parse(saved);
+      await pollOverview();
+      document.getElementById('login-screen').classList.add('hidden');
+      initAfterLogin();
+      return;
+    }catch{ creds = null; }
+  }
+  // Try passwordless admin auto-login (convenience for fresh OpenROS appliances)
+  try{
+    creds = { user:'admin', pass:'' };
+    await pollOverview();
+    sessionStorage.setItem('openros_webfig_creds', JSON.stringify(creds));
+    document.getElementById('login-screen').classList.add('hidden');
+    initAfterLogin();
+  }catch{
+    creds = null;
+    showLogin('');
+  }
+})();
+</script>
+</body>
+</html>
