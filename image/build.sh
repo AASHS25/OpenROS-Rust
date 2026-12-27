@@ -15,7 +15,9 @@ CACHE="${OPENROS_RUST_CACHE:-$HOME/.cache/openros-rust}"
 OUT="${ROOT}/build"
 NPROC="${NPROC:-$(nproc 2>/dev/null || echo 4)}"
 RUST_TARGET="${RUST_TARGET:-x86_64-unknown-linux-musl}"
-ISO_NAME="${ISO_NAME:-openros-rust-0.3.0-x86_64.iso}"
+PKG_VERSION="${PKG_VERSION:-$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT/Cargo.toml")}"
+PKG_VERSION="${PKG_VERSION:-0.3.1}"
+ISO_NAME="${ISO_NAME:-openros-rust-${PKG_VERSION}-x86_64.iso}"
 
 log() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -640,8 +642,6 @@ xorriso -as mkisofs \
     -R -J -V "OPENROS-RUST" \
     "$ISO_DIR"
 
-PKG_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "$ROOT/Cargo.toml")"
-PKG_VERSION="${PKG_VERSION:-0.2.7}"
 PKG_NAME="openros-rust-${PKG_VERSION}-x86_64.orospkg"
 log "Building in-place upgrade package (${PKG_NAME})..."
 PKG_STAGE="$(mktemp -d)"
@@ -667,3 +667,8 @@ PKG_MB="$(du -m "$OUT/$PKG_NAME" | awk '{print $1}')"
 log "ISO built: $OUT/$ISO_NAME (${ISO_MB} MiB)"
 log "Upgrade package built: $OUT/$PKG_NAME (${PKG_MB} MiB)"
 ls -lh "$OUT/$ISO_NAME" "$OUT/$PKG_NAME" "$OUT/SHA256SUMS"
+
+if [ "${BUILD_EXTRA_PKGS:-0}" = "1" ] && [ -x "$HERE/build-all-extra-pkgs.sh" ]; then
+    log "Building modular extra packages (BUILD_EXTRA_PKGS=1)..."
+    PKG_VERSION="$PKG_VERSION" bash "$HERE/build-all-extra-pkgs.sh"
+fi

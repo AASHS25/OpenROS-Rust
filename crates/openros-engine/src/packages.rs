@@ -85,6 +85,8 @@ pub struct PackageUpdateState {
     pub download_url: String,
     pub asset_name: String,
     pub sha256_url: String,
+    /// Map of extra package short name -> (asset_filename, browser_download_url)
+    pub extra_assets: BTreeMap<String, (String, String)>,
     /// 0 = latest/idle, 1 = new version available, 2 = downloading
     pub state: u32,
 }
@@ -104,6 +106,7 @@ impl Default for PackageUpdateState {
             download_url: String::new(),
             asset_name: String::new(),
             sha256_url: String::new(),
+            extra_assets: BTreeMap::new(),
             state: 0,
         }
     }
@@ -155,6 +158,16 @@ impl PackageUpdateState {
             if let Some(v) = r.get("sha256-url") {
                 s.sha256_url = v.clone();
             }
+            if let Some(v) = r.get("extra-assets") {
+                for entry in v.split(';').filter(|e| !e.is_empty()) {
+                    if let Some((pkg, rest)) = entry.split_once('=')
+                        && let Some((fname, url)) = rest.split_once('|')
+                    {
+                        s.extra_assets
+                            .insert(pkg.to_string(), (fname.to_string(), url.to_string()));
+                    }
+                }
+            }
             if let Some(v) = r.get("state")
                 && let Ok(n) = v.parse::<u32>()
             {
@@ -197,6 +210,13 @@ impl PackageUpdateState {
         m.insert("download-url".into(), self.download_url.clone());
         m.insert("asset-name".into(), self.asset_name.clone());
         m.insert("sha256-url".into(), self.sha256_url.clone());
+        let extra_enc = self
+            .extra_assets
+            .iter()
+            .map(|(k, (f, u))| format!("{k}={f}|{u}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        m.insert("extra-assets".into(), extra_enc);
         m.insert("state".into(), self.state.to_string());
         m
     }
@@ -728,6 +748,7 @@ pub fn check_for_updates(state: &mut PackageUpdateState) -> Result<String, Strin
     let mut pkg_url = String::new();
     let mut pkg_name = String::new();
     let mut sha_url = String::new();
+    let mut extra_assets: BTreeMap<String, (String, String)> = BTreeMap::new();
     if let Some(assets) = release.get("assets").and_then(|v| v.as_array()) {
         for a in assets {
             let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -736,9 +757,15 @@ pub fn check_for_updates(state: &mut PackageUpdateState) -> Result<String, Strin
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if name.ends_with(".orospkg") {
-                if pkg_url.is_empty() || name.contains(arch) {
-                    pkg_url = dl.to_string();
-                    pkg_name = name.to_string();
+                if name.starts_with("openros-rust-") {
+                    if pkg_url.is_empty() || name.contains(arch) {
+                        pkg_url = dl.to_string();
+                        pkg_name = name.to_string();
+                    }
+                } else if let Some(short) = extract_extra_pkg_short_name(name)
+                    && (!extra_assets.contains_key(&short) || name.contains(arch))
+                {
+                    extra_assets.insert(short, (name.to_string(), dl.to_string()));
                 }
             } else if name == "SHA256SUMS" {
                 sha_url = dl.to_string();
@@ -752,6 +779,7 @@ pub fn check_for_updates(state: &mut PackageUpdateState) -> Result<String, Strin
     state.download_url = pkg_url;
     state.asset_name = pkg_name;
     state.sha256_url = sha_url;
+    state.extra_assets = extra_assets;
 
     if is_newer_version(&tag, &state.installed_version) {
         if state.download_url.is_empty() {
@@ -869,11 +897,12 @@ pub fn download_update(
         }
     }
 
-    // Clear older staged system `.orospkg` files in upgrade_dir so only the latest applies
+    // Clear older staged base-system `.orospkg` files in upgrade_dir (keep staged extra packages intact)
     if let Ok(rd) = fs::read_dir(&paths.upgrade_dir) {
         for ent in rd.flatten() {
             let p = ent.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("orospkg") && p != final_path {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.starts_with("openros-rust-") && fname.ends_with(".orospkg") && p != final_path {
                 let _ = fs::remove_file(p);
             }
         }
@@ -891,6 +920,135 @@ pub fn download_update(
     Ok(final_path)
 }
 
+/// Extract short package name from an extra asset filename such as
+/// `"user-manager-0.3.0-x86_64.orospkg"` -> `"user-manager"`.
+pub fn extract_extra_pkg_short_name(filename: &str) -> Option<String> {
+    let stem = filename.strip_suffix(".orospkg")?;
+    let bytes = stem.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'-' && bytes[i + 1].is_ascii_digit() {
+            let short = &stem[..i];
+            if !short.is_empty() {
+                return Some(short.to_string());
+            }
+        }
+    }
+    Some(stem.to_string())
+}
+
+/// Download an optional extra `.orospkg` package (e.g. `extra-tools`, `iot`, `ups`, `gps`,
+/// `container`, `user-manager`, `ipv6-ra`, `proxy-lb`) from the latest release into `paths.upgrade_dir`.
+pub fn download_extra_package(
+    paths: &PackagePaths,
+    state: &mut PackageUpdateState,
+    pkg_name: &str,
+) -> Result<PathBuf, String> {
+    if !state.extra_assets.contains_key(pkg_name) {
+        let _ = check_for_updates(state);
+    }
+    let Some((asset_name, dl_url)) = state.extra_assets.get(pkg_name).cloned() else {
+        let avail: Vec<&str> = state.extra_assets.keys().map(String::as_str).collect();
+        let hint = if avail.is_empty() {
+            "no extra packages published in current release yet (upload .orospkg to /rw/files/ manually)".into()
+        } else {
+            format!("available extra packages: {}", avail.join(", "))
+        };
+        return Err(format!("extra package '{pkg_name}' not found ({hint})"));
+    };
+
+    let curl = find_curl().ok_or("curl binary not found")?;
+    fs::create_dir_all(&paths.upgrade_dir)
+        .map_err(|e| format!("create upgrade dir failed: {e}"))?;
+
+    let final_path = paths.upgrade_dir.join(&asset_name);
+    let part_path = paths.upgrade_dir.join(format!("{asset_name}.part"));
+
+    let mut args = build_curl_common_args(state);
+    args.push("--max-time".into());
+    args.push("600".into());
+    args.push("-o".into());
+    args.push(part_path.to_string_lossy().to_string());
+    args.push(dl_url);
+
+    let out = Command::new(curl)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("failed to run curl download: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&part_path);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("download of '{pkg_name}' failed: {stderr}"));
+    }
+
+    let (manifest, entries) = inspect_orospkg_tar(&part_path).map_err(|e| {
+        let _ = fs::remove_file(&part_path);
+        format!("downloaded file is not a valid .orospkg archive: {e}")
+    })?;
+    if manifest.get("KIND").map(String::as_str) != Some("extra")
+        || !entries.iter().any(|e| e == "manifest.env")
+    {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("downloaded archive for '{pkg_name}' is not a valid extra package"));
+    }
+
+    // Verify SHA256 against SHA256SUMS if available
+    if !state.sha256_url.is_empty() {
+        let mut s_args = build_curl_common_args(state);
+        s_args.push("--max-time".into());
+        s_args.push("30".into());
+        s_args.push(state.sha256_url.clone());
+        if let Ok(s_out) = Command::new(curl).args(&s_args).output()
+            && s_out.status.success()
+        {
+            let sums = String::from_utf8_lossy(&s_out.stdout);
+            if let Some(expected) = sums.lines().find_map(|line| {
+                let mut cols = line.split_whitespace();
+                let hash = cols.next()?;
+                let fname = cols.next()?.trim_start_matches('*');
+                if fname == asset_name {
+                    Some(hash.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            }) {
+                let sha_cmd = Command::new("sha256sum").arg(&part_path).output();
+                if let Ok(h_out) = sha_cmd
+                    && h_out.status.success()
+                {
+                    let actual = String::from_utf8_lossy(&h_out.stdout)
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !actual.is_empty() && actual != expected {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(format!(
+                            "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Replace only older staged versions of the same extra package
+    let prefix = format!("{pkg_name}-");
+    if let Ok(rd) = fs::read_dir(&paths.upgrade_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.starts_with(&prefix) && fname.ends_with(".orospkg") && p != final_path {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    fs::rename(&part_path, &final_path)
+        .map_err(|e| format!("failed to finalize {}: {e}", final_path.display()))?;
+    state.status = format!("Downloaded extra package '{pkg_name}', reboot to install");
+    Ok(final_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,6 +1062,18 @@ mod tests {
         assert!(!is_newer_version("0.2.5", "0.2.6"));
         assert!(is_newer_version("0.2.7", "0.2.7-rc1"));
         assert!(!is_newer_version("0.2.7-rc1", "0.2.7"));
+        assert_eq!(
+            extract_extra_pkg_short_name("user-manager-0.3.0-x86_64.orospkg").as_deref(),
+            Some("user-manager")
+        );
+        assert_eq!(
+            extract_extra_pkg_short_name("iot-0.3.0-x86_64.orospkg").as_deref(),
+            Some("iot")
+        );
+        assert_eq!(
+            extract_extra_pkg_short_name("ipv6-ra-0.3.0-x86_64.orospkg").as_deref(),
+            Some("ipv6-ra")
+        );
     }
 
     #[test]

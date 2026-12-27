@@ -10,25 +10,50 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, FRR, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
+## What's New (v0.3.x)
+
+- **In-Place System Package Updater (`.orospkg`) & Automatic Rollback**:
+  - Upgrade installed routers without re-flashing the ISO while preserving 100% of persistent `/rw` configuration, keys, certificates, and files.
+  - **Online updates** via GitHub Releases (`dionipe/OpenROS-Rust`, with custom mirror override via `OPENROS_UPDATE_URL`) from CLI (`/system package update check-for-updates | download | install`) and **WinBox 4** (**System → Packages** & **Check For Updates**).
+  - **Offline updates** by uploading `.orospkg` (or raw `system.sqfs`) into `/rw/files/` via WinBox Files, SCP, or `/tool fetch`, then clicking **Apply Changes** (or `/system reboot`).
+  - SHA-256 verification before atomic swap on boot, automatic rollback to `system.sqfs.bak` if a new image fails to mount, and one-click **Downgrade** (`/system package downgrade`).
+- **Modular Optional Extra Packages (OverlayFS Multi-Lowerdir)**:
+  - Install, enable, disable, or uninstall optional `.orospkg` packages independently on top of the read-only base `system.sqfs`, with automatic startup hooks in `/etc/openros/packages.d/`.
+  - **8 official modular extra packages** (built via `image/build-all-extra-pkgs.sh`, or installable online via `/system package update download package=<name>`):
+    - `extra-tools` — `iperf3`, `mtr`, `ethtool`, `socat`, `conntrack`, `lsof`, `dig`
+    - `iot` — Mosquitto MQTT broker (TCP 1883) & `mosquitto_pub`/`mosquitto_sub`
+    - `ups` — NUT UPS monitoring daemon (`upsd`, `upsc`, `upsdrvctl`, USB HID / serial drivers)
+    - `gps` — `gpsd`, `gpspipe`, `gpsctl` NMEA GPS daemon
+    - `container` — Lightweight OCI container runtime (`crun`) + `openros-container` CLI (`/rw/containers/`)
+    - `user-manager` — FreeRADIUS 3.x AAA server (UDP 1812/1813) with MikroTik vendor dictionary
+    - `ipv6-ra` — `radvd` / `radvdump` IPv6 Router Advertisement (SLAAC) daemon
+    - `proxy-lb` — HAProxy 3.x L4/L7 reverse proxy & load balancer
+- **DHCP Server & WinBox 4 DHCP Setup Wizard**:
+  - Native DHCPv4 server with full CRUD across all WinBox 4 DHCP Server tabs (**DHCP**, **Networks**, **Leases**, **Options**, **Option Sets**, **Option Matcher**, **Alerts**, **Config**), live dynamic leases, and the interactive 8-step **DHCP Setup** wizard.
+- **Full SNMPv1/v2c Monitoring (Cacti, LibreNMS, Zabbix)**:
+  - Live `IF-MIB` & `ifXTable` (64-bit `Counter64` traffic counters, live `ifAdminStatus`/`ifOperStatus`), `HOST-RESOURCES-MIB` (per-core CPU load, memory, and storage utilization), `UCD-SNMP-MIB`, `IP-MIB`, `MIKROTIK-MIB`, `sysORTable`, and RFC 3416 `GetBulk`.
+- **VPN/PPP Suite, Live Torch & Self-Booting Disk Install**:
+  - Built-in PPPoE, PPTP, L2TP, SSTP, OpenVPN, WireGuard, and strongSwan IPsec IKEv2 with deterministic `<protocol>-<username>` VPN interfaces, Live Torch, and self-booting BIOS + UEFI `/system install`.
+
 ## Workspace Layout
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace
+├── Cargo.toml                    # Cargo workspace (v0.3.1)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend
 │   ├── openros-store/            # Atomic JSON config persistence (/rw/etc/openros) & undo/redo
 │   ├── openros-firewall/         # RouterOS firewall to nftables translator & atomic applier
-│   ├── openros-daemons/          # Async Rust daemons (EoIP, RSTP/MSTP, MVRP, MNDP, DNS proxy, scheduler)
+│   ├── openros-daemons/          # Async Rust daemons (SNMP, DHCPv4, DNS, EoIP, RSTP/MSTP, MNDP, scheduler)
 │   ├── openros-auth/             # RBAC /user management, password hashing & certificates
 │   ├── openros-routing/          # Dynamic routing orchestration (FRR BGP/OSPF/filters)
-│   ├── openros-vpn/              # WireGuard & strongSwan IPsec configuration
+│   ├── openros-vpn/              # WireGuard, strongSwan IPsec & PPP/VPN servers
 │   ├── openros-qos/              # Linux tc traffic shaping (HTB, CAKE, FQ-CoDel, SFQ, PCQ)
 │   ├── openros-ebpf/             # eBPF/XDP FastTrack & live flow telemetry
 │   ├── openros-script/           # RouterOS scripting lexer/parser/VM & /import engine
 │   ├── openros-backup/           # AEAD encrypted binary backup save/verify/load
-│   ├── openros-engine/           # Command engine, prefix resolution, [find ...], Safe Mode, export
+│   ├── openros-engine/           # Command engine, package updater, prefix resolution, Safe Mode, export
 │   ├── openros-proto-rosapi/     # RouterOS binary sentence API async TCP/TLS server (8728/8729)
 │   ├── openros-proto-rest/       # HTTPS REST API & WebFig server
 │   ├── openros-proto-winbox/     # WinBox 4 protocol server (EC-SRP5 + M2 TLV, port 8291)
@@ -37,10 +62,12 @@ OpenROS-Rust/
 │   └── openrosd/                 # Single multi-call binary (boot-init, cli, exec, rosapi, rest, winbox, ...)
 └── image/
     ├── kernel.config             # Linux 7.3 LTS minimal router kernel fragment (eBPF/XDP + DRM fbcon)
-    ├── initramfs-init            # BusyBox initramfs SquashFS + OverlayFS + OPENROS-DATA mounter
+    ├── initramfs-init            # BusyBox initramfs: atomic .orospkg upgrade/rollback + OverlayFS stacking
     ├── isolinux.cfg              # BIOS bootloader configuration
     ├── grub.cfg                  # UEFI bootloader configuration
-    └── build.sh                  # Hybrid BIOS/UEFI bootable ISO builder for Linux 7.3 LTS
+    ├── build.sh                  # Hybrid BIOS/UEFI ISO + base .orospkg builder for Linux 7.3 LTS
+    ├── build-extra-pkg.sh        # Reusable single extra package (.orospkg) builder
+    └── build-all-extra-pkgs.sh   # Official 8-package extra suite + combined bundle builder
 ```
 
 ## Quick Start
@@ -70,16 +97,29 @@ Start the RouterOS Binary API server on loopback (default `127.0.0.1:8728`):
 cargo run -p openrosd -- rosapi --listen 127.0.0.1:8728
 ```
 
-## Building a Linux 7.3 LTS Image
+## Building a Linux 7.3 LTS Image & Packages
 
 On a Linux x86_64 host (or WSL2) with root privileges:
 
 ```bash
+# Build hybrid BIOS/UEFI ISO + core in-place upgrade package (.orospkg)
 sudo bash image/build.sh
+
+# Build ISO + core .orospkg + all 8 modular extra packages + combined bundle
+sudo BUILD_EXTRA_PKGS=1 bash image/build.sh
+
+# Or build only the extra packages (all or specific names)
+sudo bash image/build-all-extra-pkgs.sh
+sudo bash image/build-all-extra-pkgs.sh extra-tools iot user-manager
 ```
 
-The resulting hybrid BIOS/UEFI ISO is written to `build/openros-rust-0.1-x86_64.iso` with checksums in `build/SHA256SUMS`.
-See [image/build.sh](image/build.sh) and [image/kernel.config](image/kernel.config) for kernel 7.3 LTS build options.
+Outputs are written to `build/` with verified checksums in `build/SHA256SUMS`:
+- `build/openros-rust-<version>-x86_64.iso` — Bootable hybrid BIOS/UEFI ISO
+- `build/openros-rust-<version>-x86_64.orospkg` — Base system in-place upgrade archive
+- `build/<extra>-<version>-x86_64.orospkg` — Individual modular extra packages
+- `build/all-extra-packages-<version>-x86_64.tar.gz` — Combined extra packages bundle
+
+See [image/build.sh](image/build.sh), [image/build-all-extra-pkgs.sh](image/build-all-extra-pkgs.sh), and [image/kernel.config](image/kernel.config) for build options.
 
 ## Development Plan
 

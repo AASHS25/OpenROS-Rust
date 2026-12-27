@@ -2562,6 +2562,10 @@ impl<B: SystemBackend> Engine<B> {
                     st.check_certificate,
                     st.ip_version,
                 );
+                if !st.extra_assets.is_empty() {
+                    let extras: Vec<&str> = st.extra_assets.keys().map(String::as_str).collect();
+                    text.push_str(&format!("     extra-packages: {}\n", extras.join(", ")));
+                }
                 if !st.changelog.trim().is_empty() {
                     text.push_str("\nChangelog:\n");
                     text.push_str(st.changelog.trim());
@@ -2646,7 +2650,16 @@ impl<B: SystemBackend> Engine<B> {
             ("system/package/update", "download") => {
                 let paths = self.package_paths();
                 let mut st = self.package_update_state();
-                let res = packages::download_update(&paths, &mut st);
+                let target_pkg = kv
+                    .get("package")
+                    .or_else(|| positional.first())
+                    .map(String::as_str);
+                let res = match target_pkg {
+                    Some(pkg) if pkg != "routeros" => {
+                        packages::download_extra_package(&paths, &mut st, pkg)
+                    }
+                    _ => packages::download_update(&paths, &mut st),
+                };
                 let _ = self.save_package_update_state(&st);
                 let _ = self.persist_if_enabled();
                 match res {
@@ -2654,8 +2667,8 @@ impl<B: SystemBackend> Engine<B> {
                         self.record_log(
                             "system,info",
                             format!(
-                                "{actor} downloaded update {} -> {}",
-                                st.latest_version,
+                                "{actor} downloaded package {} -> {}",
+                                target_pkg.unwrap_or(&st.latest_version),
                                 saved.display()
                             ),
                         );
@@ -2674,16 +2687,30 @@ impl<B: SystemBackend> Engine<B> {
             ("system/package/update", "install") => {
                 let paths = self.package_paths();
                 let mut st = self.package_update_state();
-                // Check if an upgrade package is already staged in upgrade_dir or files_dir
-                let has_staged = packages::list_system_packages(&paths)
-                    .iter()
-                    .any(|p| !p.installed && p.staged_path.is_some());
-                if !has_staged {
-                    if let Err(e) = packages::download_update(&paths, &mut st) {
+                let target_pkg = kv
+                    .get("package")
+                    .or_else(|| positional.first())
+                    .map(String::as_str);
+                if let Some(pkg) = target_pkg
+                    && pkg != "routeros"
+                {
+                    if let Err(e) = packages::download_extra_package(&paths, &mut st, pkg) {
                         let _ = self.save_package_update_state(&st);
                         return Err(e);
                     }
                     let _ = self.save_package_update_state(&st);
+                } else {
+                    // Check if an upgrade package is already staged in upgrade_dir or files_dir
+                    let has_staged = packages::list_system_packages(&paths)
+                        .iter()
+                        .any(|p| !p.installed && p.staged_path.is_some());
+                    if !has_staged {
+                        if let Err(e) = packages::download_update(&paths, &mut st) {
+                            let _ = self.save_package_update_state(&st);
+                            return Err(e);
+                        }
+                        let _ = self.save_package_update_state(&st);
+                    }
                 }
                 let _ = self.persist_if_enabled();
                 self.record_log(
@@ -7362,7 +7389,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ip/route" => &["blackhole", "interface"],
         "system/script" => &["source"],
         "system/scheduler" => &["start-time", "start-date", "policy"],
-        "system/package/update" => &["channel", "mode", "check-certificate", "ip-version"],
+        "system/package/update" => &["channel", "mode", "check-certificate", "ip-version", "package"],
         "ipv6/firewall/filter"
         | "ipv6/firewall/nat"
         | "ipv6/firewall/mangle"
