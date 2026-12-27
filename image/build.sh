@@ -400,9 +400,17 @@ if [ -x /usr/bin/openssl ]; then
     fi
 fi
 if [ -x /usr/bin/curl ]; then
-    log "Bundling curl for /tool/fetch and /ip/dns/adlist downloads..."
+    log "Bundling curl + glibc NSS DNS libs for /tool/fetch, package updates, and container pulls..."
     mkdir -p "$ROOTFS_DIR/usr/bin"
     bundle_bin_with_libs /usr/bin/curl "$ROOTFS_DIR/usr/bin/curl"
+    # glibc dynamically dlopen()s libnss_dns/libnss_files/libresolv at runtime (not shown by ldd)
+    for nsslib in /lib/x86_64-linux-gnu/libnss_dns.so.2 /lib/x86_64-linux-gnu/libnss_files.so.2 /lib/x86_64-linux-gnu/libresolv.so.2 \
+                  /usr/lib/x86_64-linux-gnu/libnss_dns.so.2 /usr/lib/x86_64-linux-gnu/libnss_files.so.2 /usr/lib/x86_64-linux-gnu/libresolv.so.2; do
+        if [ -f "$nsslib" ] && [ ! -e "$ROOTFS_DIR$nsslib" ]; then
+            mkdir -p "$ROOTFS_DIR/$(dirname "$nsslib")"
+            cp -L "$nsslib" "$ROOTFS_DIR$nsslib"
+        fi
+    done
     if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
         mkdir -p "$ROOTFS_DIR/etc/ssl/certs"
         cp -L /etc/ssl/certs/ca-certificates.crt "$ROOTFS_DIR/etc/ssl/certs/ca-certificates.crt"
