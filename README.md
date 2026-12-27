@@ -4,6 +4,9 @@
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
+- **Website**: https://dionipe.github.io/OpenROS-Rust/
+- **Documentation**: https://dionipe.github.io/OpenROS-Rust/docs.html ([docs/USER_GUIDE.md](docs/USER_GUIDE.md))
+
 ## Goals
 
 - **Low Footprint**: Single multi-call static Rust binary (`openrosd`) + minimal Linux 7.3 LTS rootfs (targeting < 128 MB RAM, instant CLI/daemon startup).

@@ -1,0 +1,943 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dokumentasi — OpenROS-Rust</title>
+  <meta name="description" content="Dokumentasi lengkap OpenROS-Rust: instalasi BIOS/UEFI, WebFig, WinBox 4, REST API, firewall, VPN, routing, monitoring, container OCI, Proxy-LB, dan paket ekstra." />
+  <meta name="theme-color" content="#15100E" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Dokumentasi — OpenROS-Rust" />
+  <meta property="og:description" content="Panduan instalasi, konfigurasi CLI/WebFig/WinBox 4/REST API, upgrade, dan paket ekstra OpenROS-Rust." />
+  <meta property="og:url" content="https://dionipe.github.io/OpenROS-Rust/docs.html" />
+  <meta property="og:image" content="https://dionipe.github.io/OpenROS-Rust/assets/og-image.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://dionipe.github.io/OpenROS-Rust/assets/og-image.png" />
+
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+
+  <style>
+    :root {
+      --karat: #F27A35;
+      --karat-hover: #FF8C49;
+      --karat-tua: #B24A0F;
+      --arang: #15100E;
+      --panel: #1F1917;
+      --panel-alt: #251E1B;
+      --krem: #F6EDE6;
+      --krem-muted: #B6AAA1;
+      --krem-dim: #8D8178;
+      --border: #302723;
+      --border-strong: #463A34;
+
+      --font-display: "Space Grotesk", system-ui, -apple-system, sans-serif;
+      --font-body: "Inter", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --header-h: 64px;
+      --sidebar-w: 268px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; background: var(--arang); color: var(--krem); }
+    body {
+      margin: 0;
+      font-family: var(--font-body);
+      font-size: 15px;
+      line-height: 1.65;
+      color: var(--krem);
+      background: var(--arang);
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--karat); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Header */
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      height: var(--header-h);
+      background: rgba(21, 16, 14, 0.92);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      max-width: 1280px;
+      margin: 0 auto;
+      height: 100%;
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .nav-left { display: flex; align-items: center; gap: 14px; }
+    .menu-toggle {
+      display: none;
+      background: var(--panel);
+      border: 1px solid var(--border-strong);
+      color: var(--krem);
+      border-radius: 6px;
+      width: 34px;
+      height: 34px;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 160px;
+      color: var(--krem);
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-icon { width: 28px; height: 28px; flex-shrink: 0; }
+    .brand-wordmark {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 19px;
+      letter-spacing: -0.02em;
+      color: var(--krem);
+    }
+    .brand-wordmark span { color: var(--karat); }
+    .doc-badge {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 5px;
+      background: #281F1B;
+      border: 1px solid #3A2C24;
+      color: var(--karat);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 14px;
+      font-weight: 500;
+    }
+    .nav-links a { color: var(--krem-muted); }
+    .nav-links a:hover, .nav-links a.active { color: var(--krem); text-decoration: none; }
+    .nav-links a.active { color: var(--karat); }
+
+    /* Docs Shell */
+    .docs-shell {
+      max-width: 1280px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+      min-height: calc(100vh - var(--header-h));
+    }
+
+    /* Sidebar */
+    .sidebar {
+      position: sticky;
+      top: var(--header-h);
+      height: calc(100vh - var(--header-h));
+      overflow-y: auto;
+      border-right: 1px solid var(--border);
+      padding: 20px 16px 36px;
+      background: var(--arang);
+    }
+    .sidebar::-webkit-scrollbar { width: 6px; }
+    .sidebar::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+    .sb-search {
+      width: 100%;
+      padding: 8px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--panel);
+      color: var(--krem);
+      font-family: var(--font-body);
+      font-size: 13.5px;
+      outline: none;
+      margin-bottom: 18px;
+    }
+    .sb-search:focus { border-color: var(--karat); }
+    .sb-group { margin-bottom: 18px; }
+    .sb-group-title {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--krem-dim);
+      padding: 0 10px 6px;
+    }
+    .sb-link {
+      display: block;
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 13.5px;
+      color: var(--krem-muted);
+      transition: background 0.12s, color 0.12s;
+    }
+    .sb-link:hover { background: var(--panel); color: var(--krem); text-decoration: none; }
+    .sb-link.active {
+      background: #281F1B;
+      color: var(--karat);
+      font-weight: 600;
+    }
+
+    /* Main Documentation Article */
+    .docs-main {
+      padding: 36px 48px 80px;
+      max-width: 900px;
+      min-width: 0;
+    }
+    .docs-main section {
+      scroll-margin-top: calc(var(--header-h) + 22px);
+      padding-bottom: 38px;
+      margin-bottom: 38px;
+      border-bottom: 1px solid var(--border);
+    }
+    .docs-main section:last-of-type { border-bottom: 0; }
+    .docs-main h1 {
+      margin: 0 0 12px;
+      font-family: var(--font-display);
+      font-size: clamp(30px, 4vw, 40px);
+      line-height: 1.12;
+      letter-spacing: -0.025em;
+    }
+    .docs-main h2 {
+      margin: 0 0 14px;
+      font-family: var(--font-display);
+      font-size: 24px;
+      letter-spacing: -0.02em;
+      color: var(--krem);
+    }
+    .docs-main h3 {
+      margin: 24px 0 10px;
+      font-family: var(--font-display);
+      font-size: 17.5px;
+      color: var(--krem);
+    }
+    .docs-main p { margin: 0 0 14px; color: var(--krem-muted); }
+    .docs-main ul, .docs-main ol {
+      margin: 0 0 16px;
+      padding-left: 22px;
+      color: var(--krem-muted);
+    }
+    .docs-main li { margin-bottom: 6px; }
+    .docs-main strong { color: var(--krem); font-weight: 600; }
+
+    /* Inline code & Code blocks */
+    code {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: var(--krem);
+    }
+    .code-wrap {
+      position: relative;
+      margin: 12px 0 18px;
+      border-radius: var(--radius-sm);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+    .code-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 14px;
+      background: #1A1412;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--krem-dim);
+    }
+    .copy-btn {
+      background: transparent;
+      border: 1px solid var(--border-strong);
+      color: var(--krem-muted);
+      border-radius: 5px;
+      padding: 2px 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--krem); border-color: var(--karat); }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--krem);
+    }
+    pre code {
+      background: transparent;
+      border: 0;
+      padding: 0;
+      font-size: inherit;
+    }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; margin: 14px 0 20px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 13px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: #1A1412;
+      font-family: var(--font-display);
+      font-weight: 600;
+      color: var(--krem);
+      white-space: nowrap;
+    }
+    td { color: var(--krem-muted); }
+    tr:last-child td { border-bottom: 0; }
+
+    /* Callout boxes */
+    .callout {
+      margin: 16px 0 20px;
+      padding: 14px 18px;
+      border-radius: var(--radius-sm);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--karat);
+      font-size: 14px;
+      color: var(--krem-muted);
+    }
+    .callout strong { color: var(--krem); }
+
+    /* Footer */
+    .doc-footer {
+      margin-top: 24px;
+      padding-top: 24px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--krem-dim);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    @media (max-width: 920px) {
+      .menu-toggle { display: inline-flex; }
+      .docs-shell { grid-template-columns: 1fr; }
+      .sidebar {
+        position: fixed;
+        left: 0;
+        top: var(--header-h);
+        bottom: 0;
+        width: 280px;
+        z-index: 45;
+        transform: translateX(-100%);
+        transition: transform 0.18s ease;
+        box-shadow: 12px 0 36px rgba(0, 0, 0, 0.55);
+      }
+      .sidebar.open { transform: translateX(0); }
+      .docs-main { padding: 28px 20px 64px; }
+    }
+  </style>
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="nav-inner">
+      <div class="nav-left">
+        <button class="menu-toggle" type="button" aria-label="Buka menu dokumentasi" onclick="document.getElementById('sidebar').classList.toggle('open')">☰</button>
+        <a class="brand" href="index.html" aria-label="OpenROS-Rust">
+          <svg class="brand-icon" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <polygon points="32,3 57,17.5 57,46.5 32,61 7,46.5 7,17.5" fill="#F27A35" stroke="#F27A35" stroke-width="2" stroke-linejoin="round" />
+            <path d="M18 24H37V17.5L48 26.5L37 35.5V29H18V24Z" fill="#15100E" />
+            <path d="M46 40H27V46.5L16 37.5L27 28.5V35H46V40Z" fill="#15100E" />
+          </svg>
+          <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
+        </a>
+        <span class="doc-badge">Docs v0.3.10</span>
+      </div>
+      <nav class="nav-links" aria-label="Navigasi utama">
+        <a href="index.html">Beranda</a>
+        <a href="docs.html" class="active">Dokumentasi</a>
+        <a href="index.html#rilis">Rilis</a>
+        <a href="https://github.com/dionipe/OpenROS-Rust" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <input class="sb-search" id="sb-search" type="search" placeholder="Cari topik dokumentasi..." oninput="filterDocsNav(this.value)" />
+
+      <div class="sb-group">
+        <div class="sb-group-title">Mulai</div>
+        <a class="sb-link active" href="#pengenalan">Pengenalan &amp; Port Default</a>
+        <a class="sb-link" href="#instalasi">Instalasi ISO &amp; Disk (BIOS/UEFI)</a>
+        <a class="sb-link" href="#akses">Akses (CLI, WebFig, WinBox 4, API)</a>
+      </div>
+
+      <div class="sb-group">
+        <div class="sb-group-title">Jaringan &amp; Keamanan</div>
+        <a class="sb-link" href="#jaringan-dasar">Interface, Bridge, VLAN &amp; IP</a>
+        <a class="sb-link" href="#dhcp-dns">DHCP Server &amp; DNS</a>
+        <a class="sb-link" href="#firewall-qos">Firewall (nftables) &amp; Queues</a>
+        <a class="sb-link" href="#routing">Routing Dinamis (BGP &amp; OSPF)</a>
+        <a class="sb-link" href="#vpn-cert">VPN, PPPoE &amp; Certificates</a>
+      </div>
+
+      <div class="sb-group">
+        <div class="sb-group-title">Operasional &amp; Paket</div>
+        <a class="sb-link" href="#monitoring">SNMP, Traffic Flow &amp; Tools</a>
+        <a class="sb-link" href="#upgrade">Upgrade Sistem &amp; Rollback</a>
+        <a class="sb-link" href="#extra-packages">Paket Ekstra Modular (8 Paket)</a>
+        <a class="sb-link" href="#container">Container OCI (crun)</a>
+        <a class="sb-link" href="#proxy-lb">Proxy-LB (HAProxy)</a>
+      </div>
+
+      <div class="sb-group">
+        <div class="sb-group-title">Referensi</div>
+        <a class="sb-link" href="#rest-api">Referensi REST API</a>
+        <a class="sb-link" href="#backup-build">Backup, Safe Mode &amp; Build Source</a>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="docs-main">
+
+      <!-- 1. Pengenalan -->
+      <section id="pengenalan">
+        <h1>Dokumentasi OpenROS-Rust</h1>
+        <p>
+          <strong>OpenROS-Rust</strong> adalah sistem operasi router open-source yang ditulis dengan Rust
+          di atas kernel <strong>Linux 7.3 LTS</strong>. Seluruh layanan manajemen, engine konfigurasi,
+          dan protokol dikemas dalam satu biner statis multi-call (<code>openrosd</code>) dengan
+          konfigurasi persisten di partisi <code>/rw</code>.
+        </p>
+
+        <h3>Spesifikasi Minimum</h3>
+        <ul>
+          <li><strong>Arsitektur</strong>: x86_64 (VM Proxmox, KVM, QEMU, VMware, atau mesin fisik).</li>
+          <li><strong>RAM</strong>: minimal 128 MiB (disarankan 512 MiB+ jika menjalankan Container OCI atau User Manager).</li>
+          <li><strong>Disk</strong>: minimal 512 MiB (disarankan 4 GiB+ untuk penyimpanan image container dan log).</li>
+        </ul>
+
+        <h3>Port Layanan &amp; Kredensial Default</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Layanan</th><th>Port</th><th>Keterangan</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>SSH &amp; SFTP/SCP</strong></td><td><code>22/tcp</code></td><td>Console CLI interaktif + upload file via SCP/SFTP</td></tr>
+              <tr><td><strong>WebFig &amp; REST API (HTTP)</strong></td><td><code>80/tcp</code></td><td>Antarmuka web di <code>/webfig/</code> dan endpoint <code>/rest/*</code></td></tr>
+              <tr><td><strong>WebFig &amp; REST API (HTTPS)</strong></td><td><code>443/tcp</code></td><td>TLS self-signed otomatis, mendukung SSTP duplex tunnel</td></tr>
+              <tr><td><strong>WinBox 4</strong></td><td><code>8291/tcp</code></td><td>Protokol EC-SRP5 + M2 TLV kompatibel dengan aplikasi WinBox 4</td></tr>
+              <tr><td><strong>RouterOS Binary API</strong></td><td><code>8728/tcp</code>, <code>8729/tcp</code></td><td>Sentence API plaintext dan TLS untuk otomasi eksternal</td></tr>
+              <tr><td><strong>SNMP Agent</strong></td><td><code>161/udp</code></td><td>SNMPv1/v2c (IF-MIB, ifXTable 64-bit, HOST-RESOURCES-MIB, MIKROTIK-MIB)</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>Login default:</strong> Username <code>admin</code> dengan password kosong (tekan Enter).
+          Segera ubah password setelah instalasi dengan perintah <code>/user set admin password="password-baru"</code>.
+        </div>
+      </section>
+
+      <!-- 2. Instalasi -->
+      <section id="instalasi">
+        <h2>Instalasi ISO &amp; Disk (BIOS / UEFI)</h2>
+        <p>
+          Unduh file ISO dari halaman <a href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>
+          (mis. <code>openros-rust-0.3.10-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
+          OpenROS-Rust mendukung boot <strong>Legacy BIOS (ISOLINUX)</strong> maupun <strong>UEFI (GRUB2)</strong>.
+        </p>
+
+        <h3>Langkah Instalasi ke Disk</h3>
+        <ol>
+          <li>Boot dari ISO hingga masuk prompt console <code>[admin@OpenROS] &gt;</code>.</li>
+          <li>Cek disk yang terdeteksi dan jalankan installer disk:</li>
+        </ol>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/disk print
+/system install disk=/dev/vda</code></pre>
+        </div>
+        <p>
+          Ganti <code>/dev/vda</code> sesuai perangkat target Anda (<code>/dev/sda</code> untuk SATA/SCSI,
+          atau <code>/dev/nvme0n1</code> untuk NVMe). Installer akan membuat dua partisi:
+        </p>
+        <ul>
+          <li><strong>Partisi 1 (FAT32, <code>OPENROSBOOT</code>)</strong>: berisi bootloader BIOS/UEFI, kernel <code>vmlinuz</code>, <code>initramfs.cpio.xz</code>, dan rootfs read-only <code>system.sqfs</code>.</li>
+          <li><strong>Partisi 2 (ext4, <code>OPENROSRW</code> → <code>/rw</code>)</strong>: menyimpan seluruh konfigurasi (<code>/rw/etc/openros/config.json</code>), file upload (<code>/rw/files</code>), paket ekstra (<code>/rw/packages</code>), dan container (<code>/rw/containers</code>).</li>
+        </ul>
+        <ol start="3">
+          <li>Setelah instalasi selesai, jalankan <code>/system shutdown</code>, <strong>lepas CD-ROM ISO</strong>, lalu nyalakan kembali router dari disk.</li>
+        </ol>
+      </section>
+
+      <!-- 3. Akses -->
+      <section id="akses">
+        <h2>Akses &amp; Manajemen</h2>
+
+        <h3>1. Console &amp; SSH</h3>
+        <p>
+          CLI menggunakan struktur hierarkis dengan singkatan prefix (mis. <code>/ip add pr</code> sama dengan <code>/ip address print</code>),
+          pelengkapan otomatis <code>Tab</code>, bantuan <code>?</code>, dan <code>Ctrl+X</code> untuk mengaktifkan <strong>Safe Mode</strong>.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>Shell</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>ssh admin@192.168.88.1</code></pre>
+        </div>
+
+        <h3>2. WebFig (Browser)</h3>
+        <p>
+          Buka <code>http://&lt;IP-Router&gt;/webfig/</code> atau <code>https://&lt;IP-Router&gt;/webfig/</code> di browser.
+          WebFig berjalan 100% offline dari dalam router, menyediakan tema terang &amp; gelap, live Tx/Rx pada header,
+          tombol <strong>Undo/Redo</strong>, switch <strong>Safe Mode</strong>, <strong>Quick Set</strong>,
+          <strong>Web Terminal</strong>, dan upload file langsung ke <code>/rw/files</code>.
+        </p>
+
+        <h3>3. WinBox 4</h3>
+        <p>
+          Hubungkan aplikasi WinBox 4 ke IP router pada port <code>8291</code>.
+          OpenROS-Rust menyajikan modul GUI bawaan serta pembaruan live untuk tabel Interfaces, IP, Firewall,
+          Queues, DHCP, PPP/VPN, Packages, Files, Container, User Manager, IoT, UPS, GPS, dan IPv6 ND.
+        </p>
+      </section>
+
+      <!-- 4. Jaringan Dasar -->
+      <section id="jaringan-dasar">
+        <h2>Interface, Bridge, VLAN &amp; IP</h2>
+        <p>
+          Port fisik diberi nama deterministik <code>ether1</code>, <code>ether2</code>, dst. saat boot.
+        </p>
+
+        <h3>Konfigurasi IPv4, Gateway &amp; Identitas</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/system identity set name="Router-Core"
+/ip address add address=192.168.200.5/24 interface=ether1 comment="WAN"
+/ip address add address=192.168.88.1/24 interface=ether2 comment="LAN"
+/ip route add dst-address=0.0.0.0/0 gateway=192.168.200.254
+/ip address print
+/ip route print</code></pre>
+        </div>
+
+        <h3>Bridge &amp; VLAN</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/interface bridge add name=bridge-lan vlan-filtering=yes
+/interface bridge port add bridge=bridge-lan interface=ether2 pvid=10
+/interface vlan add name=vlan10 vlan-id=10 interface=bridge-lan
+/ip address add address=10.10.10.1/24 interface=vlan10</code></pre>
+        </div>
+
+        <h3>Tunnel &amp; Redundansi</h3>
+        <p>
+          Mendukung pembuatan interface <code>/interface gre</code>, <code>/interface ipip</code>,
+          <code>/interface eoip</code>, <code>/interface vxlan</code>, <code>/interface bonding</code>,
+          dan <code>/interface vrrp</code>.
+        </p>
+      </section>
+
+      <!-- 5. DHCP & DNS -->
+      <section id="dhcp-dns">
+        <h2>DHCP Server &amp; DNS</h2>
+
+        <h3>DHCP Client (WAN Otomatis)</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/ip dhcp-client add interface=ether1 add-default-route=yes use-peer-dns=yes</code></pre>
+        </div>
+
+        <h3>DHCP Server (LAN)</h3>
+        <p>
+          Anda dapat menggunakan wizard interaktif <strong>IP → DHCP Server → DHCP Setup</strong> di WinBox 4,
+          atau mengonfigurasinya lewat CLI:
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/ip pool add name=lan-pool ranges=192.168.88.10-192.168.88.250
+/ip dhcp-server network add address=192.168.88.0/24 gateway=192.168.88.1 dns-server=192.168.88.1,1.1.1.1
+/ip dhcp-server add name=dhcp-lan interface=ether2 address-pool=lan-pool lease-time=10m
+/ip dhcp-server lease print</code></pre>
+        </div>
+
+        <h3>DNS Resolver &amp; Static Entry</h3>
+        <p>
+          Pengaturan <code>/ip dns set servers=...</code> otomatis disinkronkan ke <code>/etc/resolv.conf</code>
+          agar resolver lokal, paket updater, dan container dapat melakukan resolusi domain.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/ip dns set servers=1.1.1.1,8.8.8.8 allow-remote-requests=yes
+/ip dns static add name=router.lan address=192.168.88.1
+/ip dns cache flush</code></pre>
+        </div>
+      </section>
+
+      <!-- 6. Firewall & QoS -->
+      <section id="firewall-qos">
+        <h2>Firewall (nftables) &amp; Queues (QoS)</h2>
+        <p>
+          Seluruh aturan <code>filter</code>, <code>nat</code>, <code>mangle</code>, <code>raw</code>, dan
+          <code>address-list</code> (IPv4 &amp; IPv6) diterjemahkan secara atomik ke Linux <code>nftables</code>.
+        </p>
+
+        <h3>Masquerade NAT &amp; Filter Dasar</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade comment="NAT ke Internet"
+/ip firewall filter add chain=input connection-state=established,related action=accept
+/ip firewall filter add chain=input in-interface=ether1 protocol=icmp action=accept
+/ip firewall filter add chain=forward action=fasttrack-connection connection-state=established,related</code></pre>
+        </div>
+
+        <h3>Queues (Simple Queues &amp; Queue Tree)</h3>
+        <p>
+          OpenROS-Rust menyediakan 12 Queue Type bawaan (<code>default-small</code>, <code>pfifo</code>,
+          <code>bfifo</code>, <code>sfq</code>, <code>pcq-upload-default</code>, <code>pcq-download-default</code>,
+          <code>cake</code>, <code>fq-codel</code>, dll.) yang diterapkan langsung ke Linux <code>tc</code> HTB + classifier.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/queue simple add name=client-10 target=192.168.88.10/32 max-limit=10M/20M
+/queue type add name=cake-wan kind=cake
+/queue tree add name=wan-down parent=global packet-mark=down-pkt queue=default-small max-limit=100M</code></pre>
+        </div>
+      </section>
+
+      <!-- 7. Routing Dinamis -->
+      <section id="routing">
+        <h2>Routing Dinamis (BGP &amp; OSPF via FRR)</h2>
+        <p>
+          Daemon <strong>FRR</strong> (<code>mgmtd</code>, <code>zebra</code>, <code>bgpd</code>, <code>ospfd</code>,
+          <code>bfdd</code>) sudah terintegrasi di dalam rootfs dasar dan dikelola lewat menu <code>/routing</code>.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code># Contoh BGP peer
+/routing bgp connection add name=peer-isp as=65001 router-id=192.168.200.5 remote.address=192.168.200.254 remote.as=65000
+
+# Contoh OSPF v2
+/routing ospf instance add name=default-v2 version=2 router-id=192.168.200.5
+/routing ospf area add name=backbone area-id=0.0.0.0 instance=default-v2
+/routing ospf interface-template add area=backbone interfaces=ether2 networks=192.168.88.0/24</code></pre>
+        </div>
+      </section>
+
+      <!-- 8. VPN & Certificates -->
+      <section id="vpn-cert">
+        <h2>VPN, PPPoE &amp; Certificates</h2>
+
+        <h3>WireGuard</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/interface wireguard add name=wg0 listen-port=13231
+/ip address add address=10.200.0.1/24 interface=wg0
+/interface wireguard peers add interface=wg0 public-key="&lt;CLIENT_PUBKEY&gt;" allowed-address=10.200.0.2/32</code></pre>
+        </div>
+
+        <h3>Certificates &amp; OpenVPN Server</h3>
+        <p>
+          Sertifikat bawaan <code>openros-tls</code> sudah bertanda <code>K A I T</code> sehingga dapat langsung
+          dipilih di <strong>OVPN Server</strong> maupun <strong>SSTP Server</strong>. Untuk membuat sertifikat sendiri:
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/certificate add name=vpn-cert common-name=vpn.domain.tld key-size=2048 days-valid=3650
+/certificate sign vpn-cert
+/interface ovpn-server server add name=ovpn1 port=1194 mode=ip protocol=tcp default-profile=default certificate=vpn-cert</code></pre>
+        </div>
+        <p>
+          Di WinBox 4, klik <strong>Sign</strong> di jendela <strong>System → Certificates</strong> untuk menandatangani
+          sertifikat, dan klik <strong>Export .ovpn</strong> di <strong>PPP → OVPN Server</strong> untuk mengunduh profil klien ke <code>Files</code>.
+        </p>
+
+        <h3>PPP Secrets, Profiles &amp; PPPoE Server</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/ip pool add name=ppp-pool ranges=10.50.0.10-10.50.0.250
+/ppp profile add name=ppp-prof local-address=10.50.0.1 remote-address=ppp-pool dns-server=1.1.1.1
+/ppp secret add name=user1 password=rahasia service=any profile=ppp-prof
+/interface pppoe-server server add service-name=isp-pppoe interface=ether2 default-profile=ppp-prof</code></pre>
+        </div>
+      </section>
+
+      <!-- 9. Monitoring & Tools -->
+      <section id="monitoring">
+        <h2>SNMP, Traffic Flow &amp; Tools</h2>
+
+        <h3>SNMPv1/v2c (Cacti / LibreNMS / Zabbix)</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/snmp set enabled=yes contact="noc@domain.tld" location="DC-Jakarta"
+/snmp community set public addresses=0.0.0.0/0 read-access=yes</code></pre>
+        </div>
+
+        <h3>Traffic Flow (NetFlow v5 / v9 / IPFIX)</h3>
+        <p>
+          Daemon Traffic Flow menangkap metadata flow secara langsung dan mengekspornya melalui UDP ke kolektor
+          (seperti Akvorado, Elastiflow, nfdump, atau SolarWinds). Aktifkan melalui WinBox
+          <strong>IP → Traffic Flow</strong> atau WebFig <strong>IP → Traffic Flow</strong>.
+        </p>
+
+        <h3>Tools Diagnostik</h3>
+        <ul>
+          <li><code>/ping 1.1.1.1 count=4</code> dan <code>/tool traceroute 8.8.8.8</code></li>
+          <li><code>/tool torch interface=ether1</code> (pemantauan traffic live per src/dst/port)</li>
+          <li><strong>Speed Test</strong>, <strong>Bandwidth Test Server</strong>, <strong>Netwatch</strong>, <strong>Traffic Monitor</strong>, <strong>Packet Sniffer</strong> (<code>.pcap</code>), <strong>Email SMTP</strong>, dan <strong>PPPoE AC Scan</strong>.</li>
+        </ul>
+      </section>
+
+      <!-- 10. Upgrade & Rollback -->
+      <section id="upgrade">
+        <h2>Upgrade Sistem &amp; Rollback</h2>
+        <p>
+          OpenROS-Rust menerapkan upgrade atomik pada <code>system.sqfs</code> saat reboot dengan cadangan otomatis
+          <code>system.sqfs.bak</code>. Seluruh konfigurasi, kunci SSH, sertifikat, dan file di <code>/rw</code> tetap utuh.
+        </p>
+
+        <h3>Upgrade Online (GitHub Releases)</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/system package update check-for-updates
+/system package update install</code></pre>
+        </div>
+        <p>
+          Atau melalui WinBox 4: <strong>System → Packages → Check For Updates → Download&amp;Install</strong>.
+        </p>
+
+        <h3>Upgrade Offline &amp; Downgrade</h3>
+        <ul>
+          <li><strong>Offline</strong>: Upload file <code>openros-rust-&lt;versi&gt;-x86_64.orospkg</code> ke menu <strong>Files</strong> (lewat WinBox 4, WebFig, atau <code>scp</code>), lalu klik <strong>Apply Changes</strong> atau jalankan <code>/system reboot</code>.</li>
+          <li><strong>Rollback / Downgrade</strong>: Jalankan <code>/system package downgrade</code> (atau tombol <strong>Downgrade</strong> di WinBox) untuk kembali ke versi sebelumnya.</li>
+        </ul>
+      </section>
+
+      <!-- 11. Extra Packages -->
+      <section id="extra-packages">
+        <h2>Paket Ekstra Modular (8 Paket)</h2>
+        <p>
+          Paket ekstra dipasang sebagai lapisan SquashFS tambahan di <code>/rw/packages/</code> menggunakan
+          <strong>OverlayFS multi-lowerdir</strong>, sehingga sistem dasar tetap ringkas.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Nama Paket</th><th>Layanan / Biner</th><th>Lokasi Manajemen</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>container</code></td><td>OCI runtime <code>crun</code> + native image puller</td><td>WinBox <strong>Container</strong>, WebFig <strong>Container</strong></td></tr>
+              <tr><td><code>proxy-lb</code></td><td>HAProxy 3.x L4/L7 reverse proxy &amp; load balancer</td><td>CLI <code>/tool proxy-lb</code>, WebFig <strong>Proxy-LB</strong></td></tr>
+              <tr><td><code>user-manager</code></td><td>FreeRADIUS 3.x AAA (UDP 1812/1813 + kamus MikroTik)</td><td>WinBox &amp; WebFig <strong>User Manager</strong></td></tr>
+              <tr><td><code>iot</code></td><td>Mosquitto MQTT broker (TCP 1883) &amp; <code>mosquitto_pub</code></td><td>WinBox &amp; WebFig <strong>IoT (MQTT)</strong></td></tr>
+              <tr><td><code>ups</code></td><td>NUT UPS daemon (<code>upsd</code>, <code>upsc</code>, USB HID &amp; serial)</td><td>WinBox &amp; WebFig <strong>System → UPS</strong></td></tr>
+              <tr><td><code>gps</code></td><td><code>gpsd</code>, <code>gpspipe</code>, <code>gpsctl</code></td><td>WinBox &amp; WebFig <strong>System → GPS</strong></td></tr>
+              <tr><td><code>ipv6-ra</code></td><td><code>radvd</code> / <code>radvdump</code> IPv6 Router Advertisement (SLAAC)</td><td>WinBox &amp; WebFig <strong>IPv6 → ND</strong></td></tr>
+              <tr><td><code>extra-tools</code></td><td><code>iperf3</code>, <code>mtr</code>, <code>ethtool</code>, <code>socat</code>, <code>conntrack</code>, <code>lsof</code>, <code>dig</code></td><td>SSH / Web Terminal</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Cara Memasang Paket Ekstra</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code># Unduh langsung dari GitHub Releases (atau upload file .orospkg ke Files)
+/system package update download package=container
+/system package update download package=proxy-lb
+/system reboot
+
+# Kelola paket terpasang
+/system package print
+/system package disable iot
+/system package enable iot
+/system package uninstall iot</code></pre>
+        </div>
+      </section>
+
+      <!-- 12. Container OCI -->
+      <section id="container">
+        <h2>Container OCI (crun)</h2>
+        <p>
+          Setelah memasang paket <code>container</code> dan reboot, Anda dapat menjalankan container OCI dari
+          Docker Hub, GHCR, registry privat, tarball lokal, maupun container BusyBox minimal langsung dari WinBox 4 atau WebFig.
+        </p>
+        <ol>
+          <li>Buka menu <strong>Container → New</strong> di WinBox 4 atau WebFig.</li>
+          <li>Isi <strong>Name</strong> (mis. <code>web1</code>) dan <strong>Remote Image</strong> (mis. <code>nginx:alpine</code> atau <code>alpine:latest</code>). Kosongkan Remote Image jika hanya ingin container BusyBox lokal.</li>
+          <li>Klik <strong>OK</strong>, lalu klik <strong>Start</strong>. Status akan berubah otomatis: <code>S</code> (stopped) → <code>E</code> (downloading/extracting) → <code>R</code> (running).</li>
+          <li>Pantau log unduhan dan output aplikasi di tab <strong>Log</strong>, layer cache di tab <strong>Layers</strong>, serta spesifikasi OCI di tab <strong>Config JSON</strong>.</li>
+        </ol>
+        <div class="callout">
+          <strong>Catatan jaringan:</strong> Secara default container menggunakan network namespace host sehingga port
+          layanan di dalam container langsung dapat diakses melalui IP router (pastikan tidak bentrok dengan port 80/443/8291 router).
+        </div>
+      </section>
+
+      <!-- 13. Proxy-LB -->
+      <section id="proxy-lb">
+        <h2>Proxy-LB (HAProxy)</h2>
+        <p>
+          Setelah memasang paket <code>proxy-lb</code>, konfigurasi HAProxy dapat dikelola secara terstruktur melalui
+          CLI maupun WebFig (<strong>Proxy-LB (HAProxy)</strong>), termasuk editor mentah <code>/rw/etc/haproxy/haproxy.cfg</code>
+          dengan validasi otomatis <code>haproxy -c -f</code> sebelum reload.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/tool proxy-lb backend add name=app_pool balance=roundrobin servers="s1=192.168.88.10:80,s2=192.168.88.11:80"
+/tool proxy-lb frontend add name=http_in bind-address=* bind-port=8080 mode=http default-backend=app_pool
+/tool proxy-lb set enabled=yes maxconn=4096
+/tool proxy-lb apply
+/tool proxy-lb print</code></pre>
+        </div>
+      </section>
+
+      <!-- 14. REST API -->
+      <section id="rest-api">
+        <h2>Referensi REST API</h2>
+        <p>
+          REST API menggunakan <strong>HTTP Basic Auth</strong> sesuai tabel <code>/user</code>.
+          Untuk permintaan tulis (<code>POST</code>, <code>PUT</code>, <code>PATCH</code>, <code>DELETE</code>) dari browser,
+          sertakan header CSRF <code>X-OpenROS-Request: 1</code>.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>Shell (curl)</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code># Baca daftar IP Address
+curl -u admin: http://192.168.88.1/rest/ip/address
+
+# Tambah IP Address (PUT = add)
+curl -X PUT -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+  -d '{"address":"10.0.0.1/24","interface":"ether2"}' \
+  http://192.168.88.1/rest/ip/address
+
+# Ubah komentar (PATCH = set)
+curl -X PATCH -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+  -d '{"comment":"DMZ"}' \
+  http://192.168.88.1/rest/ip/address/*1
+
+# Hapus item (DELETE = remove)
+curl -X DELETE -u admin: -H "X-OpenROS-Request: 1" \
+  http://192.168.88.1/rest/ip/address/*1
+
+# Jalankan perintah CLI langsung
+curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+  -d '{"command":"/system resource print"}' \
+  http://192.168.88.1/rest/exec</code></pre>
+        </div>
+      </section>
+
+      <!-- 15. Backup & Build -->
+      <section id="backup-build">
+        <h2>Backup, Safe Mode &amp; Build dari Source</h2>
+
+        <h3>Backup, Export &amp; Safe Mode</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code># Export konfigurasi ke skrip teks
+/export
+
+# Backup biner terenkripsi AEAD
+/system backup save name=harian password=kunci-rahasia
+/system backup load name=harian.backup password=kunci-rahasia
+
+# Safe Mode (otomatis rollback jika koneksi terputus sebelum release)
+safe-mode take
+safe-mode release
+/undo
+/redo</code></pre>
+        </div>
+
+        <h3>Build ISO &amp; Paket dari Source</h3>
+        <p>Pada host Linux x86_64 dengan toolchain Rust (<code>x86_64-unknown-linux-musl</code>):</p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>Bash</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>git clone https://github.com/dionipe/OpenROS-Rust.git
+cd OpenROS-Rust
+cargo test
+
+# Bangun ISO BIOS/UEFI + paket upgrade core (.orospkg)
+sudo bash image/build.sh
+
+# Bangun seluruh 8 paket ekstra modular
+sudo bash image/build-all-extra-pkgs.sh</code></pre>
+        </div>
+
+        <div class="doc-footer">
+          <span>OpenROS-Rust adalah proyek independen dan tidak berafiliasi dengan MikroTik. RouterOS dan WinBox adalah merek milik MikroTik.</span>
+          <a href="index.html">← Kembali ke Beranda</a>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script>
+    function copyBlock(btn) {
+      const code = btn.closest(".code-wrap").querySelector("pre").textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(code).then(() => {
+          btn.textContent = "Tersalin";
+          setTimeout(() => (btn.textContent = "Salin"), 1600);
+        });
+      }
+    }
+
+    function filterDocsNav(q) {
+      const term = q.trim().toLowerCase();
+      document.querySelectorAll(".sb-group").forEach((grp) => {
+        let visible = 0;
+        grp.querySelectorAll(".sb-link").forEach((a) => {
+          const hit = !term || a.textContent.toLowerCase().includes(term);
+          a.style.display = hit ? "block" : "none";
+          if (hit) visible++;
+        });
+        grp.style.display = visible ? "block" : "none";
+      });
+    }
+
+    // Highlight active section on scroll + close mobile drawer on click
+    const links = [...document.querySelectorAll(".sb-link")];
+    links.forEach((a) => {
+      a.addEventListener("click", () => {
+        document.getElementById("sidebar").classList.remove("open");
+      });
+    });
+
+    const sections = links
+      .map((a) => document.querySelector(a.getAttribute("href")))
+      .filter(Boolean);
+
+    const obs = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) {
+            links.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + e.target.id));
+          }
+        }
+      },
+      { rootMargin: "-20% 0px -70% 0px" }
+    );
+    sections.forEach((s) => obs.observe(s));
+  </script>
+</body>
+</html>
