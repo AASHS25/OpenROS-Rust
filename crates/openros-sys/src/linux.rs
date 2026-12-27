@@ -544,6 +544,40 @@ pub mod native {
                     if name.is_empty() || name == "lo" {
                         continue;
                     }
+                    // Identify dynamic PPP / VPN server interfaces (l2tp-<user>, pptp-<user>, sstp-<user>, ovpn-<user>, pppoe-<user>, pppN)
+                    if let Ok(env_raw) =
+                        fs::read_to_string(format!("/run/openros-ppp-sessions/{name}.env"))
+                    {
+                        for line in env_raw.lines() {
+                            if let Some(svc) = line.strip_prefix("SERVICE=") {
+                                kind = match svc.trim() {
+                                    "l2tp" => "l2tp-in".into(),
+                                    "pptp" => "pptp-in".into(),
+                                    "sstp" => "sstp-in".into(),
+                                    "ovpn" => "ovpn-in".into(),
+                                    "pppoe" => "pppoe-in".into(),
+                                    _ => "ppp-in".into(),
+                                };
+                                break;
+                            }
+                        }
+                    } else if kind == "ether" || kind == "tun" {
+                        if name.starts_with("l2tp-") {
+                            kind = "l2tp-in".into();
+                        } else if name.starts_with("pptp-") {
+                            kind = "pptp-in".into();
+                        } else if name.starts_with("sstp-") {
+                            kind = "sstp-in".into();
+                        } else if name.starts_with("ovpn-") {
+                            kind = "ovpn-in".into();
+                        } else if name.starts_with("pppoe-") {
+                            kind = "pppoe-in".into();
+                        } else if name.starts_with("ppp")
+                            && name[3..].chars().all(|c| c.is_ascii_digit())
+                        {
+                            kind = "ppp-in".into();
+                        }
+                    }
                     let up = msg.header.flags.contains(&LinkFlag::Up);
                     let running = msg.header.flags.contains(&LinkFlag::Running);
                     // Hide unconfigured kernel auto-created fallback tunnel/ifb/bond0 stubs

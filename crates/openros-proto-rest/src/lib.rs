@@ -804,7 +804,7 @@ where
                 encoding: "TLS1.2-AES256-GCM".into(),
                 address: remote_ip.to_string(),
                 local_address: local_ip.to_string(),
-                interface: format!("<sstp-{user}>"),
+                interface: format!("sstp-{user}"),
                 pool: pool_name.unwrap_or_default(),
                 started_epoch: now_epoch,
                 session_id: (now_epoch & 0xFFFF_FFFF) as u32,

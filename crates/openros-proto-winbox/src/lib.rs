@@ -1609,7 +1609,120 @@ fn iface_caps_mask(kind: &str) -> u32 {
         "vlan" | "vxlan" | "bonding" | "eoip" | "veth" => 8_803,
         "macvlan" => 8_291,
         "vrrp" => 547,
+        "l2tp-in" | "l2tp-out" | "pptp-in" | "pptp-out" | "sstp-in" | "sstp-out" | "ovpn-in"
+        | "ovpn-out" | "pppoe-in" | "pppoe-out" | "ppp-in" | "ppp-out" => 1,
         _ => 8_803,
+    }
+}
+
+fn iface_kind_to_code(kind: &str, is_vrrp: bool, is_eoip: bool) -> u32 {
+    if is_vrrp {
+        3
+    } else if is_eoip {
+        17
+    } else {
+        match kind {
+            "ether" => 1,
+            "pptp-in" => 10,
+            "pptp-out" => 11,
+            "bridge" => 12,
+            "pppoe-in" => 16,
+            "pppoe-out" => 18,
+            "ppp-in" => 19,
+            "ppp-out" => 20,
+            "ipip" => 21,
+            "vlan" => 30,
+            "l2tp-in" => 33,
+            "l2tp-out" => 34,
+            "bonding" => 40,
+            "6to4" => 43,
+            "ovpn-out" => 44,
+            "ovpn-in" => 45,
+            "sstp-in" => 51,
+            "sstp-out" => 52,
+            "gre" => 55,
+            "vxlan" => 66,
+            "wireguard" => 70,
+            "vrf" => 83,
+            _ => 1,
+        }
+    }
+}
+
+fn is_vpn_ppp_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "l2tp-in"
+            | "l2tp-out"
+            | "pptp-in"
+            | "pptp-out"
+            | "sstp-in"
+            | "sstp-out"
+            | "ovpn-in"
+            | "ovpn-out"
+            | "pppoe-in"
+            | "pppoe-out"
+            | "ppp-in"
+            | "ppp-out"
+    )
+}
+
+fn append_vpn_ppp_iface_fields(o: &mut M2Message, iface: &openros_sys::InterfaceRecord) {
+    if !is_vpn_ppp_kind(&iface.kind) {
+        return;
+    }
+    if iface.kind.ends_with("-in") {
+        o.add_bool(STD_DYNAMIC, true);
+    }
+    o.add_u32(0x0B_0007, iface.mtu); // actual-mru
+    o.add_string(
+        0x0B_0004,
+        if iface.running { "connected" } else { "disconnected" },
+    );
+    // Look up session metadata from /run/openros-ppp-sessions/<name>.env
+    let mut user = iface
+        .name
+        .split_once('-')
+        .map(|(_, u)| u.to_string())
+        .unwrap_or_else(|| iface.name.clone());
+    let mut caller = String::new();
+    let mut local_ip = None;
+    let mut remote_ip = None;
+    let mut uptime = 0u32;
+    if let Ok(raw) = std::fs::read_to_string(format!("/run/openros-ppp-sessions/{}.env", iface.name))
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let v = v.trim();
+                match k.trim() {
+                    "NAME" if !v.is_empty() => user = v.to_string(),
+                    "CALLER" => caller = v.to_string(),
+                    "LOCAL" => local_ip = Ipv4Addr::from_str(v).ok(),
+                    "REMOTE" => remote_ip = Ipv4Addr::from_str(v).ok(),
+                    "STARTED" => {
+                        if let Ok(st) = v.parse::<u64>() {
+                            uptime = now.saturating_sub(st).min(u32::MAX as u64) as u32;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    o.add_string(0x0B_0005, &user); // User
+    if !caller.is_empty() {
+        o.add_string(0x0B_0006, &caller); // Caller ID
+    }
+    o.add_u32(0x0B_0002, uptime); // Uptime
+    if let Some(ip) = local_ip {
+        o.add_u32(0x0B_0009, ipv4_to_le_u32(ip));
+    }
+    if let Some(ip) = remote_ip {
+        o.add_u32(0x0B_000A, ipv4_to_le_u32(ip));
     }
 }
 
@@ -1872,25 +1985,7 @@ fn handle_interfaces<B: SystemBackend>(
                 let is_eoip = eoip_rows
                     .iter()
                     .any(|r| r.get("name").map(String::as_str) == Some(iface.name.as_str()));
-                let kind_code = if is_vrrp {
-                    3
-                } else if is_eoip {
-                    17
-                } else {
-                    match iface.kind.as_str() {
-                        "ether" => 1,
-                        "bridge" => 12,
-                        "ipip" => 21,
-                        "vlan" => 30,
-                        "bonding" => 40,
-                        "6to4" => 43,
-                        "gre" => 55,
-                        "vxlan" => 66,
-                        "wireguard" => 70,
-                        "vrf" => 83,
-                        _ => 1,
-                    }
-                };
+                let kind_code = iface_kind_to_code(&iface.kind, is_vrrp, is_eoip);
                 o.add_u32(0x10001, kind_code);
                 o.add_u32(0x10002, iface_caps_mask(&iface.kind));
                 o.add_u32(0x10004, (idx + 1) as u32);
@@ -1905,6 +2000,7 @@ fn handle_interfaces<B: SystemBackend>(
                 append_iface_traffic_stats(session, &mut o, &iface.name, uptime_secs, now);
                 append_ethernet_link_fields(session, &mut o, iface);
                 append_bridge_vlan_fields(&mut o, iface, &ifaces, &bridges, &vlans);
+                append_vpn_ppp_iface_fields(&mut o, iface);
                 let mac_bytes: Vec<u8> = iface
                     .mac
                     .split(':')
@@ -1976,19 +2072,7 @@ fn handle_interfaces<B: SystemBackend>(
             let Some(iface) = ifaces.get(id.saturating_sub(1) as usize) else {
                 return error_reply(msg, ERR_NO_ITEM, "Interface not found");
             };
-            let kind_code = match iface.kind.as_str() {
-                "ether" => 1,
-                "bridge" => 12,
-                "ipip" => 21,
-                "vlan" => 30,
-                "bonding" => 40,
-                "6to4" => 43,
-                "gre" => 55,
-                "vxlan" => 66,
-                "wireguard" => 70,
-                "vrf" => 83,
-                _ => 1,
-            };
+            let kind_code = iface_kind_to_code(&iface.kind, false, false);
             let mut rep = base_reply(msg);
             rep.add_u32(STD_ID, id);
             rep.add_string(STD_NAME, &iface.name);
@@ -2015,6 +2099,7 @@ fn handle_interfaces<B: SystemBackend>(
             append_iface_traffic_stats(session, &mut rep, &iface.name, uptime_secs, Instant::now());
             append_ethernet_link_fields(session, &mut rep, iface);
             append_bridge_vlan_fields(&mut rep, iface, &ifaces, &bridges, &vlans);
+            append_vpn_ppp_iface_fields(&mut rep, iface);
             rep
         }
         STD_ADD => {

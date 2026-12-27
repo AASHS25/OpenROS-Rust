@@ -93,7 +93,7 @@ mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tm
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
-for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk; do
+for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk sed tr chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk; do
     ln -sf busybox "$ROOTFS_DIR/bin/$cmd"
 done
 
@@ -269,31 +269,75 @@ if [ -x /usr/sbin/pppd ]; then
         mkdir -p "$ROOTFS_DIR/usr/lib"
         cp -a /usr/lib/pppd "$ROOTFS_DIR/usr/lib/pppd"
     fi
+    cat > "$ROOTFS_DIR/etc/ppp/ip-pre-up" <<'EOF'
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+# pppd ip-pre-up hook: runs after auth, before interface is brought UP.
+# Rename kernel pppN -> <protocol>-<username> (e.g. l2tp-dionipe) and preserve pppN as altname!
+IFACE="$1"
+SVC="${6:-ppp}"
+USER="${PEERNAME:-}"
+if [ -n "$USER" ]; then
+    SAFE_USER="$(printf '%s' "$USER" | tr -cd 'a-zA-Z0-9._-')"
+    [ -z "$SAFE_USER" ] && SAFE_USER="user"
+    BASE="$(printf '%s-%s' "$SVC" "$SAFE_USER" | cut -c1-15)"
+    NEWNAME="$BASE"
+    N=2
+    while [ -e "/sys/class/net/${NEWNAME}" ] && [ "$NEWNAME" != "$IFACE" ]; do
+        SUFFIX="-${N}"
+        PREFIX_LEN=$((15 - ${#SUFFIX}))
+        NEWNAME="$(printf '%s' "$BASE" | cut -c1-"$PREFIX_LEN")${SUFFIX}"
+        N=$((N + 1))
+    done
+    if [ "$NEWNAME" != "$IFACE" ]; then
+        if /sbin/ip link set dev "$IFACE" name "$NEWNAME" 2>/dev/null; then
+            /sbin/ip link property add dev "$NEWNAME" altname "$IFACE" 2>/dev/null || true
+            mkdir -p /run/openros-ppp-names
+            printf '%s\n' "$NEWNAME" > "/run/openros-ppp-names/${IFACE}"
+        fi
+    fi
+fi
+exit 0
+EOF
     cat > "$ROOTFS_DIR/etc/ppp/ip-up" <<'EOF'
 #!/bin/sh
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 # pppd ip-up hook: interface=$1 tty=$2 speed=$3 local=$4 remote=$5 ipparam=$6
-IFACE="$1"
+ORIG_IFACE="$1"
+REAL_IFACE="$ORIG_IFACE"
+if [ -f "/run/openros-ppp-names/${ORIG_IFACE}" ]; then
+    REAL_IFACE="$(cat "/run/openros-ppp-names/${ORIG_IFACE}")"
+fi
 LOCAL="$4"
 REMOTE="$5"
 SVC="${6:-ppp}"
-USER="${PEERNAME:-$IFACE}"
+USER="${PEERNAME:-$REAL_IFACE}"
+CALLER="${CALLER_ID:-}"
 NOW="$(date +%s 2>/dev/null || echo 0)"
 mkdir -p /run/openros-ppp-sessions
-cat > "/run/openros-ppp-sessions/${IFACE}.env" <<EOV
-ID=*PPP_${IFACE}
+cat > "/run/openros-ppp-sessions/${REAL_IFACE}.env" <<EOV
+ID=*PPP_${REAL_IFACE}
 NAME=${USER}
 SERVICE=${SVC}
 LOCAL=${LOCAL}
 REMOTE=${REMOTE}
-IFACE=${IFACE}
+IFACE=${REAL_IFACE}
+CALLER=${CALLER}
 STARTED=${NOW}
 EOV
 EOF
     cat > "$ROOTFS_DIR/etc/ppp/ip-down" <<'EOF'
 #!/bin/sh
-rm -f "/run/openros-ppp-sessions/${1}.env"
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+ORIG_IFACE="$1"
+REAL_IFACE="$ORIG_IFACE"
+if [ -f "/run/openros-ppp-names/${ORIG_IFACE}" ]; then
+    REAL_IFACE="$(cat "/run/openros-ppp-names/${ORIG_IFACE}")"
+    rm -f "/run/openros-ppp-names/${ORIG_IFACE}"
+fi
+rm -f "/run/openros-ppp-sessions/${REAL_IFACE}.env" "/run/openros-ppp-sessions/${ORIG_IFACE}.env"
 EOF
-    chmod +x "$ROOTFS_DIR/etc/ppp/ip-up" "$ROOTFS_DIR/etc/ppp/ip-down"
+    chmod +x "$ROOTFS_DIR/etc/ppp/ip-pre-up" "$ROOTFS_DIR/etc/ppp/ip-up" "$ROOTFS_DIR/etc/ppp/ip-down"
 fi
 if [ -x /usr/sbin/pptpd ]; then
     log "Bundling pptpd + pptpctrl (PPTP VPN server) into SquashFS rootfs..."
