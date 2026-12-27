@@ -487,6 +487,7 @@ impl<B: SystemBackend> Engine<B> {
                     || menu_path.starts_with("interface/l2tp-")
                     || menu_path.starts_with("interface/sstp-")
                     || menu_path.starts_with("interface/ovpn-");
+                let is_qos_related = menu_path.starts_with("queue/");
 
                 // Enforce RouterOS 7.24.8 explicit refusal registry (zero silent ignores)
                 if matches!(v.as_str(), "add" | "set") {
@@ -599,6 +600,12 @@ impl<B: SystemBackend> Engine<B> {
                             let _ = self.backend.restore(snap);
                         }
                         return Err(ppp_err);
+                    }
+                    if is_live_backend
+                        && is_qos_related
+                        && let Err(qos_err) = apply_qos_from_snapshot(&self.backend.snapshot())
+                    {
+                        self.record_log("system,warning", format!("QoS tc apply warning: {qos_err}"));
                     }
                     if let Some(snap) = before {
                         self.history.record_before(line.trim(), snap);
@@ -2956,10 +2963,13 @@ impl<B: SystemBackend> Engine<B> {
             }
             ("file", "print") => {
                 let _ = std::fs::create_dir_all(&self.files_dir);
-                let mut entries: Vec<(String, String, u64)> = Vec::new();
+                let mut entries: Vec<(String, String, u64, u32)> = Vec::new();
                 if let Ok(rd) = std::fs::read_dir(&self.files_dir) {
                     for ent in rd.flatten() {
                         let name = ent.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') {
+                            continue;
+                        }
                         if let Ok(meta) = ent.metadata() {
                             let ftype = if meta.is_dir() {
                                 "directory"
@@ -2967,23 +2977,32 @@ impl<B: SystemBackend> Engine<B> {
                                 "backup"
                             } else if name.ends_with(".rsc") {
                                 "script"
+                            } else if name.ends_with(".orospkg") || name.ends_with(".npk") {
+                                "package"
                             } else {
                                 "file"
                             };
-                            entries.push((name, ftype.into(), meta.len()));
+                            let mtime = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+                                .unwrap_or(0);
+                            entries.push((name, ftype.into(), meta.len(), mtime));
                         }
                     }
                 }
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
                 let mut rows = Vec::new();
                 let mut lines = vec![" #  NAME                       TYPE       SIZE".to_string()];
-                for (i, (name, ftype, size)) in entries.iter().enumerate() {
+                for (i, (name, ftype, size, mtime)) in entries.iter().enumerate() {
                     lines.push(format!(" {:<2} {:<26} {:<10} {}", i, name, ftype, size));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), name.clone());
                     row.insert("name".into(), name.clone());
                     row.insert("type".into(), ftype.clone());
                     row.insert("size".into(), size.to_string());
+                    row.insert("mtime".into(), mtime.to_string());
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -5591,7 +5610,10 @@ impl<B: SystemBackend> Engine<B> {
             }
             ("queue/simple", "add") => {
                 let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
-                let target = kv.get("target").ok_or("missing parameter 'target'")?.clone();
+                let target = kv
+                    .get("target")
+                    .cloned()
+                    .unwrap_or_else(|| "0.0.0.0/0".to_string());
                 let max_limit = kv
                     .get("max-limit")
                     .cloned()
@@ -5604,10 +5626,13 @@ impl<B: SystemBackend> Engine<B> {
                 fields.insert("name".into(), name);
                 fields.insert("target".into(), target);
                 fields.insert("max-limit".into(), max_limit);
-                fields.entry("priority".into()).or_insert_with(|| "8".into());
+                fields.entry("priority".into()).or_insert_with(|| "8/8".into());
                 fields
                     .entry("queue".into())
-                    .or_insert_with(|| "fq-codel".into());
+                    .or_insert_with(|| "default-small/default-small".into());
+                fields
+                    .entry("parent".into())
+                    .or_insert_with(|| "none".into());
                 fields.entry("disabled".into()).or_insert_with(|| "no".into());
                 let id = self.backend.add_generic("queue/simple", fields)?;
                 Ok(ret_output(id))
@@ -5628,22 +5653,21 @@ impl<B: SystemBackend> Engine<B> {
                 fields.insert("parent".into(), parent);
                 fields.insert("max-limit".into(), max_limit);
                 fields.entry("priority".into()).or_insert_with(|| "8".into());
+                fields
+                    .entry("queue".into())
+                    .or_insert_with(|| "default-small".into());
                 fields.entry("disabled".into()).or_insert_with(|| "no".into());
                 let id = self.backend.add_generic("queue/tree", fields)?;
                 Ok(ret_output(id))
             }
             ("queue/type", "add") => {
                 let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
-                let kind = kv.get("kind").ok_or("missing parameter 'kind'")?.clone();
-                if !matches!(
-                    kind.as_str(),
-                    "cake" | "fq-codel" | "sfq" | "pfifo" | "bfifo" | "pcq"
-                ) {
-                    return Err(format!("invalid queue kind '{kind}'"));
-                }
+                let kind_raw = kv.get("kind").ok_or("missing parameter 'kind'")?.clone();
+                let kind = openros_qos::QueueKind::parse(&kind_raw)
+                    .ok_or_else(|| format!("invalid queue kind '{kind_raw}'"))?;
                 let mut fields = kv.clone();
                 fields.insert("name".into(), name);
-                fields.insert("kind".into(), kind);
+                fields.insert("kind".into(), kind.as_str().into());
                 let id = self.backend.add_generic("queue/type", fields)?;
                 Ok(ret_output(id))
             }
@@ -7384,8 +7408,68 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ppp/profile" => &["name", "local-address", "remote-address", "dns-server", "wins-server", "change-tcp-mss", "use-compression", "use-encryption", "use-mpls", "use-ipv6", "use-upnp", "only-one", "rate-limit", "session-timeout", "idle-timeout", "incoming-filter", "outgoing-filter", "address-list", "interface-list", "on-up", "on-down", "default"],
         "ppp/aaa" => &["use-radius", "accounting", "interim-update"],
         "user" => &["password"],
-        "queue/simple" => &["limit-at"],
-        "queue/type" => &["cake-diffserv", "cake-flowmode", "cake-rtt"],
+        "queue/simple" => &[
+            "name",
+            "target",
+            "dst",
+            "max-limit",
+            "limit-at",
+            "burst-limit",
+            "burst-threshold",
+            "burst-time",
+            "priority",
+            "bucket-size",
+            "queue",
+            "parent",
+            "packet-marks",
+            "disabled",
+            "comment",
+        ],
+        "queue/tree" => &[
+            "name",
+            "parent",
+            "packet-mark",
+            "packet-marks",
+            "queue",
+            "priority",
+            "bucket-size",
+            "limit-at",
+            "max-limit",
+            "burst-limit",
+            "burst-threshold",
+            "burst-time",
+            "disabled",
+            "comment",
+        ],
+        "queue/type" => &[
+            "name",
+            "kind",
+            "pfifo-limit",
+            "bfifo-limit",
+            "mq-pfifo-limit",
+            "sfq-perturb",
+            "sfq-allot",
+            "pcq-rate",
+            "pcq-limit",
+            "pcq-total-limit",
+            "pcq-classifier",
+            "pcq-burst-rate",
+            "pcq-burst-threshold",
+            "pcq-burst-time",
+            "red-limit",
+            "red-min-threshold",
+            "red-max-threshold",
+            "red-burst",
+            "red-avg-packet",
+            "fq-codel-limit",
+            "fq-codel-interval",
+            "fq-codel-target",
+            "fq-codel-ecn",
+            "fq-codel-quantum",
+            "cake-diffserv",
+            "cake-flowmode",
+            "cake-rtt",
+        ],
         "ip/route" => &["blackhole", "interface"],
         "system/script" => &["source"],
         "system/scheduler" => &["start-time", "start-date", "policy"],
@@ -8486,6 +8570,122 @@ fn format_pptpd_remote_ranges(ranges: &[(std::net::Ipv4Addr, std::net::Ipv4Addr)
         }
     }
     parts.join(",")
+}
+
+/// Apply `/queue simple`, `/queue tree`, and `/queue type` rules to live Linux interfaces via `tc`.
+pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
+    let tables = &snap.generic_tables;
+    let ifaces: Vec<String> = snap
+        .interfaces
+        .iter()
+        .filter(|i| !i.disabled && i.name != "lo")
+        .map(|i| i.name.clone())
+        .collect();
+    if ifaces.is_empty() {
+        return Ok(());
+    }
+
+    let types: Vec<openros_qos::QueueType> = tables
+        .get("queue/type")
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    let name = r.get("name")?.clone();
+                    let kind = r
+                        .get("kind")
+                        .and_then(|k| openros_qos::QueueKind::parse(k))
+                        .unwrap_or(openros_qos::QueueKind::Pfifo);
+                    Some(openros_qos::QueueType {
+                        name,
+                        kind,
+                        cake_diffserv: r.get("cake-diffserv").cloned().unwrap_or_default(),
+                        cake_flowmode: r.get("cake-flowmode").cloned().unwrap_or_default(),
+                        cake_rtt: r.get("cake-rtt").cloned().unwrap_or_default(),
+                        fq_codel_quantum: r
+                            .get("fq-codel-quantum")
+                            .and_then(|s| s.parse::<u32>().ok()),
+                        pfifo_limit: r
+                            .get("pfifo-limit")
+                            .or_else(|| r.get("mq-pfifo-limit"))
+                            .and_then(|s| s.parse::<u32>().ok()),
+                        bfifo_limit: r.get("bfifo-limit").and_then(|s| s.parse::<u32>().ok()),
+                        sfq_perturb: r.get("sfq-perturb").and_then(|s| s.parse::<u32>().ok()),
+                        sfq_allot: r.get("sfq-allot").and_then(|s| s.parse::<u32>().ok()),
+                        is_builtin: r.get("default").map(String::as_str) == Some("yes"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let simple: Vec<openros_qos::SimpleQueue> = tables
+        .get("queue/simple")
+        .map(|rows| {
+            rows.iter()
+                .map(|r| {
+                    let prio = r
+                        .get("priority")
+                        .and_then(|p| p.split('/').next())
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(8)
+                        .clamp(1, 8);
+                    openros_qos::SimpleQueue {
+                        name: r.get("name").cloned().unwrap_or_default(),
+                        target: r.get("target").cloned().unwrap_or_default(),
+                        dst: r.get("dst").cloned().unwrap_or_default(),
+                        max_limit: r
+                            .get("max-limit")
+                            .cloned()
+                            .unwrap_or_else(|| "0/0".into()),
+                        limit_at: r.get("limit-at").cloned().unwrap_or_default(),
+                        priority: prio,
+                        queue_type: r
+                            .get("queue")
+                            .cloned()
+                            .unwrap_or_else(|| "default-small".into()),
+                        disabled: r.get("disabled").map(String::as_str) == Some("yes"),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let tree: Vec<openros_qos::TreeQueue> = tables
+        .get("queue/tree")
+        .map(|rows| {
+            rows.iter()
+                .map(|r| {
+                    let prio = r
+                        .get("priority")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(8)
+                        .clamp(1, 8);
+                    openros_qos::TreeQueue {
+                        name: r.get("name").cloned().unwrap_or_default(),
+                        parent: r
+                            .get("parent")
+                            .cloned()
+                            .unwrap_or_else(|| "global".into()),
+                        packet_mark: r
+                            .get("packet-mark")
+                            .or_else(|| r.get("packet-marks"))
+                            .cloned()
+                            .unwrap_or_default(),
+                        max_limit: r.get("max-limit").cloned().unwrap_or_else(|| "0".into()),
+                        limit_at: r.get("limit-at").cloned().unwrap_or_default(),
+                        priority: prio,
+                        queue_type: r
+                            .get("queue")
+                            .cloned()
+                            .unwrap_or_else(|| "default-small".into()),
+                        disabled: r.get("disabled").map(String::as_str) == Some("yes"),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    openros_qos::apply_tc_qos(&ifaces, &simple, &tree, &types)
 }
 
 /// Apply all PPP & VPN server/client configurations from the current router snapshot:

@@ -15,6 +15,7 @@ openros-daemons = { path = "../openros-daemons" }
 openros-engine = { path = "../openros-engine" }
 openros-firewall = { path = "../openros-firewall" }
 openros-model = { path = "../openros-model" }
+openros-qos = { path = "../openros-qos" }
 openros-script = { path = "../openros-script" }
 openros-sys = { path = "../openros-sys" }
 sha1 = { workspace = true }

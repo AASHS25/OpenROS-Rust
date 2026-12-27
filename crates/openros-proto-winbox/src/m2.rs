@@ -79,7 +79,7 @@ pub const MEPTY_RESIZE: u32 = 0x000A_0068;
 
 const MAX_FIELDS: usize = 4096;
 const MAX_DEPTH: usize = 12;
-const MAX_M2_BYTES: usize = 65_535;
+const MAX_M2_BYTES: usize = 262_144;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum M2Value {
@@ -176,10 +176,35 @@ impl M2Message {
         })
     }
 
+    pub fn get_u64(&self, name: u32) -> Option<u64> {
+        let target = name & 0x00FF_FFFF;
+        self.fields.iter().find_map(|(n, v)| match v {
+            M2Value::U64(val) if *n == target => Some(*val),
+            M2Value::U32(val) if *n == target => Some(u64::from(*val)),
+            _ => None,
+        })
+    }
+
     pub fn get_u32_array(&self, name: u32) -> Option<&[u32]> {
         let target = name & 0x00FF_FFFF;
         self.fields.iter().find_map(|(n, v)| match v {
             M2Value::U32Array(arr) if *n == target => Some(arr.as_slice()),
+            _ => None,
+        })
+    }
+
+    pub fn get_str_array(&self, name: u32) -> Option<&[String]> {
+        let target = name & 0x00FF_FFFF;
+        self.fields.iter().find_map(|(n, v)| match v {
+            M2Value::StrArray(arr) if *n == target => Some(arr.as_slice()),
+            _ => None,
+        })
+    }
+
+    pub fn get_msg_array(&self, name: u32) -> Option<&[M2Message]> {
+        let target = name & 0x00FF_FFFF;
+        self.fields.iter().find_map(|(n, v)| match v {
+            M2Value::MsgArray(arr) if *n == target => Some(arr.as_slice()),
             _ => None,
         })
     }

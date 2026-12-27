@@ -4050,28 +4050,79 @@ pub(crate) fn handle_files<B: SystemBackend>(
                 let name = r.get("name").map(String::as_str).unwrap_or("");
                 let ftype = r.get("type").map(String::as_str).unwrap_or("file");
                 let size: u64 = r.get("size").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let mtime: u32 = r.get("mtime").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let type_code: u32 = match ftype {
+                    "directory" => 5,
+                    "backup" => 2,
+                    _ => 0,
+                };
+                let family_code: u32 = if ftype == "script"
+                    || name.ends_with(".crt")
+                    || name.ends_with(".pem")
+                    || name.ends_with(".key")
+                {
+                    1
+                } else {
+                    0
+                };
                 let mut o = M2Message::new();
+                o.add_u32(STD_ID, stable_obj_id(name));
                 if to == [72, 5] {
                     let mut fid = M2Message::new();
                     fid.add_string(STD_NAME, name);
                     o.add_msg(0x00FE_0026, fid);
                 } else {
-                    o.add_u32(STD_ID, stable_obj_id(name));
+                    o.add_u32(0x05, u32::MAX); // top-level container
                 }
-                o.add_string(0x01, name);
+                o.add_string(0x01, name); // File Name
                 o.add_string(STD_NAME, name);
-                o.add_string(0x02, ftype);
-                o.add_u64(0x03, size);
+                o.add_string(0x06, name); // basename
+                o.add_string(0x07, ftype); // Type string
+                o.add_u32(0x03, type_code); // numeric type
+                o.add_u32(0x0F, family_code); // family
+                o.add_u64(0x0E, size); // Size (bigbytes)
+                if mtime > 0 {
+                    o.add_u32(0x04, mtime); // Last Modified
+                }
                 objs.push(o);
             }
             list_reply(msg, objs)
         }
         STD_REMOVE => {
-            let target = msg.get_text(0x01).or_else(|| msg.get_text(STD_NAME));
-            if let Some(name) = target {
-                let mut guard = engine.lock().expect("engine mutex poisoned");
-                if let Err(e) = guard.execute(&format!("/file remove \"{name}\""), &session.username)
-                {
+            let mut targets: Vec<String> = Vec::new();
+            if let Some(m) = msg.get_msg(0x00FE_0026)
+                && let Some(n) = m.get_text(STD_NAME).or_else(|| m.get_text(0x01))
+            {
+                targets.push(n);
+            }
+            if let Some(arr) = msg.get_msg_array(0x00FE_0026) {
+                for m in arr {
+                    if let Some(n) = m.get_text(STD_NAME).or_else(|| m.get_text(0x01)) {
+                        targets.push(n);
+                    }
+                }
+            }
+            if let Some(n) = msg.get_text(0x01).or_else(|| msg.get_text(STD_NAME)) {
+                targets.push(n);
+            }
+            let target_ids = msg.get_target_ids();
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            if targets.is_empty() && !target_ids.is_empty() {
+                if let Ok(out) = guard.execute("/file print", &session.username) {
+                    for r in &out.rows {
+                        if let Some(name) = r.get("name")
+                            && target_ids.contains(&stable_obj_id(name))
+                        {
+                            targets.push(name.clone());
+                        }
+                    }
+                }
+            }
+            for name in targets {
+                if let Err(e) = guard.execute(
+                    &format!("/file remove \"{}\"", escape_q(&name)),
+                    &session.username,
+                ) {
                     return error_reply(msg, ERR_FAILED, &e);
                 }
             }
@@ -4699,7 +4750,324 @@ pub(crate) fn handle_wireguard_peers<B: SystemBackend>(
 }
 
 
-// ---- Simple Queues ([20, 9]) & Queue Types ([20, 10]) ----
+// ---- Simple Queues ([20, 9]), Queue Types ([20, 10]), & Queue Tree ([20, 12]) ----
+
+const DEFAULT_SMALL_QT_ID: u32 = 0xFFFF_FFFE;
+const QUEUE_TREE_GLOBAL_PARENT: u32 = 16_777_204; // 0x00FF_FFF4
+
+fn decode_ipv4_net_mask(mask_raw: u32) -> u32 {
+    if mask_raw == 0 {
+        0
+    } else if mask_raw <= 32 {
+        mask_raw
+    } else {
+        u32::from(le_u32_to_ipv4(mask_raw)).leading_ones()
+    }
+}
+
+fn queue_type_kind_to_code(k: &str) -> u32 {
+    match k.trim().to_ascii_lowercase().as_str() {
+        "bfifo" => 1,
+        "pfifo" => 2,
+        "red" => 3,
+        "sfq" => 4,
+        "pcq" => 5,
+        "mq-pfifo" | "mq pfifo" => 6,
+        "none" => 7,
+        "codel" => 8,
+        "fq-codel" | "fq codel" | "fq_codel" => 9,
+        "cake" => 10,
+        _ => 2,
+    }
+}
+
+fn code_to_queue_type_kind(c: u32) -> &'static str {
+    match c {
+        1 => "bfifo",
+        2 => "pfifo",
+        3 => "red",
+        4 => "sfq",
+        5 => "pcq",
+        6 => "mq-pfifo",
+        7 => "none",
+        8 => "codel",
+        9 => "fq-codel",
+        10 => "cake",
+        _ => "pfifo",
+    }
+}
+
+fn resolve_qtype_id(qtype_name: &str, qt_rows: &[std::collections::BTreeMap<String, String>]) -> u32 {
+    let trimmed = qtype_name.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_SMALL_QT_ID;
+    }
+    qt_rows
+        .iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(trimmed))
+        .and_then(|r| r.get(".id"))
+        .map(|id| stable_obj_id(id))
+        .unwrap_or(DEFAULT_SMALL_QT_ID)
+}
+
+fn resolve_qtype_name(id: u32, qt_rows: &[std::collections::BTreeMap<String, String>]) -> String {
+    qt_rows
+        .iter()
+        .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(id))
+        .and_then(|r| r.get("name"))
+        .cloned()
+        .unwrap_or_else(|| "default-small".into())
+}
+
+fn encode_simple_target_item(
+    raw: &str,
+    ifaces: &[openros_sys::InterfaceRecord],
+) -> Option<M2Message> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut sub = M2Message::new();
+    if let Some((ip_s, pfx_s)) = t.split_once('/') {
+        if let (Ok(v4), Ok(pfx)) = (ip_s.parse::<Ipv4Addr>(), pfx_s.parse::<u8>()) {
+            sub.add_u32(0x01, ipv4_to_le_u32(v4));
+            sub.add_u32(0x02, prefix_to_mask_le(pfx.min(32)));
+            return Some(sub);
+        }
+        if let (Ok(v6), Ok(pfx)) = (ip_s.parse::<std::net::Ipv6Addr>(), pfx_s.parse::<u8>()) {
+            sub.add_ip6(0x03, v6.octets());
+            sub.add_u32(0x04, u32::from(pfx.min(128)));
+            return Some(sub);
+        }
+    }
+    if let Ok(v4) = t.parse::<Ipv4Addr>() {
+        sub.add_u32(0x01, ipv4_to_le_u32(v4));
+        sub.add_u32(0x02, prefix_to_mask_le(32));
+        return Some(sub);
+    }
+    if let Ok(v6) = t.parse::<std::net::Ipv6Addr>() {
+        sub.add_ip6(0x03, v6.octets());
+        sub.add_u32(0x04, 128);
+        return Some(sub);
+    }
+    if let Some(pos) = ifaces.iter().position(|i| i.name == t) {
+        sub.add_u32(0x05, (pos + 1) as u32);
+        return Some(sub);
+    }
+    None
+}
+
+fn decode_simple_target_item(
+    sub: &M2Message,
+    ifaces: &[openros_sys::InterfaceRecord],
+) -> Option<String> {
+    if let Some(if_id) = sub.get_u32(0x05)
+        && if_id > 0
+        && let Some(iface) = ifaces.get((if_id - 1) as usize)
+    {
+        return Some(iface.name.clone());
+    }
+    if let Some(ip6) = sub.get_ip6(0x03) {
+        let pfx = sub.get_u32(0x04).unwrap_or(128).min(128);
+        return Some(format!("{}/{pfx}", std::net::Ipv6Addr::from(ip6)));
+    }
+    if let Some(ip_u32) = sub.get_u32(0x01) {
+        let pfx = sub
+            .get_u32(0x02)
+            .map(decode_ipv4_net_mask)
+            .unwrap_or(32)
+            .min(32);
+        return Some(format!("{}/{pfx}", le_u32_to_ipv4(ip_u32)));
+    }
+    None
+}
+
+fn parse_pair_str<'a>(raw: &'a str, def: &'a str) -> (&'a str, &'a str) {
+    if raw.trim().is_empty() {
+        (def, def)
+    } else if let Some((a, b)) = raw.split_once('/') {
+        (a.trim(), b.trim())
+    } else {
+        let t = raw.trim();
+        (t, t)
+    }
+}
+
+fn encode_simple_queue_obj(
+    idx: usize,
+    r: &std::collections::BTreeMap<String, String>,
+    all_rows: &[std::collections::BTreeMap<String, String>],
+    ifaces: &[openros_sys::InterfaceRecord],
+    qt_rows: &[std::collections::BTreeMap<String, String>],
+    tc_stats: &std::collections::BTreeMap<u16, openros_qos::TcClassStats>,
+) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    let name = r.get("name").map(String::as_str).unwrap_or("");
+    o.add_u32(STD_ID, id);
+    o.add_string(0x02, name);
+    o.add_string(STD_NAME, name);
+
+    // Target (M72 + b75)
+    let tgt_raw = r.get("target").map(String::as_str).unwrap_or("0.0.0.0/0");
+    let tgt_msgs: Vec<M2Message> = tgt_raw
+        .split(',')
+        .filter_map(|s| encode_simple_target_item(s, ifaces))
+        .collect();
+    if !tgt_msgs.is_empty() {
+        o.add_bool(0x75, true);
+        o.add_msg_array(0x72, tgt_msgs);
+    }
+
+    // Dst. (b73 + u65/u67 / a70/u71 / u74)
+    if let Some(dst) = r.get("dst").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some((ip_s, pfx_s)) = dst.split_once('/') {
+            if let (Ok(v4), Ok(pfx)) = (ip_s.parse::<Ipv4Addr>(), pfx_s.parse::<u8>()) {
+                o.add_bool(0x73, true);
+                o.add_u32(0x65, ipv4_to_le_u32(v4));
+                o.add_u32(0x67, prefix_to_mask_le(pfx.min(32)));
+            } else if let (Ok(v6), Ok(pfx)) =
+                (ip_s.parse::<std::net::Ipv6Addr>(), pfx_s.parse::<u8>())
+            {
+                o.add_bool(0x73, true);
+                o.add_ip6(0x70, v6.octets());
+                o.add_u32(0x71, u32::from(pfx.min(128)));
+            }
+        } else if let Some(pos) = ifaces.iter().position(|i| i.name == dst) {
+            o.add_bool(0x73, true);
+            o.add_u32(0x74, (pos + 1) as u32);
+        }
+    }
+
+    // Max Limit (qd8 upload / q13c download)
+    let (up_max, down_max) = r
+        .get("max-limit")
+        .and_then(|s| openros_qos::parse_up_down_bps(s).ok())
+        .unwrap_or((0, 0));
+    o.add_u64(0xD8, up_max);
+    o.add_u64(0x13C, down_max);
+
+    // Limit At (qd7 / q13b)
+    if let Some(la) = r.get("limit-at")
+        && let Ok((u, d)) = openros_qos::parse_up_down_bps(la)
+    {
+        o.add_u64(0xD7, u);
+        o.add_u64(0x13B, d);
+    }
+    // Burst Limit / Threshold / Time
+    if let Some(bl) = r.get("burst-limit")
+        && let Ok((u, d)) = openros_qos::parse_up_down_bps(bl)
+    {
+        o.add_u64(0xD9, u);
+        o.add_u64(0x13D, d);
+    }
+    if let Some(bt) = r.get("burst-threshold")
+        && let Ok((u, d)) = openros_qos::parse_up_down_bps(bt)
+    {
+        o.add_u64(0xDA, u);
+        o.add_u64(0x13E, d);
+    }
+    if let Some(btm) = r.get("burst-time") {
+        let (u, d) = parse_pair_str(btm, "0");
+        if let Ok(us) = u.trim_end_matches('s').parse::<u32>() {
+            o.add_u32(0x43, us);
+        }
+        if let Ok(ds) = d.trim_end_matches('s').parse::<u32>() {
+            o.add_u32(0x4A, ds);
+        }
+    }
+
+    // Priority (u36 / u4c)
+    let (p_up, p_down) = parse_pair_str(r.get("priority").map(String::as_str).unwrap_or("8/8"), "8");
+    o.add_u32(0x36, p_up.parse::<u32>().unwrap_or(8).clamp(1, 8));
+    o.add_u32(0x4C, p_down.parse::<u32>().unwrap_or(8).clamp(1, 8));
+
+    // Bucket Size (u37 / u4d, scale 1000)
+    let (bs_up, bs_down) = parse_pair_str(
+        r.get("bucket-size").map(String::as_str).unwrap_or("0.1/0.1"),
+        "0.1",
+    );
+    let parse_bucket = |s: &str| -> u32 {
+        s.parse::<f64>()
+            .map(|f| (f * 1000.0).round().clamp(0.0, 10000.0) as u32)
+            .unwrap_or(100)
+    };
+    o.add_u32(0x37, parse_bucket(bs_up));
+    o.add_u32(0x4D, parse_bucket(bs_down));
+
+    // Queue Type (ua / u4b)
+    let (qt_up, qt_down) = parse_pair_str(
+        r.get("queue")
+            .map(String::as_str)
+            .unwrap_or("default-small/default-small"),
+        "default-small",
+    );
+    o.add_u32(0x0A, resolve_qtype_id(qt_up, qt_rows));
+    o.add_u32(0x4B, resolve_qtype_id(qt_down, qt_rows));
+
+    // Parent (u1: 0 = none or parent Simple Queue STD_ID)
+    let parent_name = r.get("parent").map(String::as_str).unwrap_or("none");
+    let parent_id = if parent_name.is_empty() || parent_name == "none" {
+        0
+    } else {
+        all_rows
+            .iter()
+            .find(|p| p.get("name").map(String::as_str) == Some(parent_name))
+            .and_then(|p| p.get(".id"))
+            .map(|s| stable_obj_id(s))
+            .unwrap_or(0)
+    };
+    o.add_u32(0x01, parent_id);
+
+    // Packet Marks (Sc)
+    if let Some(pm) = r.get("packet-marks") {
+        let marks: Vec<String> = pm
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !marks.is_empty() {
+            o.add_string_array(0x0C, marks);
+        }
+    }
+
+    // Live tc statistics
+    let (cid_down, cid_up) = openros_qos::simple_queue_class_ids(idx);
+    let st_down = tc_stats.get(&cid_down).cloned().unwrap_or_default();
+    let st_up = tc_stats.get(&cid_up).cloned().unwrap_or_default();
+    o.add_u64(0xC8, st_up.bytes);
+    o.add_u64(0x12C, st_down.bytes);
+    o.add_u32(0xC9, st_up.packets.min(u32::MAX as u64) as u32);
+    o.add_u32(0x12D, st_down.packets.min(u32::MAX as u64) as u32);
+    o.add_u32(0xCA, st_up.dropped.min(u32::MAX as u64) as u32);
+    o.add_u32(0x12E, st_down.dropped.min(u32::MAX as u64) as u32);
+    o.add_u32(0xCC, st_up.rate_bps.min(u32::MAX as u64) as u32);
+    o.add_u32(0x130, st_down.rate_bps.min(u32::MAX as u64) as u32);
+    let load = if (down_max > 0 && st_down.rate_bps * 10 >= down_max * 8)
+        || (up_max > 0 && st_up.rate_bps * 10 >= up_max * 8)
+    {
+        2
+    } else if st_down.rate_bps > 0 || st_up.rate_bps > 0 {
+        1
+    } else {
+        0
+    };
+    o.add_u32(0xBE, load);
+
+    o.add_bool(
+        STD_DISABLED,
+        r.get("disabled").map(String::as_str) == Some("yes"),
+    );
+    if let Some(c) = r.get("comment")
+        && !c.is_empty()
+    {
+        o.add_string(STD_COMMENT, c);
+    }
+    o
+}
 
 pub(crate) fn handle_simple_queues<B: SystemBackend>(
     session: &SessionState,
@@ -4709,96 +5077,456 @@ pub(crate) fn handle_simple_queues<B: SystemBackend>(
 ) -> M2Message {
     match cmd {
         STD_LIST => {
-            let rows = {
+            let (rows, ifaces, qt_rows, is_mock) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
-                guard.backend().list_generic("queue/simple")
+                let b = guard.backend();
+                (
+                    b.list_generic("queue/simple"),
+                    b.list_interfaces(),
+                    b.list_generic("queue/type"),
+                    b.backend_name() == "mock",
+                )
             };
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                let name = r.get("name").map(String::as_str).unwrap_or("");
-                o.add_u32(STD_ID, id);
-                o.add_string(0x02, name);
-                o.add_string(STD_NAME, name);
-                if let Some(prio) = r.get("priority").and_then(|s| s.parse::<u32>().ok()) {
-                    o.add_u32(0x56, prio);
-                }
-                o.add_bool(
-                    STD_DISABLED,
-                    r.get("disabled").map(String::as_str) == Some("yes"),
-                );
-                if let Some(c) = r.get("comment")
-                    && !c.is_empty()
-                {
-                    o.add_string(STD_COMMENT, c);
-                }
-                objs.push(o);
-            }
+            let tc_stats = if is_mock || rows.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                let names: Vec<String> = ifaces.iter().map(|i| i.name.clone()).collect();
+                openros_qos::read_tc_class_stats(&names)
+            };
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    encode_simple_queue_obj(idx, r, &rows, &ifaces, &qt_rows, &tc_stats)
+                })
+                .collect();
             list_reply(msg, objs)
         }
-        STD_ADD => {
-            let name = msg
-                .get_text(0x02)
-                .or_else(|| msg.get_text(STD_NAME))
-                .unwrap_or_else(|| "queue1".into());
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            let (rows, ifaces, qt_rows, is_mock) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let b = guard.backend();
+                (
+                    b.list_generic("queue/simple"),
+                    b.list_interfaces(),
+                    b.list_generic("queue/type"),
+                    b.backend_name() == "mock",
+                )
+            };
+            let tc_stats = if is_mock || rows.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                let names: Vec<String> = ifaces.iter().map(|i| i.name.clone()).collect();
+                openros_qos::read_tc_class_stats(&names)
+            };
+            if let Some((idx, r)) = rows.iter().enumerate().find(|(i, r)| {
+                let id = r.get(".id").map(|s| stable_obj_id(s)).unwrap_or((*i + 1) as u32);
+                ids.contains(&id)
+            }) {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(
+                    encode_simple_queue_obj(idx, r, &rows, &ifaces, &qt_rows, &tc_stats).fields,
+                );
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Simple queue not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        STD_ADD | STD_SET => {
             let mut guard = engine.lock().expect("engine mutex poisoned");
-            let default_iface = guard
-                .backend()
-                .list_interfaces()
-                .first()
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "ether1".into());
-            let prio = msg.get_u32(0x56).unwrap_or(8);
-            match guard.execute(
-                &format!(
-                    "/queue simple add name=\"{}\" target={default_iface} max-limit=10M/10M priority={prio}",
-                    escape_q(&name)
-                ),
-                &session.username,
-            ) {
-                Ok(out) => {
-                    let id = out
-                        .rows
-                        .first()
-                        .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
-                    let mut rep = base_reply(msg);
-                    rep.add_u32(STD_ID, id);
-                    rep
+            let ifaces = guard.backend().list_interfaces();
+            let qt_rows = guard.backend().list_generic("queue/type");
+            let existing_rows = guard.backend().list_generic("queue/simple");
+
+            let ids = msg.get_target_ids();
+            let cur_row = if cmd == STD_SET {
+                existing_rows.iter().find(|r| {
+                    r.get(".id")
+                        .map(|s| ids.contains(&stable_obj_id(s)))
+                        .unwrap_or(false)
+                })
+            } else {
+                None
+            };
+
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(n) = msg.get_text(0x02).or_else(|| msg.get_text(STD_NAME)) {
+                parts.push(format!("name=\"{}\"", escape_q(&n)));
+            } else if cmd == STD_ADD {
+                parts.push(format!("name=\"queue{}\"", existing_rows.len() + 1));
+            }
+
+            if let Some(arr) = msg.get_msg_array(0x72) {
+                let tgts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|sub| decode_simple_target_item(sub, &ifaces))
+                    .collect();
+                if !tgts.is_empty() {
+                    parts.push(format!("target=\"{}\"", escape_q(&tgts.join(","))));
                 }
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            } else if cmd == STD_ADD {
+                parts.push("target=\"0.0.0.0/0\"".into());
+            }
+
+            // Dst.
+            if msg.get_bool(0x73) == Some(false) {
+                parts.push("dst=\"\"".into());
+            } else if let Some(if_id) = msg.get_u32(0x74)
+                && if_id > 0
+                && let Some(iface) = ifaces.get((if_id - 1) as usize)
+            {
+                parts.push(format!("dst=\"{}\"", escape_q(&iface.name)));
+            } else if let Some(ip6) = msg.get_ip6(0x70) {
+                let pfx = msg.get_u32(0x71).unwrap_or(128).min(128);
+                parts.push(format!("dst=\"{}/{pfx}\"", std::net::Ipv6Addr::from(ip6)));
+            } else if let Some(ip4) = msg.get_u32(0x65) {
+                let pfx = msg
+                    .get_u32(0x67)
+                    .map(decode_ipv4_net_mask)
+                    .unwrap_or(32)
+                    .min(32);
+                parts.push(format!("dst=\"{}/{pfx}\"", le_u32_to_ipv4(ip4)));
+            }
+
+            // Max Limit (qd8 upload / q13c download)
+            if msg.get_u64(0xD8).is_some() || msg.get_u64(0x13C).is_some() {
+                let (cur_u, cur_d) = cur_row
+                    .and_then(|r| r.get("max-limit"))
+                    .and_then(|s| openros_qos::parse_up_down_bps(s).ok())
+                    .unwrap_or((0, 0));
+                let u = msg.get_u64(0xD8).unwrap_or(cur_u);
+                let d = msg.get_u64(0x13C).unwrap_or(cur_d);
+                parts.push(format!(
+                    "max-limit=\"{}/{}\"",
+                    openros_qos::format_rate_bps(u),
+                    openros_qos::format_rate_bps(d)
+                ));
+            } else if cmd == STD_ADD {
+                parts.push("max-limit=\"0/0\"".into());
+            }
+
+            // Limit At (qd7 / q13b)
+            if msg.get_u64(0xD7).is_some() || msg.get_u64(0x13B).is_some() {
+                let (cur_u, cur_d) = cur_row
+                    .and_then(|r| r.get("limit-at"))
+                    .and_then(|s| openros_qos::parse_up_down_bps(s).ok())
+                    .unwrap_or((0, 0));
+                let u = msg.get_u64(0xD7).unwrap_or(cur_u);
+                let d = msg.get_u64(0x13B).unwrap_or(cur_d);
+                parts.push(format!(
+                    "limit-at=\"{}/{}\"",
+                    openros_qos::format_rate_bps(u),
+                    openros_qos::format_rate_bps(d)
+                ));
+            }
+
+            // Burst Limit / Threshold / Time
+            if msg.get_u64(0xD9).is_some() || msg.get_u64(0x13D).is_some() {
+                let u = msg.get_u64(0xD9).unwrap_or(0);
+                let d = msg.get_u64(0x13D).unwrap_or(0);
+                parts.push(format!(
+                    "burst-limit=\"{}/{}\"",
+                    openros_qos::format_rate_bps(u),
+                    openros_qos::format_rate_bps(d)
+                ));
+            }
+            if msg.get_u64(0xDA).is_some() || msg.get_u64(0x13E).is_some() {
+                let u = msg.get_u64(0xDA).unwrap_or(0);
+                let d = msg.get_u64(0x13E).unwrap_or(0);
+                parts.push(format!(
+                    "burst-threshold=\"{}/{}\"",
+                    openros_qos::format_rate_bps(u),
+                    openros_qos::format_rate_bps(d)
+                ));
+            }
+            if msg.get_u32(0x43).is_some() || msg.get_u32(0x4A).is_some() {
+                let u = msg.get_u32(0x43).unwrap_or(0);
+                let d = msg.get_u32(0x4A).unwrap_or(0);
+                parts.push(format!("burst-time=\"{u}s/{d}s\""));
+            }
+
+            // Priority (u36 / u4c)
+            if msg.get_u32(0x36).is_some() || msg.get_u32(0x4C).is_some() {
+                let (cu, cd) = parse_pair_str(
+                    cur_row
+                        .and_then(|r| r.get("priority"))
+                        .map(String::as_str)
+                        .unwrap_or("8/8"),
+                    "8",
+                );
+                let u = msg.get_u32(0x36).unwrap_or_else(|| cu.parse().unwrap_or(8)).clamp(1, 8);
+                let d = msg.get_u32(0x4C).unwrap_or_else(|| cd.parse().unwrap_or(8)).clamp(1, 8);
+                parts.push(format!("priority=\"{u}/{d}\""));
+            }
+
+            // Bucket Size (u37 / u4d)
+            if msg.get_u32(0x37).is_some() || msg.get_u32(0x4D).is_some() {
+                let u = msg.get_u32(0x37).unwrap_or(100) as f64 / 1000.0;
+                let d = msg.get_u32(0x4D).unwrap_or(100) as f64 / 1000.0;
+                parts.push(format!("bucket-size=\"{u:.3}/{d:.3}\""));
+            }
+
+            // Queue Type (ua / u4b)
+            if msg.get_u32(0x0A).is_some() || msg.get_u32(0x4B).is_some() {
+                let (cu, cd) = parse_pair_str(
+                    cur_row
+                        .and_then(|r| r.get("queue"))
+                        .map(String::as_str)
+                        .unwrap_or("default-small/default-small"),
+                    "default-small",
+                );
+                let u = msg
+                    .get_u32(0x0A)
+                    .map(|id| resolve_qtype_name(id, &qt_rows))
+                    .unwrap_or_else(|| cu.to_string());
+                let d = msg
+                    .get_u32(0x4B)
+                    .map(|id| resolve_qtype_name(id, &qt_rows))
+                    .unwrap_or_else(|| cd.to_string());
+                parts.push(format!("queue=\"{}/{}\"", escape_q(&u), escape_q(&d)));
+            }
+
+            // Parent (u1)
+            if let Some(pid) = msg.get_u32(0x01) {
+                let pname = if pid == 0 {
+                    "none".to_string()
+                } else {
+                    existing_rows
+                        .iter()
+                        .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(pid))
+                        .and_then(|r| r.get("name"))
+                        .cloned()
+                        .unwrap_or_else(|| "none".into())
+                };
+                parts.push(format!("parent=\"{}\"", escape_q(&pname)));
+            }
+
+            // Packet Marks (Sc)
+            if let Some(marks) = msg.get_str_array(0x0C) {
+                parts.push(format!("packet-marks=\"{}\"", escape_q(&marks.join(","))));
+            }
+
+            if let Some(v) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if v { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
+
+            if cmd == STD_ADD {
+                match guard.execute(
+                    &format!("/queue simple add {}", parts.join(" ")),
+                    &session.username,
+                ) {
+                    Ok(out) => {
+                        let id = out
+                            .rows
+                            .first()
+                            .and_then(|r| r.get("ret"))
+                            .map(|s| stable_obj_id(s))
+                            .unwrap_or(1);
+                        let mut rep = base_reply(msg);
+                        rep.add_u32(STD_ID, id);
+                        rep
+                    }
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                }
+            } else {
+                for id in &ids {
+                    if let Some(row) = existing_rows
+                        .iter()
+                        .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                        && let Some(sel) = row.get(".id")
+                        && !parts.is_empty()
+                        && let Err(e) = guard.execute(
+                            &format!("/queue simple set {sel} {}", parts.join(" ")),
+                            &session.username,
+                        )
+                    {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+                let mut rep = base_reply(msg);
+                if let Some(&first) = ids.first() {
+                    rep.add_u32(STD_ID, first);
+                }
+                rep
             }
         }
         STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing queue id");
-            };
+            let ids = msg.get_target_ids();
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let rows = guard.backend().list_generic("queue/simple");
-            let Some(row) = rows.iter().find(|r| {
-                r.get(".id")
-                    .map(|s| stable_obj_id(s) == id)
-                    .unwrap_or(false)
-            }) else {
-                return error_reply(msg, ERR_NO_ITEM, "Queue not found");
-            };
-            let raw_id = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) = guard.execute(&format!("/queue simple remove {raw_id}"), &session.username)
-            {
-                return error_reply(msg, ERR_FAILED, &e);
+            for id in &ids {
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                    && let Some(raw_id) = row.get(".id")
+                {
+                    if let Err(e) =
+                        guard.execute(&format!("/queue simple remove {raw_id}"), &session.username)
+                    {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
             }
-            base_reply(msg)
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
         }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        1 | 2 => base_reply(msg), // Reset Counters / Reset All Counters
+        3 => {
+            // Statusbar: queued bytes / packets
+            let mut rep = base_reply(msg);
+            rep.add_u32(0x01, 0);
+            rep.add_u32(0x02, 0);
+            rep
+        }
         _ => base_reply(msg),
     }
 }
 
+fn encode_queue_type_obj(idx: usize, r: &std::collections::BTreeMap<String, String>) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    let name = r.get("name").map(String::as_str).unwrap_or("");
+    let kind = r.get("kind").map(String::as_str).unwrap_or("pfifo");
+    let kind_code = queue_type_kind_to_code(kind);
+    o.add_u32(STD_ID, id);
+    o.add_string(0x16, name);
+    o.add_string(STD_NAME, name);
+    o.add_u32(0x15, kind_code);
+    o.add_bool(
+        STD_DEFAULT,
+        r.get("default").map(String::as_str) == Some("yes"),
+    );
+
+    match kind_code {
+        1 => {
+            let sz = r
+                .get("bfifo-limit")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(15000);
+            o.add_u32(0x65, sz);
+        }
+        2 => {
+            let sz = r
+                .get("pfifo-limit")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(10);
+            o.add_u32(0xC9, sz);
+        }
+        3 => {
+            o.add_u32(
+                0x12D,
+                r.get("red-limit").and_then(|s| s.parse().ok()).unwrap_or(60),
+            );
+            o.add_u32(
+                0x12F,
+                r.get("red-min-threshold")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(10),
+            );
+            o.add_u32(
+                0x12E,
+                r.get("red-max-threshold")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(50),
+            );
+            o.add_u32(
+                0x130,
+                r.get("red-burst").and_then(|s| s.parse().ok()).unwrap_or(20),
+            );
+            o.add_u32(
+                0x131,
+                r.get("red-avg-packet")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1000),
+            );
+        }
+        4 => {
+            o.add_u32(
+                0x191,
+                r.get("sfq-perturb")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(5),
+            );
+            o.add_u32(
+                0x192,
+                r.get("sfq-allot")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1514),
+            );
+        }
+        5 => {
+            let rate = r
+                .get("pcq-rate")
+                .and_then(|s| openros_qos::parse_rate_bps(s).ok())
+                .unwrap_or(0)
+                .min(u32::MAX as u64) as u32;
+            o.add_u32(0x1F5, rate);
+            o.add_u32(
+                0x1F6,
+                r.get("pcq-limit").and_then(|s| s.parse().ok()).unwrap_or(50),
+            );
+            o.add_u32(
+                0x1F8,
+                r.get("pcq-total-limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(2000),
+            );
+            let cls = r.get("pcq-classifier").map(String::as_str).unwrap_or("");
+            let mut mask = 0u32;
+            if cls.contains("src-address") {
+                mask |= 1;
+            }
+            if cls.contains("dst-address") {
+                mask |= 2;
+            }
+            if cls.contains("src-port") {
+                mask |= 4;
+            }
+            if cls.contains("dst-port") {
+                mask |= 8;
+            }
+            if mask == 0 {
+                mask = 2;
+            }
+            o.add_u32(0x1F7, mask);
+        }
+        6 => {
+            o.add_u32(
+                0x259,
+                r.get("mq-pfifo-limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(50),
+            );
+        }
+        9 => {
+            o.add_u32(
+                0x321,
+                r.get("fq-codel-limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(10240),
+            );
+            o.add_u32(0x322, 100_000);
+            o.add_u32(0x323, 5_000);
+            o.add_bool(
+                0x324,
+                r.get("fq-codel-ecn").map(String::as_str) != Some("no"),
+            );
+        }
+        _ => {}
+    }
+    o
+}
 
 pub(crate) fn handle_queue_types<B: SystemBackend>(
     session: &SessionState,
@@ -4806,95 +5534,489 @@ pub(crate) fn handle_queue_types<B: SystemBackend>(
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
-    let kind_to_code = |k: &str| -> u32 {
-        match k {
-            "pfifo" => 0,
-            "bfifo" => 1,
-            "sfq" => 2,
-            "pcq" => 4,
-            "fq-codel" => 6,
-            "cake" => 7,
-            _ => 6,
-        }
-    };
-    let code_to_kind = |c: u32| -> &'static str {
-        match c {
-            0 => "pfifo",
-            1 => "bfifo",
-            2 => "sfq",
-            4 => "pcq",
-            7 => "cake",
-            _ => "fq-codel",
-        }
-    };
     match cmd {
         STD_LIST => {
             let rows = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 guard.backend().list_generic("queue/type")
             };
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                let name = r.get("name").map(String::as_str).unwrap_or("");
-                let kind = r.get("kind").map(String::as_str).unwrap_or("fq-codel");
-                o.add_u32(STD_ID, id);
-                o.add_string(0x16, name);
-                o.add_string(STD_NAME, name);
-                o.add_u32(0x15, kind_to_code(kind));
-                objs.push(o);
-            }
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| encode_queue_type_obj(idx, r))
+                .collect();
             list_reply(msg, objs)
         }
-        STD_ADD => {
-            let Some(name) = msg.get_text(0x16).or_else(|| msg.get_text(STD_NAME)) else {
-                return error_reply(msg, ERR_FAILED, "Missing queue type name");
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            let rows = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                guard.backend().list_generic("queue/type")
             };
-            let kind = msg.get_u32(0x15).map(code_to_kind).unwrap_or("fq-codel");
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            match guard.execute(
-                &format!("/queue type add name=\"{}\" kind={kind}", escape_q(&name)),
-                &session.username,
-            ) {
-                Ok(out) => {
-                    let id = out
-                        .rows
-                        .first()
-                        .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
-                    let mut rep = base_reply(msg);
-                    rep.add_u32(STD_ID, id);
-                    rep
+            if let Some((idx, r)) = rows.iter().enumerate().find(|(i, r)| {
+                let id = r.get(".id").map(|s| stable_obj_id(s)).unwrap_or((*i + 1) as u32);
+                ids.contains(&id)
+            }) {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(encode_queue_type_obj(idx, r).fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Queue type not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        STD_ADD | STD_SET => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(name) = msg.get_text(0x16).or_else(|| msg.get_text(STD_NAME)) {
+                parts.push(format!("name=\"{}\"", escape_q(&name)));
+            } else if cmd == STD_ADD {
+                return error_reply(msg, ERR_FAILED, "Missing queue type name");
+            }
+            if let Some(kind_code) = msg.get_u32(0x15) {
+                parts.push(format!("kind={}", code_to_queue_type_kind(kind_code)));
+            } else if cmd == STD_ADD {
+                parts.push("kind=pfifo".into());
+            }
+            if let Some(v) = msg.get_u32(0x65) {
+                parts.push(format!("bfifo-limit={v}"));
+            }
+            if let Some(v) = msg.get_u32(0xC9) {
+                parts.push(format!("pfifo-limit={v}"));
+            }
+            if let Some(v) = msg.get_u32(0x259) {
+                parts.push(format!("mq-pfifo-limit={v}"));
+            }
+            if let Some(v) = msg.get_u32(0x191) {
+                parts.push(format!("sfq-perturb={v}"));
+            }
+            if let Some(v) = msg.get_u32(0x192) {
+                parts.push(format!("sfq-allot={v}"));
+            }
+            if let Some(v) = msg.get_u32(0x1F5) {
+                parts.push(format!("pcq-rate={}", openros_qos::format_rate_bps(u64::from(v))));
+            }
+            if let Some(v) = msg.get_u32(0x1F6) {
+                parts.push(format!("pcq-limit={v}"));
+            }
+            if let Some(v) = msg.get_u32(0x1F8) {
+                parts.push(format!("pcq-total-limit={v}"));
+            }
+            if let Some(mask) = msg.get_u32(0x1F7) {
+                let mut cls = Vec::new();
+                if mask & 1 != 0 {
+                    cls.push("src-address");
                 }
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
+                if mask & 2 != 0 {
+                    cls.push("dst-address");
+                }
+                if mask & 4 != 0 {
+                    cls.push("src-port");
+                }
+                if mask & 8 != 0 {
+                    cls.push("dst-port");
+                }
+                parts.push(format!("pcq-classifier=\"{}\"", cls.join(",")));
+            }
+            if let Some(v) = msg.get_u32(0x321) {
+                parts.push(format!("fq-codel-limit={v}"));
+            }
+            if let Some(v) = msg.get_bool(0x324) {
+                parts.push(format!("fq-codel-ecn={}", if v { "yes" } else { "no" }));
+            }
+
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            if cmd == STD_ADD {
+                match guard.execute(
+                    &format!("/queue type add {}", parts.join(" ")),
+                    &session.username,
+                ) {
+                    Ok(out) => {
+                        let id = out
+                            .rows
+                            .first()
+                            .and_then(|r| r.get("ret"))
+                            .map(|s| stable_obj_id(s))
+                            .unwrap_or(1);
+                        let mut rep = base_reply(msg);
+                        rep.add_u32(STD_ID, id);
+                        rep
+                    }
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                }
+            } else {
+                let ids = msg.get_target_ids();
+                let rows = guard.backend().list_generic("queue/type");
+                for id in &ids {
+                    if let Some(row) = rows
+                        .iter()
+                        .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                        && let Some(sel) = row.get(".id")
+                        && !parts.is_empty()
+                        && let Err(e) = guard.execute(
+                            &format!("/queue type set {sel} {}", parts.join(" ")),
+                            &session.username,
+                        )
+                    {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+                let mut rep = base_reply(msg);
+                if let Some(&first) = ids.first() {
+                    rep.add_u32(STD_ID, first);
+                }
+                rep
             }
         }
         STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
-                return error_reply(msg, ERR_NO_ITEM, "Missing queue type id");
-            };
+            let ids = msg.get_target_ids();
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let rows = guard.backend().list_generic("queue/type");
-            let Some(row) = rows.iter().find(|r| {
-                r.get(".id")
-                    .map(|s| stable_obj_id(s) == id)
-                    .unwrap_or(false)
-            }) else {
-                return error_reply(msg, ERR_NO_ITEM, "Queue type not found");
-            };
-            let raw_id = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) = guard.execute(&format!("/queue type remove {raw_id}"), &session.username)
-            {
-                return error_reply(msg, ERR_FAILED, &e);
+            for id in &ids {
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                    && let Some(raw_id) = row.get(".id")
+                    && let Err(e) =
+                        guard.execute(&format!("/queue type remove {raw_id}"), &session.username)
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
             }
-            base_reply(msg)
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
         }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => base_reply(msg),
+    }
+}
+
+fn encode_queue_tree_obj(
+    idx: usize,
+    r: &std::collections::BTreeMap<String, String>,
+    all_rows: &[std::collections::BTreeMap<String, String>],
+    ifaces: &[openros_sys::InterfaceRecord],
+    qt_rows: &[std::collections::BTreeMap<String, String>],
+    tc_stats: &std::collections::BTreeMap<u16, openros_qos::TcClassStats>,
+) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    let name = r.get("name").map(String::as_str).unwrap_or("");
+    o.add_u32(STD_ID, id);
+    o.add_string(0x02, name);
+    o.add_string(STD_NAME, name);
+
+    let parent_str = r.get("parent").map(String::as_str).unwrap_or("global");
+    let parent_id = if parent_str == "global" || parent_str.is_empty() {
+        QUEUE_TREE_GLOBAL_PARENT
+    } else if let Some(pos) = ifaces.iter().position(|i| i.name == parent_str) {
+        (pos + 1) as u32
+    } else if let Some(p) = all_rows
+        .iter()
+        .find(|p| p.get("name").map(String::as_str) == Some(parent_str))
+        && let Some(pid) = p.get(".id")
+    {
+        stable_obj_id(pid)
+    } else {
+        QUEUE_TREE_GLOBAL_PARENT
+    };
+    o.add_u32(0x01, parent_id);
+
+    if let Some(pm) = r.get("packet-mark").or_else(|| r.get("packet-marks")) {
+        let marks: Vec<String> = pm
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !marks.is_empty() {
+            o.add_string_array(0x0C, marks);
+        }
+    }
+
+    let qt_name = r
+        .get("queue")
+        .map(String::as_str)
+        .unwrap_or("default-small");
+    o.add_u32(0x0A, resolve_qtype_id(qt_name, qt_rows));
+    o.add_u32(
+        0x36,
+        r.get("priority")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(8)
+            .clamp(1, 8),
+    );
+    let bs = r
+        .get("bucket-size")
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|f| (f * 1000.0).round().clamp(0.0, 10000.0) as u32)
+        .unwrap_or(100);
+    o.add_u32(0x37, bs);
+
+    let max_bps = r
+        .get("max-limit")
+        .and_then(|s| openros_qos::parse_rate_bps(s).ok())
+        .unwrap_or(0);
+    if max_bps > 0 {
+        o.add_u64(0xD8, max_bps);
+    }
+    if let Some(la) = r.get("limit-at")
+        && let Ok(bps) = openros_qos::parse_rate_bps(la)
+        && bps > 0
+    {
+        o.add_u64(0xD7, bps);
+    }
+    if let Some(bl) = r.get("burst-limit")
+        && let Ok(bps) = openros_qos::parse_rate_bps(bl)
+        && bps > 0
+    {
+        o.add_u64(0xD9, bps);
+    }
+    if let Some(bt) = r.get("burst-threshold")
+        && let Ok(bps) = openros_qos::parse_rate_bps(bt)
+        && bps > 0
+    {
+        o.add_u64(0xDA, bps);
+    }
+    if let Some(btm) = r
+        .get("burst-time")
+        .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+        && btm > 0
+    {
+        o.add_u32(0x43, btm);
+    }
+
+    let cid = openros_qos::tree_queue_class_id(idx);
+    let st = tc_stats.get(&cid).cloned().unwrap_or_default();
+    o.add_u64(0xC8, st.bytes);
+    o.add_u32(0xC9, st.packets.min(u32::MAX as u64) as u32);
+    o.add_u32(0xCA, st.dropped.min(u32::MAX as u64) as u32);
+    o.add_u32(0xCC, st.rate_bps.min(u32::MAX as u64) as u32);
+    o.add_u32(
+        0xBE,
+        if max_bps > 0 && st.rate_bps * 10 >= max_bps * 8 {
+            2
+        } else if st.rate_bps > 0 {
+            1
+        } else {
+            0
+        },
+    );
+
+    o.add_bool(
+        STD_DISABLED,
+        r.get("disabled").map(String::as_str) == Some("yes"),
+    );
+    if let Some(c) = r.get("comment")
+        && !c.is_empty()
+    {
+        o.add_string(STD_COMMENT, c);
+    }
+    o
+}
+
+pub(crate) fn handle_queue_tree<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let (rows, ifaces, qt_rows, is_mock) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let b = guard.backend();
+                (
+                    b.list_generic("queue/tree"),
+                    b.list_interfaces(),
+                    b.list_generic("queue/type"),
+                    b.backend_name() == "mock",
+                )
+            };
+            let tc_stats = if is_mock || rows.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                let names: Vec<String> = ifaces.iter().map(|i| i.name.clone()).collect();
+                openros_qos::read_tc_class_stats(&names)
+            };
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    encode_queue_tree_obj(idx, r, &rows, &ifaces, &qt_rows, &tc_stats)
+                })
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            let (rows, ifaces, qt_rows, is_mock) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let b = guard.backend();
+                (
+                    b.list_generic("queue/tree"),
+                    b.list_interfaces(),
+                    b.list_generic("queue/type"),
+                    b.backend_name() == "mock",
+                )
+            };
+            let tc_stats = if is_mock || rows.is_empty() {
+                std::collections::BTreeMap::new()
+            } else {
+                let names: Vec<String> = ifaces.iter().map(|i| i.name.clone()).collect();
+                openros_qos::read_tc_class_stats(&names)
+            };
+            if let Some((idx, r)) = rows.iter().enumerate().find(|(i, r)| {
+                let id = r.get(".id").map(|s| stable_obj_id(s)).unwrap_or((*i + 1) as u32);
+                ids.contains(&id)
+            }) {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(
+                    encode_queue_tree_obj(idx, r, &rows, &ifaces, &qt_rows, &tc_stats).fields,
+                );
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Queue tree entry not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        STD_ADD | STD_SET => {
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let ifaces = guard.backend().list_interfaces();
+            let qt_rows = guard.backend().list_generic("queue/type");
+            let existing_rows = guard.backend().list_generic("queue/tree");
+
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(n) = msg.get_text(0x02).or_else(|| msg.get_text(STD_NAME)) {
+                parts.push(format!("name=\"{}\"", escape_q(&n)));
+            } else if cmd == STD_ADD {
+                parts.push(format!("name=\"queue{}\"", existing_rows.len() + 1));
+            }
+            if let Some(pid) = msg.get_u32(0x01) {
+                let pname = if pid == QUEUE_TREE_GLOBAL_PARENT || pid == 0 {
+                    "global".to_string()
+                } else if let Some(iface) = ifaces.get((pid - 1) as usize) {
+                    iface.name.clone()
+                } else if let Some(p) = existing_rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(pid))
+                    && let Some(n) = p.get("name")
+                {
+                    n.clone()
+                } else {
+                    "global".to_string()
+                };
+                parts.push(format!("parent=\"{}\"", escape_q(&pname)));
+            } else if cmd == STD_ADD {
+                parts.push("parent=global".into());
+            }
+            if let Some(marks) = msg.get_str_array(0x0C) {
+                parts.push(format!("packet-mark=\"{}\"", escape_q(&marks.join(","))));
+            }
+            if let Some(qtid) = msg.get_u32(0x0A) {
+                let qname = resolve_qtype_name(qtid, &qt_rows);
+                parts.push(format!("queue=\"{}\"", escape_q(&qname)));
+            }
+            if let Some(p) = msg.get_u32(0x36) {
+                parts.push(format!("priority={}", p.clamp(1, 8)));
+            }
+            if let Some(bs) = msg.get_u32(0x37) {
+                parts.push(format!("bucket-size={:.3}", bs as f64 / 1000.0));
+            }
+            if let Some(v) = msg.get_u64(0xD7) {
+                parts.push(format!("limit-at={}", openros_qos::format_rate_bps(v)));
+            }
+            if let Some(v) = msg.get_u64(0xD8) {
+                parts.push(format!("max-limit={}", openros_qos::format_rate_bps(v)));
+            }
+            if let Some(v) = msg.get_u64(0xD9) {
+                parts.push(format!("burst-limit={}", openros_qos::format_rate_bps(v)));
+            }
+            if let Some(v) = msg.get_u64(0xDA) {
+                parts.push(format!("burst-threshold={}", openros_qos::format_rate_bps(v)));
+            }
+            if let Some(v) = msg.get_u32(0x43) {
+                parts.push(format!("burst-time={v}s"));
+            }
+            if let Some(v) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if v { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
+
+            if cmd == STD_ADD {
+                match guard.execute(
+                    &format!("/queue tree add {}", parts.join(" ")),
+                    &session.username,
+                ) {
+                    Ok(out) => {
+                        let id = out
+                            .rows
+                            .first()
+                            .and_then(|r| r.get("ret"))
+                            .map(|s| stable_obj_id(s))
+                            .unwrap_or(1);
+                        let mut rep = base_reply(msg);
+                        rep.add_u32(STD_ID, id);
+                        rep
+                    }
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                }
+            } else {
+                let ids = msg.get_target_ids();
+                for id in &ids {
+                    if let Some(row) = existing_rows
+                        .iter()
+                        .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                        && let Some(sel) = row.get(".id")
+                        && !parts.is_empty()
+                        && let Err(e) = guard.execute(
+                            &format!("/queue tree set {sel} {}", parts.join(" ")),
+                            &session.username,
+                        )
+                    {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+                let mut rep = base_reply(msg);
+                if let Some(&first) = ids.first() {
+                    rep.add_u32(STD_ID, first);
+                }
+                rep
+            }
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let rows = guard.backend().list_generic("queue/tree");
+            for id in &ids {
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                    && let Some(raw_id) = row.get(".id")
+                    && let Err(e) =
+                        guard.execute(&format!("/queue tree remove {raw_id}"), &session.username)
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        1 | 2 => base_reply(msg),
+        3 => {
+            let mut rep = base_reply(msg);
+            rep.add_u32(0x01, 0);
+            rep.add_u32(0x02, 0);
+            rep
+        }
         _ => base_reply(msg),
     }
 }

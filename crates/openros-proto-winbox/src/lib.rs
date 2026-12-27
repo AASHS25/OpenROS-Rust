@@ -212,9 +212,35 @@ struct IfaceRateSample {
     tx_pps: u32,
 }
 
+struct UploadTransfer {
+    file: std::fs::File,
+    part_path: std::path::PathBuf,
+    final_path: std::path::PathBuf,
+    file_name: String,
+    expected_size: u64,
+    bytes_written: u64,
+}
+
+impl UploadTransfer {
+    fn finalize(mut self) -> io::Result<(String, u64)> {
+        use std::io::Write;
+        self.file.flush()?;
+        let _ = self.file.sync_all();
+        drop(self.file);
+        std::fs::rename(&self.part_path, &self.final_path)?;
+        Ok((self.file_name, self.bytes_written))
+    }
+
+    fn abort(self) {
+        drop(self.file);
+        let _ = std::fs::remove_file(&self.part_path);
+    }
+}
+
 pub(crate) struct SessionState {
     pub(crate) username: String,
     downloads: BTreeMap<u32, (Vec<u8>, usize)>,
+    uploads: BTreeMap<u32, UploadTransfer>,
     next_download: u32,
     terminals: BTreeMap<u32, TerminalChannel>,
     next_terminal: u32,
@@ -226,6 +252,8 @@ pub(crate) struct SessionState {
     iface_counter_offsets: BTreeMap<String, [u64; 8]>,
     /// Per-interface Auto-Negotiation toggle (defaults to `true` for Ethernet).
     iface_autoneg: BTreeMap<String, bool>,
+    /// Per-interface selected Queue Type ID (for WinBox 4 `Queues -> Interface Queues` [20, 0]).
+    iface_queue_types: BTreeMap<String, u32>,
     /// Per-firewall-rule baseline `(packets, bytes)` set by `Reset Counters` (`cmd=2`) / `Reset All` (`cmd=1`).
     pub(crate) fw_counter_offsets: BTreeMap<String, (u64, u64)>,
     /// Live background tool tasks (`Tools -> Ping` [22], `Tools -> Traceroute` [26]).
@@ -240,6 +268,7 @@ impl SessionState {
         Self {
             username,
             downloads: BTreeMap::new(),
+            uploads: BTreeMap::new(),
             next_download: 1,
             terminals: BTreeMap::new(),
             next_terminal: 1,
@@ -247,6 +276,7 @@ impl SessionState {
             iface_prev_stats: BTreeMap::new(),
             iface_counter_offsets: BTreeMap::new(),
             iface_autoneg: BTreeMap::new(),
+            iface_queue_types: BTreeMap::new(),
             fw_counter_offsets: BTreeMap::new(),
             live_tasks: BTreeMap::new(),
             torch_tasks: BTreeMap::new(),
@@ -361,23 +391,28 @@ async fn handle_client<B: SystemBackend>(
 
                 let cmd = msg.get_u32(SYS_CMD).unwrap_or(0);
                 let to = msg.get_u32_array(SYS_TO).unwrap_or(&[]).to_vec();
+                let had_uploads = !session.uploads.is_empty();
                 let mut replies = dispatch_message(&mut session, &msg, &engine);
-                let is_mutation = matches!(
-                    cmd,
-                    STD_ADD
-                        | STD_SET
-                        | STD_REMOVE
-                        | STD_MOVE
-                        | STD_SETUP
-                        | STD_ITEM_SET
-                        | 1
-                        | 2
-                        | 3
-                        | 4
-                        | 5
-                        | 9
-                        | 10
-                ) || (to == [76] && cmd == MEPTY_DATA)
+                let upload_finished = to == [2, 2] && had_uploads && session.uploads.is_empty();
+                let is_mutation = (to != [2, 2]
+                    && matches!(
+                        cmd,
+                        STD_ADD
+                            | STD_SET
+                            | STD_REMOVE
+                            | STD_MOVE
+                            | STD_SETUP
+                            | STD_ITEM_SET
+                            | 1
+                            | 2
+                            | 3
+                            | 4
+                            | 5
+                            | 9
+                            | 10
+                    ))
+                    || upload_finished
+                    || (to == [76] && cmd == MEPTY_DATA)
                     || (to == [17] && (0x80001..=0x80005).contains(&cmd));
                 if is_mutation {
                     replies.extend(collect_subscription_events(&mut session, &engine));
@@ -410,6 +445,9 @@ async fn handle_client<B: SystemBackend>(
     }
     for task in session.live_tasks.values() {
         task.stop();
+    }
+    for up in session.uploads.into_values() {
+        up.abort();
     }
     Ok(())
 }
@@ -617,6 +655,17 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         if to == [23, 1] {
             cmds.push((2, false)); // Check Status
             cmds.push((3, true)); // Make Static
+        }
+        if to == [20, 9] {
+            cmds.push((STD_MOVE, true)); // Simple Queues reorder
+            cmds.push((1, true)); // Reset All Counters
+            cmds.push((2, true)); // Reset Counters
+            cmds.push((3, false)); // Statusbar
+        }
+        if to == [20, 12] {
+            cmds.push((1, true)); // Reset All Counters
+            cmds.push((2, true)); // Reset Counters
+            cmds.push((3, false)); // Statusbar
         }
         if to == [43, 3] {
             cmds.push((1, true)); // Reset Alert
@@ -909,9 +958,10 @@ fn dispatch_message<B: SystemBackend>(
         ([20, 0], _) => vec![handle_interfaces(session, msg, cmd, engine)],
         // WireGuard Peers ([20, 110])
         ([20, 110], _) => vec![windows::handle_wireguard_peers(session, msg, cmd, engine)],
-        // Simple Queues ([20, 9]) & Queue Types ([20, 10])
+        // Simple Queues ([20, 9]), Queue Types ([20, 10]), & Queue Tree ([20, 12])
         ([20, 9], _) => vec![windows::handle_simple_queues(session, msg, cmd, engine)],
         ([20, 10], _) => vec![windows::handle_queue_types(session, msg, cmd, engine)],
+        ([20, 12], _) => vec![windows::handle_queue_tree(session, msg, cmd, engine)],
         // NTP Client ([47, 1]) & NTP Servers ([47, 2])
         ([47, 1], _) => vec![windows::handle_ntp_client(session, msg, cmd, engine)],
         ([47, 2], _) => vec![windows::handle_ntp_servers(session, msg, cmd, engine)],
@@ -2052,6 +2102,19 @@ fn handle_interfaces<B: SystemBackend>(
                 o.add_u32(0x10069, iface.mtu);
                 o.add_u32(0x10065, iface.mtu);
                 o.add_u32(0x10066, 1); // VRF = main (id=1)
+                let def_qt = if iface.kind == "ether" {
+                    0xFFFF_FFFC // ethernet-default
+                } else {
+                    0xFFFF_FFF6 // only-hardware-queue
+                };
+                let active_qt = session
+                    .iface_queue_types
+                    .get(&iface.name)
+                    .copied()
+                    .unwrap_or(def_qt);
+                o.add_u32(0x1000C, active_qt); // Interface Queue Type
+                o.add_u32(0x1003A, active_qt); // Active Queue Type
+                o.add_u32(0x1002F, def_qt); // Default Queue Type
                 if iface.kind != "wireguard" {
                     o.add_u32(0x03EA, 1); // ARP = enabled (WireGuard uses s3ea for Public Key)
                 }
@@ -2365,6 +2428,9 @@ fn handle_interfaces<B: SystemBackend>(
                     continue;
                 };
                 let name = iface.name.clone();
+                if let Some(qt_id) = msg.get_u32(0x1000C) {
+                    session.iface_queue_types.insert(name.clone(), qt_id);
+                }
                 if iface.kind == "bridge" {
                     let mut parts = Vec::new();
                     if let Some(new_name) = msg
@@ -3475,7 +3541,129 @@ fn handle_gui_transfer<B: SystemBackend>(
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
+    use std::io::Write;
     match cmd {
+        // Upload: Open destination file in /rw/files
+        1 => {
+            let raw_path = msg.get_text(0x01).or_else(|| {
+                msg.fields.iter().find_map(|(_, v)| match v {
+                    crate::m2::M2Value::Str(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                })
+            });
+            let Some(raw_path) = raw_path else {
+                return error_reply(msg, ERR_FAILED, "missing upload filename");
+            };
+            let clean_path = raw_path.replace('\\', "/");
+            let Some(fname_os) = std::path::Path::new(clean_path.trim_start_matches('/')).file_name()
+            else {
+                return error_reply(msg, ERR_FAILED, "invalid upload filename");
+            };
+            let fname = fname_os.to_string_lossy().to_string();
+            if fname.is_empty() || fname == "." || fname == ".." {
+                return error_reply(msg, ERR_FAILED, "invalid upload filename");
+            }
+            if session.uploads.len() >= 16 {
+                return error_reply(msg, ERR_FAILED, "too many open uploads");
+            }
+            let dir = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                guard.files_dir().to_path_buf()
+            };
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return error_reply(msg, ERR_FAILED, &format!("cannot create files dir: {e}"));
+            }
+            let final_path = dir.join(&fname);
+            let part_path = dir.join(format!(".{fname}.upload.part"));
+            let file = match std::fs::File::create(&part_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    return error_reply(
+                        msg,
+                        ERR_FAILED,
+                        &format!("cannot open destination file: {e}"),
+                    );
+                }
+            };
+            let expected_size = msg.get_u64(0x02).unwrap_or(0);
+            let handle = session.next_download;
+            session.next_download = session.next_download.wrapping_add(1).max(1);
+            session.uploads.insert(
+                handle,
+                UploadTransfer {
+                    file,
+                    part_path,
+                    final_path,
+                    file_name: fname,
+                    expected_size,
+                    bytes_written: 0,
+                },
+            );
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, handle);
+            rep
+        }
+        // Upload: Write chunk bytes directly to disk
+        2 => {
+            let handle = msg.get_u32(STD_ID).or_else(|| {
+                if session.uploads.len() == 1 {
+                    session.uploads.keys().next().copied()
+                } else {
+                    None
+                }
+            });
+            let Some(handle) = handle else {
+                return error_reply(msg, ERR_NO_ITEM, "unknown upload session id");
+            };
+            let chunk: &[u8] = msg
+                .get_raw(0x03)
+                .or_else(|| {
+                    msg.fields.iter().find_map(|(_, v)| match v {
+                        crate::m2::M2Value::Raw(b) => Some(b.as_slice()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(&[]);
+            let eof_flag = msg.get_bool(0x04) == Some(true);
+            let should_finalize = {
+                let Some(up) = session.uploads.get_mut(&handle) else {
+                    return error_reply(msg, ERR_NO_ITEM, "unknown upload session id");
+                };
+                if !chunk.is_empty() {
+                    if let Err(e) = up.file.write_all(chunk) {
+                        let failed = session.uploads.remove(&handle);
+                        if let Some(u) = failed {
+                            u.abort();
+                        }
+                        return error_reply(msg, ERR_FAILED, &format!("write failed: {e}"));
+                    }
+                    up.bytes_written = up.bytes_written.saturating_add(chunk.len() as u64);
+                }
+                eof_flag || (up.expected_size > 0 && up.bytes_written >= up.expected_size)
+            };
+            if should_finalize
+                && let Some(up) = session.uploads.remove(&handle)
+            {
+                match up.finalize() {
+                    Ok((fname, sz)) => {
+                        if let Ok(mut g) = engine.lock() {
+                            g.record_log(
+                                "winbox,info",
+                                format!(
+                                    "{} uploaded file '{}' ({} bytes)",
+                                    session.username, fname, sz
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        return error_reply(msg, ERR_FAILED, &format!("finalize upload failed: {e}"));
+                    }
+                }
+            }
+            base_reply(msg)
+        }
+        // Download: Open GUI asset (cmd=7) or user file from /rw/files (cmd=3)
         7 | 3 => {
             let Some(raw_path) = msg.get_text(0x01) else {
                 return error_reply(msg, ERR_FAILED, "cannot open source file");
@@ -3513,6 +3701,7 @@ fn handle_gui_transfer<B: SystemBackend>(
             rep.add_u32(0x02, len);
             rep
         }
+        // Download: Read next chunk
         4 => {
             let Some(handle) = msg.get_u32(STD_ID) else {
                 return error_reply(msg, ERR_NO_ITEM, "unknown session id");
@@ -3533,9 +3722,48 @@ fn handle_gui_transfer<B: SystemBackend>(
             rep.add_raw(0x03, chunk);
             rep
         }
-        5 => {
-            if let Some(handle) = msg.get_u32(STD_ID) {
-                session.downloads.remove(&handle);
+        // Close / Finish transfer (download or upload)
+        5 | 6 => {
+            let handle = msg.get_u32(STD_ID).or_else(|| {
+                if session.uploads.len() == 1 {
+                    session.uploads.keys().next().copied()
+                } else {
+                    None
+                }
+            });
+            if let Some(h) = handle {
+                session.downloads.remove(&h);
+                if let Some(up) = session.uploads.remove(&h) {
+                    let complete =
+                        up.expected_size == 0 || up.bytes_written >= up.expected_size;
+                    if cmd == 5 && complete && up.bytes_written > 0 {
+                        if let Ok((fname, sz)) = up.finalize()
+                            && let Ok(mut g) = engine.lock()
+                        {
+                            g.record_log(
+                                "winbox,info",
+                                format!(
+                                    "{} uploaded file '{}' ({} bytes)",
+                                    session.username, fname, sz
+                                ),
+                            );
+                        }
+                    } else if cmd == 6 && complete && up.bytes_written > 0 {
+                        if let Ok((fname, sz)) = up.finalize()
+                            && let Ok(mut g) = engine.lock()
+                        {
+                            g.record_log(
+                                "winbox,info",
+                                format!(
+                                    "{} uploaded file '{}' ({} bytes)",
+                                    session.username, fname, sz
+                                ),
+                            );
+                        }
+                    } else {
+                        up.abort();
+                    }
+                }
             }
             base_reply(msg)
         }
@@ -5418,5 +5646,176 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn winbox_file_upload_and_files_list_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "openros-wb-upload-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut eng = Engine::new(openros_sys::MockBackend::new());
+        eng.set_files_dir(tmp_dir.clone());
+        let engine = Arc::new(Mutex::new(eng));
+        let mut session = SessionState::new("admin".into());
+
+        // Build a minimal valid tar .orospkg payload
+        let manifest = b"KIND=extra\nNAME=iot\nVERSION=0.3.1\nDESCRIPTION=MQTT\n";
+        let mut payload = vec![0u8; 512 + 512 + 1024];
+        payload[..12].copy_from_slice(b"manifest.env");
+        let oct = format!("{:011o}\0", manifest.len());
+        payload[124..136].copy_from_slice(oct.as_bytes());
+        payload[512..512 + manifest.len()].copy_from_slice(manifest);
+
+        // 1. Open upload ([2, 2] cmd=1)
+        let mut open_req = M2Message::new();
+        open_req.add_u32_array(SYS_TO, vec![2, 2]);
+        open_req.add_u32(SYS_CMD, 1);
+        open_req.add_string(0x01, "iot-0.3.1-x86_64.orospkg");
+        open_req.add_u64(0x02, payload.len() as u64);
+        let open_rep = dispatch_message(&mut session, &open_req, &engine);
+        assert!(open_rep[0].get_u32(SYS_ERRNO).is_none());
+        let handle = open_rep[0].get_u32(STD_ID).expect("upload handle missing");
+
+        // 2. Write two chunks ([2, 2] cmd=2)
+        for chunk in payload.chunks(1024) {
+            let mut wr = M2Message::new();
+            wr.add_u32_array(SYS_TO, vec![2, 2]);
+            wr.add_u32(SYS_CMD, 2);
+            wr.add_u32(STD_ID, handle);
+            wr.add_raw(0x03, chunk.to_vec());
+            let wr_rep = dispatch_message(&mut session, &wr, &engine);
+            assert!(wr_rep[0].get_u32(SYS_ERRNO).is_none());
+        }
+
+        // 3. Close ([2, 2] cmd=5)
+        let mut close_req = M2Message::new();
+        close_req.add_u32_array(SYS_TO, vec![2, 2]);
+        close_req.add_u32(SYS_CMD, 5);
+        close_req.add_u32(STD_ID, handle);
+        let close_rep = dispatch_message(&mut session, &close_req, &engine);
+        assert!(close_rep[0].get_u32(SYS_ERRNO).is_none());
+
+        // 4. Verify file exists on disk and appears in [72] & [72, 5] with exact schema fields
+        let saved = tmp_dir.join("iot-0.3.1-x86_64.orospkg");
+        assert_eq!(std::fs::read(&saved).unwrap(), payload);
+
+        let mut list_req = M2Message::new();
+        list_req.add_u32_array(SYS_TO, vec![72, 5]);
+        list_req.add_u32(SYS_CMD, STD_LIST);
+        let list_rep = dispatch_message(&mut session, &list_req, &engine);
+        let objs = list_rep[0].get_msg_array(STD_OBJECTS).unwrap_or(&[]);
+        assert_eq!(objs.len(), 1);
+        assert_eq!(
+            objs[0].get_text(0x01).as_deref(),
+            Some("iot-0.3.1-x86_64.orospkg")
+        );
+        assert_eq!(objs[0].get_text(0x07).as_deref(), Some("package"));
+        assert_eq!(objs[0].get_u64(0x0E), Some(payload.len() as u64));
+
+        // 5. Also verify System -> Packages ([24, 23]) immediately sees staged 'iot' package
+        let mut pkg_req = M2Message::new();
+        pkg_req.add_u32_array(SYS_TO, vec![24, 23]);
+        pkg_req.add_u32(SYS_CMD, STD_LIST);
+        let pkg_rep = dispatch_message(&mut session, &pkg_req, &engine);
+        let pkg_objs = pkg_rep[0].get_msg_array(STD_OBJECTS).unwrap_or(&[]);
+        assert!(
+            pkg_objs
+                .iter()
+                .any(|o| o.get_text(0x01).as_deref() == Some("iot")
+                    && o.get_bool(0x0B) == Some(false)
+                    && o.get_u32(0x07) == Some(4))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn winbox_queue_types_simple_queues_and_queue_tree() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Built-in Queue Types ([20, 10]) must be pre-populated with default-small = 0xFFFF_FFFE
+        let mut qt_list = M2Message::new();
+        qt_list.add_u32_array(SYS_TO, vec![20, 10]);
+        qt_list.add_u32(SYS_CMD, STD_LIST);
+        let qt_rep = dispatch_message(&mut session, &qt_list, &engine);
+        let qts = qt_rep[0].get_msg_array(STD_OBJECTS).unwrap_or(&[]);
+        assert!(qts.len() >= 10, "expected built-in RouterOS queue types");
+        assert!(
+            qts.iter()
+                .any(|q| q.get_u32(STD_ID) == Some(0xFFFF_FFFE)
+                    && q.get_text(0x16).as_deref() == Some("default-small")
+                    && q.get_u32(0x15) == Some(2)),
+            "default-small must have STD_ID=0xFFFF_FFFE and kind=2 (pfifo)"
+        );
+
+        // 2. Add custom CAKE queue type (kind=10)
+        let mut qt_add = M2Message::new();
+        qt_add.add_u32_array(SYS_TO, vec![20, 10]);
+        qt_add.add_u32(SYS_CMD, STD_ADD);
+        qt_add.add_string(0x16, "my-cake");
+        qt_add.add_u32(0x15, 10);
+        let qt_add_rep = dispatch_message(&mut session, &qt_add, &engine);
+        assert!(qt_add_rep[0].get_u32(SYS_ERRNO).is_none());
+        let cake_id = qt_add_rep[0].get_u32(STD_ID).unwrap();
+
+        // 3. Add Simple Queue ([20, 9]) with IPv4 Target 192.168.200.5/32 & Max Limit 2M/5M
+        let mut tgt = M2Message::new();
+        tgt.add_u32(0x01, ipv4_to_le_u32(Ipv4Addr::new(192, 168, 200, 5)));
+        tgt.add_u32(0x02, prefix_to_mask_le(32));
+        let mut sq_add = M2Message::new();
+        sq_add.add_u32_array(SYS_TO, vec![20, 9]);
+        sq_add.add_u32(SYS_CMD, STD_ADD);
+        sq_add.add_string(0x02, "client-5");
+        sq_add.add_msg_array(0x72, vec![tgt]);
+        sq_add.add_u64(0xD8, 2_000_000);
+        sq_add.add_u64(0x13C, 5_000_000);
+        sq_add.add_u32(0x0A, cake_id);
+        sq_add.add_u32(0x4B, cake_id);
+        let sq_rep = dispatch_message(&mut session, &sq_add, &engine);
+        assert!(
+            sq_rep[0].get_u32(SYS_ERRNO).is_none(),
+            "Simple Queue add failed: {:?}",
+            sq_rep[0].get_text(SYS_ERRSTR)
+        );
+        let sq_id = sq_rep[0].get_u32(STD_ID).unwrap();
+
+        // Verify Simple Queue list roundtrip
+        let mut sq_list = M2Message::new();
+        sq_list.add_u32_array(SYS_TO, vec![20, 9]);
+        sq_list.add_u32(SYS_CMD, STD_LIST);
+        let sq_list_rep = dispatch_message(&mut session, &sq_list, &engine);
+        let sqs = sq_list_rep[0].get_msg_array(STD_OBJECTS).unwrap_or(&[]);
+        assert_eq!(sqs.len(), 1);
+        assert_eq!(sqs[0].get_u32(STD_ID), Some(sq_id));
+        assert_eq!(sqs[0].get_u64(0xD8), Some(2_000_000));
+        assert_eq!(sqs[0].get_u64(0x13C), Some(5_000_000));
+        assert_eq!(sqs[0].get_u32(0x0A), Some(cake_id));
+
+        // 4. Add Queue Tree ([20, 12]) under global (16777204) with default-small (0xFFFF_FFFE)
+        let mut tree_add = M2Message::new();
+        tree_add.add_u32_array(SYS_TO, vec![20, 12]);
+        tree_add.add_u32(SYS_CMD, STD_ADD);
+        tree_add.add_string(0x02, "wan-download");
+        tree_add.add_u32(0x01, 16_777_204);
+        tree_add.add_u32(0x0A, 0xFFFF_FFFE);
+        tree_add.add_u64(0xD8, 50_000_000);
+        let tree_rep = dispatch_message(&mut session, &tree_add, &engine);
+        assert!(
+            tree_rep[0].get_u32(SYS_ERRNO).is_none(),
+            "Queue Tree add failed: {:?}",
+            tree_rep[0].get_text(SYS_ERRSTR)
+        );
+        let mut tree_list = M2Message::new();
+        tree_list.add_u32_array(SYS_TO, vec![20, 12]);
+        tree_list.add_u32(SYS_CMD, STD_LIST);
+        let tree_list_rep = dispatch_message(&mut session, &tree_list, &engine);
+        let trees = tree_list_rep[0].get_msg_array(STD_OBJECTS).unwrap_or(&[]);
+        assert_eq!(trees.len(), 1);
+        assert_eq!(trees[0].get_u32(0x01), Some(16_777_204));
+        assert_eq!(trees[0].get_u32(0x0A), Some(0xFFFF_FFFE));
+        assert_eq!(trees[0].get_u64(0xD8), Some(50_000_000));
     }
 }

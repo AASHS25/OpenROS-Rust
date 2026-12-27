@@ -2068,9 +2068,100 @@ pub fn default_sstp_server() -> Vec<BTreeMap<String, String>> {
     vec![r]
 }
 
+fn default_queue_types() -> Vec<BTreeMap<String, String>> {
+    let mk = |id: &str, name: &str, kind: &str, extra: &[(&str, &str)]| {
+        let mut r = BTreeMap::new();
+        r.insert(".id".into(), id.into());
+        r.insert("name".into(), name.into());
+        r.insert("kind".into(), kind.into());
+        r.insert("default".into(), "yes".into());
+        for (k, v) in extra {
+            r.insert((*k).into(), (*v).into());
+        }
+        r
+    };
+    vec![
+        mk("*FFFFFFFD", "default", "pfifo", &[("pfifo-limit", "50")]),
+        mk("*FFFFFFFC", "ethernet-default", "pfifo", &[("pfifo-limit", "50")]),
+        mk(
+            "*FFFFFFFB",
+            "wireless-default",
+            "sfq",
+            &[("sfq-perturb", "5"), ("sfq-allot", "1514")],
+        ),
+        mk("*FFFFFFFA", "synchronous-default", "red", &[]),
+        mk(
+            "*FFFFFFF9",
+            "hotspot-default",
+            "sfq",
+            &[("sfq-perturb", "5"), ("sfq-allot", "1514")],
+        ),
+        mk(
+            "*FFFFFFF8",
+            "pcq-upload-default",
+            "pcq",
+            &[
+                ("pcq-classifier", "src-address"),
+                ("pcq-limit", "50"),
+                ("pcq-total-limit", "2000"),
+            ],
+        ),
+        mk(
+            "*FFFFFFF7",
+            "pcq-download-default",
+            "pcq",
+            &[
+                ("pcq-classifier", "dst-address"),
+                ("pcq-limit", "50"),
+                ("pcq-total-limit", "2000"),
+            ],
+        ),
+        mk("*FFFFFFF6", "only-hardware-queue", "none", &[]),
+        mk(
+            "*FFFFFFF5",
+            "multi-queue-ethernet-default",
+            "mq-pfifo",
+            &[("mq-pfifo-limit", "50")],
+        ),
+        // *FFFFFFFE == 4294967294: WinBox 4 default Queue Type ID for Simple Queue & Queue Tree
+        mk("*FFFFFFFE", "default-small", "pfifo", &[("pfifo-limit", "10")]),
+        mk(
+            "*FFFFFFF4",
+            "fq-codel-default",
+            "fq-codel",
+            &[
+                ("fq-codel-limit", "10240"),
+                ("fq-codel-quantum", "1514"),
+                ("fq-codel-ecn", "yes"),
+            ],
+        ),
+        mk(
+            "*FFFFFFF3",
+            "cake-default",
+            "cake",
+            &[
+                ("cake-diffserv", "diffserv3"),
+                ("cake-flowmode", "triple-isolate"),
+            ],
+        ),
+    ]
+}
+
 fn ensure_builtin_ppp_and_vpn_tables(
     generic_tables: &mut BTreeMap<String, Vec<BTreeMap<String, String>>>,
 ) {
+    let qtypes = generic_tables
+        .entry("queue/type".to_string())
+        .or_default();
+    for builtin in default_queue_types() {
+        let bname = builtin.get("name").cloned().unwrap_or_default();
+        if !qtypes
+            .iter()
+            .any(|r| r.get("name").map(String::as_str) == Some(bname.as_str()))
+        {
+            qtypes.push(builtin);
+        }
+    }
     let profiles = generic_tables
         .entry("ppp/profile".to_string())
         .or_default();
@@ -3935,6 +4026,9 @@ impl SystemBackend for MockBackend {
         )?;
         if table == "ppp/profile" && rows[idx].get("default").map(String::as_str) == Some("yes") {
             return Err("cannot remove default PPP profile".into());
+        }
+        if table == "queue/type" && rows[idx].get("default").map(String::as_str) == Some("yes") {
+            return Err("cannot remove default queue type".into());
         }
         rows.remove(idx);
         Ok(())
