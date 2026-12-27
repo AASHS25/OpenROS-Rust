@@ -258,8 +258,12 @@ pub(crate) struct SessionState {
     pub(crate) fw_counter_offsets: BTreeMap<String, (u64, u64)>,
     /// Live background tool tasks (`Tools -> Ping` [22], `Tools -> Traceroute` [26]).
     pub(crate) live_tasks: BTreeMap<u32, windows::LiveTask>,
+    /// Live background Speed Test tasks (`Tools -> Speed Test` [29, 2]).
+    pub(crate) speed_tests: BTreeMap<u32, windows::SpeedTestTask>,
     /// Live packet-capture Torch sessions (`Tools -> Torch` [45, 5]).
     pub(crate) torch_tasks: BTreeMap<u32, openros_daemons::torch::LiveTorchHandle>,
+    /// Traffic Generator running flag (`Tools -> Traffic Generator` [119, 1]).
+    pub(crate) traffic_gen_running: bool,
     pub(crate) next_task: u32,
 }
 
@@ -279,7 +283,9 @@ impl SessionState {
             iface_queue_types: BTreeMap::new(),
             fw_counter_offsets: BTreeMap::new(),
             live_tasks: BTreeMap::new(),
+            speed_tests: BTreeMap::new(),
             torch_tasks: BTreeMap::new(),
+            traffic_gen_running: false,
             next_task: 1,
         }
     }
@@ -446,6 +452,9 @@ async fn handle_client<B: SystemBackend>(
     for task in session.live_tasks.values() {
         task.stop();
     }
+    for st in session.speed_tests.values() {
+        st.stop();
+    }
     for up in session.uploads.into_values() {
         up.abort();
     }
@@ -571,6 +580,12 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [27, 61]
             | [27, 104]
             | [23, 5]
+            | [28, 0]
+            | [29, 1]
+            | [40]
+            | [45, 1]
+            | [97, 1]
+            | [119, 1]
     );
     let is_firewall_table = matches!(
         to,
@@ -595,6 +610,11 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
     } else if is_torch {
         cmds.push((1, false)); // Torch Start (startcmd=1)
         cmds.push((2, false)); // Torch Stop/Cancel (cancelcmd=2)
+    } else if to == [29, 2] {
+        // Speed Test (startcmd=2, pollcmd=1, cancelcmd=3)
+        cmds.push((1, false));
+        cmds.push((2, false));
+        cmds.push((3, false));
     } else if is_singleton {
         cmds.push((STD_ITEM_GET, false));
         cmds.push((STD_ITEM_SET, true));
@@ -604,6 +624,16 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             cmds.push((3, true)); // Download&Install
             cmds.push((4, false)); // Check For Updates
             cmds.push((5, true)); // Apply Changes
+        }
+        if to == [40] {
+            cmds.push((123, true)); // Send Email
+        }
+        if to == [119, 1] {
+            cmds.push((1, true)); // Traffic Gen Start
+            cmds.push((2, true)); // Traffic Gen Stop
+            cmds.push((6, true)); // Inject Pcap Start
+            cmds.push((7, true)); // Inject Pcap Cancel
+            cmds.push((8, false)); // Inject Pcap Poll
         }
     } else if to == [24, 23] {
         // System -> Packages (ro: 1 map with schedule actions + Check Installation)
@@ -854,9 +884,20 @@ fn dispatch_message<B: SystemBackend>(
         ([19, 13], _) => vec![base_reply(msg)],
         // Tools -> Netwatch ([51, 1])
         ([51, 1], _) => vec![windows::handle_netwatch(session, msg, cmd, engine)],
-        // Tools -> Ping ([22]) & Traceroute ([26])
+        // Tools -> Ping ([22]), Traceroute ([26]), Speed Test ([29, 2]), BTest Server ([29, 1])
         ([22], _) => vec![windows::handle_ping_tool(session, msg, cmd)],
         ([26], _) => vec![windows::handle_traceroute_tool(session, msg, cmd)],
+        ([29, 2], _) => vec![windows::handle_speed_test(session, msg, cmd)],
+        ([29, 1], _) => vec![windows::handle_btest_server(msg, cmd, engine)],
+        // Tools -> Traffic Monitor ([20, 49]), Traffic Generator ([119, 1]), Email ([40]), Packet Sniffer ([45, 1])
+        ([20, 49], _) => vec![windows::handle_traffic_monitor(msg, cmd, engine)],
+        ([119, 1], _) => vec![windows::handle_traffic_generator(session, msg, cmd, engine)],
+        ([40], _) => vec![windows::handle_email(session, msg, cmd, engine)],
+        ([45, 1], _) => vec![windows::handle_packet_sniffer_settings(msg, cmd, engine)],
+        // IP -> Traffic Flow Settings ([97, 1]) & Targets ([97, 2]), IP -> UPnP ([28, 0])
+        ([97, 1], _) => vec![windows::handle_traffic_flow_settings(msg, cmd, engine)],
+        ([97, 2], _) => vec![windows::handle_traffic_flow_targets(msg, cmd, engine)],
+        ([28, 0], _) => vec![windows::handle_upnp_settings(msg, cmd, engine)],
         // Quick Set modes
         ([120], 5) => {
             let mut rep = base_reply(msg);
@@ -5817,5 +5858,100 @@ mod tests {
         assert_eq!(trees[0].get_u32(0x01), Some(16_777_204));
         assert_eq!(trees[0].get_u32(0x0A), Some(0xFFFF_FFFE));
         assert_eq!(trees[0].get_u64(0xD8), Some(50_000_000));
+    }
+
+    #[test]
+    fn winbox_tools_traffic_monitor_gen_email_speedtest_and_traffic_flow() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Traffic Monitor ([20, 49]) CRUD
+        let mut tm_add = M2Message::new();
+        tm_add.add_u32_array(SYS_TO, vec![20, 49]);
+        tm_add.add_u32(SYS_CMD, STD_ADD);
+        tm_add.add_string(STD_NAME, "tmon1");
+        tm_add.add_u32(0x07, 1); // ether1
+        tm_add.add_u32(0x0C, 1); // transmitted
+        tm_add.add_u32(0x0B, 1); // above
+        tm_add.add_u32(0x0A, 10_000_000);
+        let tm_rep = dispatch_message(&mut session, &tm_add, &engine);
+        assert!(tm_rep[0].get_u32(SYS_ERRNO).is_none());
+        let mut tm_list = M2Message::new();
+        tm_list.add_u32_array(SYS_TO, vec![20, 49]);
+        tm_list.add_u32(SYS_CMD, STD_LIST);
+        let tm_list_rep = dispatch_message(&mut session, &tm_list, &engine);
+        let tms = tm_list_rep[0].get_msg_array(STD_OBJECTS).unwrap_or(&[]);
+        assert_eq!(tms.len(), 1);
+        assert_eq!(tms[0].get_text(STD_NAME).as_deref(), Some("tmon1"));
+
+        // 2. Traffic Generator ([119, 1]) settings + Start/Stop
+        let mut tg_set = M2Message::new();
+        tg_set.add_u32_array(SYS_TO, vec![119, 1]);
+        tg_set.add_u32(SYS_CMD, STD_ITEM_SET);
+        tg_set.add_u32(0x05, 7);
+        assert!(dispatch_message(&mut session, &tg_set, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let mut tg_start = M2Message::new();
+        tg_start.add_u32_array(SYS_TO, vec![119, 1]);
+        tg_start.add_u32(SYS_CMD, 1);
+        assert_eq!(dispatch_message(&mut session, &tg_start, &engine)[0].get_bool(0x01), Some(true));
+        let mut tg_get = M2Message::new();
+        tg_get.add_u32_array(SYS_TO, vec![119, 1]);
+        tg_get.add_u32(SYS_CMD, STD_ITEM_GET);
+        let tg_get_rep = dispatch_message(&mut session, &tg_get, &engine);
+        assert_eq!(tg_get_rep[0].get_u32(0x05), Some(7));
+        assert_eq!(tg_get_rep[0].get_bool(0x01), Some(true));
+
+        // 3. Email Settings ([40]) SET + GET
+        let mut em_set = M2Message::new();
+        em_set.add_u32_array(SYS_TO, vec![40]);
+        em_set.add_u32(SYS_CMD, STD_ITEM_SET);
+        em_set.add_u32(0x01, ipv4_to_le_u32(Ipv4Addr::new(103, 142, 214, 75)));
+        em_set.add_u32(0x07, 587);
+        em_set.add_u32(0x0D, 2); // start tls
+        em_set.add_string(0x03, "dionipe@openros.id");
+        assert!(dispatch_message(&mut session, &em_set, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let mut em_get = M2Message::new();
+        em_get.add_u32_array(SYS_TO, vec![40]);
+        em_get.add_u32(SYS_CMD, STD_ITEM_GET);
+        let em_rep = dispatch_message(&mut session, &em_get, &engine);
+        assert_eq!(em_rep[0].get_u32(0x07), Some(587));
+        assert_eq!(em_rep[0].get_u32(0x0D), Some(2));
+        assert_eq!(em_rep[0].get_text(0x03).as_deref(), Some("dionipe@openros.id"));
+
+        // 4. Traffic Flow Settings ([97, 1]) & Targets ([97, 2])
+        let mut tf_set = M2Message::new();
+        tf_set.add_u32_array(SYS_TO, vec![97, 1]);
+        tf_set.add_u32(SYS_CMD, STD_ITEM_SET);
+        tf_set.add_bool(0x01, true);
+        tf_set.add_u32_array(0x02, vec![1]); // ether1
+        tf_set.add_u32(0x04, 1024);
+        assert!(dispatch_message(&mut session, &tf_set, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let mut tf_get = M2Message::new();
+        tf_get.add_u32_array(SYS_TO, vec![97, 1]);
+        tf_get.add_u32(SYS_CMD, STD_ITEM_GET);
+        let tf_rep = dispatch_message(&mut session, &tf_get, &engine);
+        assert_eq!(tf_rep[0].get_bool(0x01), Some(true));
+        assert_eq!(tf_rep[0].get_u32(0x04), Some(1024));
+
+        let mut tgt_add = M2Message::new();
+        tgt_add.add_u32_array(SYS_TO, vec![97, 2]);
+        tgt_add.add_u32(SYS_CMD, STD_ADD);
+        tgt_add.add_u32(0x01, ipv4_to_le_u32(Ipv4Addr::new(10, 0, 0, 50)));
+        tgt_add.add_u32(0x02, 2055);
+        tgt_add.add_u32(0x03, 10); // IPFIX
+        assert!(dispatch_message(&mut session, &tgt_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        // 5. Speed Test ([29, 2]) capabilities & cancel
+        let mut st_cap = M2Message::new();
+        st_cap.add_u32_array(SYS_TO, vec![29, 2]);
+        st_cap.add_u32(SYS_CMD, STD_CAPABILITIES);
+        let st_cap_rep = dispatch_message(&mut session, &st_cap, &engine);
+        let st_cmds: Vec<u32> = st_cap_rep[0]
+            .get_msg_array(STD_OBJECTS)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|m| m.get_u32(STD_ID))
+            .collect();
+        assert!(st_cmds.contains(&1) && st_cmds.contains(&2) && st_cmds.contains(&3));
     }
 }

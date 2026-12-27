@@ -125,13 +125,33 @@ else
     log "Warning: 'nft' not found on build host; firewall rules will remain config-only in ISO"
 fi
 
-# Bundle Dropbear SSH server (port 22)
+# Bundle Dropbear SSH server (port 22) + OpenSSH sftp-server & scp for SFTP/SCP file transfer
 if command -v dropbear >/dev/null 2>&1; then
     DROPBEAR_BIN="$(command -v dropbear)"
     log "Bundling Dropbear SSH (${DROPBEAR_BIN}) into SquashFS rootfs..."
     bundle_bin_with_libs "$DROPBEAR_BIN" "$ROOTFS_DIR/sbin/dropbear"
     if command -v dropbearkey >/dev/null 2>&1; then
         bundle_bin_with_libs "$(command -v dropbearkey)" "$ROOTFS_DIR/bin/dropbearkey"
+    fi
+    if [ -x /usr/lib/openssh/sftp-server ]; then
+        log "Bundling OpenSSH sftp-server for SCP/SFTP uploads..."
+        mkdir -p "$ROOTFS_DIR/usr/lib/openssh" "$ROOTFS_DIR/usr/libexec"
+        bundle_bin_with_libs /usr/lib/openssh/sftp-server "$ROOTFS_DIR/usr/lib/sftp-server"
+        ln -sf /usr/lib/sftp-server "$ROOTFS_DIR/usr/libexec/sftp-server"
+        ln -sf /usr/lib/sftp-server "$ROOTFS_DIR/usr/lib/openssh/sftp-server"
+    fi
+    if [ -x /usr/bin/scp ]; then
+        log "Bundling OpenSSH scp binary..."
+        mkdir -p "$ROOTFS_DIR/usr/bin"
+        bundle_bin_with_libs /usr/bin/scp "$ROOTFS_DIR/usr/bin/scp"
+        ln -sf /usr/bin/scp "$ROOTFS_DIR/bin/scp"
+    fi
+    if [ -x /usr/bin/traceroute ]; then
+        log "Bundling modern traceroute (ICMP + UDP support)..."
+        mkdir -p "$ROOTFS_DIR/usr/bin"
+        bundle_bin_with_libs /usr/bin/traceroute "$ROOTFS_DIR/usr/bin/traceroute"
+        rm -f "$ROOTFS_DIR/bin/traceroute"
+        ln -sf /usr/bin/traceroute "$ROOTFS_DIR/bin/traceroute"
     fi
 else
     log "Warning: 'dropbear' not found on build host; SSH port 22 will not be available"

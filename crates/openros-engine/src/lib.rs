@@ -173,6 +173,53 @@ impl<B: SystemBackend> Engine<B> {
         Ok(())
     }
 
+    /// Persist a singleton configuration table entry (used by WinBox 4 settings windows).
+    pub fn set_generic_singleton(
+        &mut self,
+        table: &str,
+        fields: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let existing = self.backend.list_generic(table);
+        if let Some(id) = existing.first().and_then(|r| r.get(".id")).cloned() {
+            self.backend.set_generic(table, &id, fields)?;
+        } else {
+            let _ = self.backend.add_generic(table, fields)?;
+        }
+        self.bump_revision();
+        self.persist_if_enabled()?;
+        Ok(())
+    }
+
+    pub fn add_generic_entry(
+        &mut self,
+        table: &str,
+        fields: BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let id = self.backend.add_generic(table, fields)?;
+        self.bump_revision();
+        self.persist_if_enabled()?;
+        Ok(id)
+    }
+
+    pub fn set_generic_entry(
+        &mut self,
+        table: &str,
+        id: &str,
+        fields: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.backend.set_generic(table, id, fields)?;
+        self.bump_revision();
+        self.persist_if_enabled()?;
+        Ok(())
+    }
+
+    pub fn remove_generic_entry(&mut self, table: &str, id: &str) -> Result<(), String> {
+        self.backend.remove_generic(table, id)?;
+        self.bump_revision();
+        self.persist_if_enabled()?;
+        Ok(())
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }

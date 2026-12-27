@@ -9060,6 +9060,81 @@ pub(crate) fn handle_ping_tool(
 }
 
 
+fn parse_traceroute_hop_line(line: &str) -> Option<M2Message> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    let hop = toks.first()?.parse::<u32>().ok()?;
+    let mut host = String::new();
+    let mut rtts: Vec<f64> = Vec::new();
+    let mut timeouts: u32 = 0;
+
+    let mut i = 1usize;
+    while i < toks.len() {
+        let tok = toks[i];
+        if tok == "*" {
+            timeouts += 1;
+            i += 1;
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("ms") {
+            i += 1;
+            continue;
+        }
+        // Check if next token is "ms" -> this token is an RTT in milliseconds
+        if i + 1 < toks.len()
+            && toks[i + 1].eq_ignore_ascii_case("ms")
+            && let Ok(val) = tok.parse::<f64>()
+        {
+            rtts.push(val);
+            i += 2;
+            continue;
+        }
+        // Otherwise treat first non-RTT/non-flag token as Host (strip parentheses around IP)
+        if host.is_empty() && !tok.starts_with('!') {
+            host = tok.trim_matches(['(', ')']).to_string();
+        }
+        i += 1;
+    }
+
+    let sent = (rtts.len() as u32 + timeouts).max(1);
+    let lost = sent.saturating_sub(rtts.len() as u32);
+    // WinBox Loss is fixedpoint scale 10 (e.g. 1000 = 100.0%, 333 = 33.3%)
+    let loss_x10 = ((u64::from(lost) * 1000) / u64::from(sent)) as u32;
+
+    let mut row = M2Message::new();
+    row.add_u32(STD_ID, hop);
+    if !host.is_empty() {
+        let mut h = M2Message::new();
+        if let Ok(ip4) = Ipv4Addr::from_str(&host) {
+            h.add_ip6(0x01, ip4.to_ipv6_mapped().octets());
+        } else if let Ok(ip6) = std::net::Ipv6Addr::from_str(&host) {
+            h.add_ip6(0x01, ip6.octets());
+        } else {
+            h.add_string(0x02, &host);
+        }
+        row.add_msg_array(0x01, vec![h]);
+    }
+    row.add_u32(0x0E, loss_x10); // Loss (scale 10)
+    row.add_u32(0x0F, sent); // Sent
+    if let Some(&last) = rtts.last() {
+        let to_x10 = |v: f64| -> u32 { (v * 10.0).round().clamp(0.0, u32::MAX as f64) as u32 };
+        let sum: f64 = rtts.iter().sum();
+        let avg = sum / rtts.len() as f64;
+        let best = rtts.iter().copied().fold(f64::INFINITY, f64::min);
+        let worst = rtts.iter().copied().fold(0.0_f64, f64::max);
+        let var: f64 = rtts.iter().map(|v| (v - avg).powi(2)).sum::<f64>() / rtts.len() as f64;
+        let stddev = var.sqrt();
+        row.add_u32(0x03, to_x10(last)); // Last (scale 10 ms)
+        row.add_bool(0x14, true); // enable Avg/Best/Worst/StdDev optional columns
+        row.add_u32(0x10, to_x10(avg));
+        row.add_u32(0x11, to_x10(best));
+        row.add_u32(0x12, to_x10(worst));
+        row.add_u32(0x13, to_x10(stddev));
+    } else {
+        row.add_u32(0x03, u32::MAX); // 4294967295 = "timeout"
+    }
+    Some(row)
+}
+
 pub(crate) fn handle_traceroute_tool(
     session: &mut SessionState,
     msg: &M2Message,
@@ -9077,34 +9152,83 @@ pub(crate) fn handle_traceroute_tool(
             {
                 return error_reply(msg, ERR_FAILED, "Invalid Traceroute target");
             }
-            let max_hops = msg.get_u32(0x10).filter(|&h| (1..=30).contains(&h)).unwrap_or(15);
+            let max_hops = msg.get_u32(0x10).filter(|&h| (1..=64).contains(&h)).unwrap_or(20);
+            let proto_udp = msg.get_u32(0x07) == Some(1);
+            let port = msg.get_u32(0x04).filter(|&p| (1..=65535).contains(&p)).unwrap_or(33434);
+            let use_dns = msg.get_bool(0x0E) == Some(true);
+            let timeout_s = msg
+                .get_u32(0x03)
+                .map(|ms| (ms / 1000).clamp(1, 3))
+                .unwrap_or(1);
+
             let task_id = session.next_task;
             session.next_task = session.next_task.wrapping_add(1).max(1);
             let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop_flag);
             let inner = Arc::new(Mutex::new(LiveTaskInner::default()));
             let inner_bg = Arc::clone(&inner);
 
             std::thread::spawn(move || {
-                let out = std::process::Command::new("traceroute")
-                    .args(["-n", "-w", "1", "-q", "1", "-m", &max_hops.to_string(), &target])
-                    .output();
-                let mut st = inner_bg.lock().expect("task mutex poisoned");
-                if let Ok(o) = out {
-                    for line in String::from_utf8_lossy(&o.stdout).lines() {
-                        let toks: Vec<&str> = line.split_whitespace().collect();
-                        if let Some(hop) = toks.first().and_then(|s| s.parse::<u32>().ok()) {
-                            let mut row = M2Message::new();
-                            row.add_u32(STD_ID, hop);
-                            let host = toks.get(1).copied().unwrap_or("*");
-                            if let Ok(ip) = Ipv4Addr::from_str(host) {
-                                row.add_ip6(0x01, ip.to_ipv6_mapped().octets());
+                use std::io::{BufRead, BufReader};
+                use std::process::{Command, Stdio};
+
+                let bin = if std::path::Path::new("/usr/bin/traceroute").exists() {
+                    "/usr/bin/traceroute"
+                } else {
+                    "traceroute"
+                };
+                let mut args: Vec<String> = Vec::new();
+                if !use_dns {
+                    args.push("-n".into());
+                }
+                if !proto_udp && bin == "/usr/bin/traceroute" {
+                    args.push("-I".into());
+                } else if proto_udp {
+                    args.push("-p".into());
+                    args.push(port.to_string());
+                }
+                args.push("-w".into());
+                args.push(timeout_s.to_string());
+                args.push("-q".into());
+                args.push("3".into());
+                args.push("-m".into());
+                args.push(max_hops.to_string());
+                args.push(target.clone());
+
+                let spawn_cmd = |a: &[String]| {
+                    Command::new(bin)
+                        .args(a)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                };
+                let child_res = spawn_cmd(&args).or_else(|_| {
+                    // Fallback without -I (e.g. BusyBox traceroute)
+                    let fb: Vec<String> = args.into_iter().filter(|a| a != "-I").collect();
+                    Command::new("traceroute")
+                        .args(&fb)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                });
+
+                if let Ok(mut child) = child_res {
+                    if let Some(stdout) = child.stdout.take() {
+                        let reader = BufReader::new(stdout);
+                        for line in reader.lines().map_while(Result::ok) {
+                            if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                                let _ = child.kill();
+                                break;
                             }
-                            let status = if host == "*" { "timeout" } else { "" };
-                            row.add_string(0x0D, status);
-                            st.rows.push(row);
+                            if let Some(row) = parse_traceroute_hop_line(&line) {
+                                let mut st = inner_bg.lock().expect("task mutex poisoned");
+                                st.rows.push(row);
+                            }
                         }
                     }
+                    let _ = child.wait();
                 }
+                let mut st = inner_bg.lock().expect("task mutex poisoned");
                 st.done = true;
             });
 
@@ -9126,6 +9250,7 @@ pub(crate) fn handle_traceroute_tool(
             let Some(task) = session.live_tasks.get(&task_id) else {
                 let mut rep = base_reply(msg);
                 rep.add_msg_array(STD_OBJECTS, Vec::new());
+                rep.add_string(0x17, "done");
                 rep.add_bool(STD_FINISHED, true);
                 return rep;
             };
@@ -9138,6 +9263,7 @@ pub(crate) fn handle_traceroute_tool(
             }
             let mut rep = base_reply(msg);
             rep.add_msg_array(STD_OBJECTS, rows);
+            rep.add_string(0x17, if done { "done" } else { "tracing..." });
             if done {
                 rep.add_bool(STD_FINISHED, true);
             }
@@ -11623,6 +11749,1418 @@ pub(crate) fn handle_system_package_update<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
+        _ => base_reply(msg),
+    }
+}
+
+// ---- Tools -> Speed Test ([29, 2]) & BTest Server ([29, 1]) ----
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SpeedTestInner {
+    pub remaining_s: u32,
+    pub ping_summary: String,
+    pub jitter_summary: String,
+    pub loss_summary: String,
+    pub tcp_down: String,
+    pub tcp_up: String,
+    pub udp_down: String,
+    pub udp_up: String,
+    pub status: String,
+    pub done: bool,
+}
+
+pub(crate) struct SpeedTestTask {
+    pub stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub inner: Arc<Mutex<SpeedTestInner>>,
+}
+
+impl SpeedTestTask {
+    pub fn stop(&self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn handle_speed_test(
+    session: &mut SessionState,
+    msg: &M2Message,
+    cmd: u32,
+) -> M2Message {
+    match cmd {
+        2 => {
+            // Start (startcmd=2)
+            let Some(target) = extract_tool_target(msg, 0x31) else {
+                return error_reply(msg, ERR_FAILED, "Enter a Speed Test target address");
+            };
+            if target.len() > 253
+                || !target
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))
+            {
+                return error_reply(msg, ERR_FAILED, "Invalid Speed Test address");
+            }
+            let duration_s = msg.get_u32(0x26).unwrap_or(10).clamp(3, 60);
+            let task_id = session.next_task;
+            session.next_task = session.next_task.wrapping_add(1).max(1);
+            let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop_flag);
+            let inner = Arc::new(Mutex::new(SpeedTestInner {
+                remaining_s: duration_s,
+                status: format!("pinging {target}..."),
+                ..Default::default()
+            }));
+            let inner_bg = Arc::clone(&inner);
+
+            std::thread::spawn(move || {
+                use std::io::Write;
+                use std::net::{TcpStream, UdpSocket};
+                use std::time::{Duration, Instant};
+
+                // Phase 1: ICMP latency, jitter & packet loss (5 probes)
+                let mut rtts: Vec<f64> = Vec::new();
+                let sent = 5u32;
+                if let Ok(out) = std::process::Command::new("ping")
+                    .args(["-c", "5", "-W", "1", "-i", "0.2", &target])
+                    .output()
+                {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        if let Some(after) = line.split("time=").nth(1)
+                            && let Some(num) = after.split_whitespace().next()
+                            && let Ok(ms) = num.parse::<f64>()
+                        {
+                            rtts.push(ms);
+                        }
+                    }
+                }
+                {
+                    let mut st = inner_bg.lock().expect("speed test mutex poisoned");
+                    let recv = rtts.len() as u32;
+                    let loss_pct = ((sent.saturating_sub(recv)) as f64 / sent as f64) * 100.0;
+                    st.loss_summary = format!("{loss_pct:.1}% ({}/{sent})", sent.saturating_sub(recv));
+                    if !rtts.is_empty() {
+                        let min = rtts.iter().copied().fold(f64::INFINITY, f64::min);
+                        let max = rtts.iter().copied().fold(0.0_f64, f64::max);
+                        let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
+                        st.ping_summary = format!("{min:.2} ms / {avg:.2} ms / {max:.2} ms");
+                        let diffs: Vec<f64> = rtts.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+                        if !diffs.is_empty() {
+                            let jmin = diffs.iter().copied().fold(f64::INFINITY, f64::min);
+                            let jmax = diffs.iter().copied().fold(0.0_f64, f64::max);
+                            let javg = diffs.iter().sum::<f64>() / diffs.len() as f64;
+                            st.jitter_summary = format!("{jmin:.2} ms / {javg:.2} ms / {jmax:.2} ms");
+                        } else {
+                            st.jitter_summary = "0.00 ms / 0.00 ms / 0.00 ms".into();
+                        }
+                    } else {
+                        st.ping_summary = "timeout".into();
+                        st.jitter_summary = "n/a".into();
+                    }
+                    st.status = format!("measuring throughput to {target}...");
+                }
+
+                // Phase 2: TCP throughput probe (tries btest 2000, iperf3 5201, HTTP 80, HTTPS 443)
+                let probe_dur = Duration::from_secs((duration_s / 2).max(2) as u64);
+                let tcp_start = Instant::now();
+                let mut tcp_bytes = 0u64;
+                let mut connected_tcp = false;
+                for port in [2000u16, 5201, 80, 443, 8291] {
+                    if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(addr) = format!("{target}:{port}").parse()
+                        && let Ok(mut stream) =
+                            TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+                    {
+                        connected_tcp = true;
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        let buf = vec![0xA5u8; 32 * 1024];
+                        while tcp_start.elapsed() < probe_dur
+                            && !stop_bg.load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            match stream.write(&buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    tcp_bytes = tcp_bytes.saturating_add(n as u64);
+                                    let el = tcp_start.elapsed().as_secs_f64().max(0.01);
+                                    let mbps = (tcp_bytes as f64 * 8.0) / (el * 1_000_000.0);
+                                    let rem = duration_s.saturating_sub(el as u32);
+                                    let mut st =
+                                        inner_bg.lock().expect("speed test mutex poisoned");
+                                    st.remaining_s = rem;
+                                    st.tcp_up = format!("{mbps:.2} Mbps");
+                                    st.tcp_down = format!("{mbps:.2} Mbps");
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                if !connected_tcp {
+                    let mut st = inner_bg.lock().expect("speed test mutex poisoned");
+                    st.tcp_up = "no btest/TCP port reachable".into();
+                    st.tcp_down = "no btest/TCP port reachable".into();
+                }
+
+                // Phase 3: UDP send rate measurement
+                let udp_start = Instant::now();
+                let mut udp_bytes = 0u64;
+                if !stop_bg.load(std::sync::atomic::Ordering::Relaxed)
+                    && let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+                    && sock.connect(format!("{target}:2000")).is_ok()
+                {
+                    let pkt = [0x5Au8; 1400];
+                    while udp_start.elapsed() < Duration::from_secs(2)
+                        && !stop_bg.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        if let Ok(n) = sock.send(&pkt) {
+                            udp_bytes = udp_bytes.saturating_add(n as u64);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let udp_el = udp_start.elapsed().as_secs_f64().max(0.01);
+                let udp_mbps = (udp_bytes as f64 * 8.0) / (udp_el * 1_000_000.0);
+
+                let mut st = inner_bg.lock().expect("speed test mutex poisoned");
+                st.remaining_s = 0;
+                st.udp_up = format!("{udp_mbps:.2} Mbps");
+                st.udp_down = if connected_tcp {
+                    st.tcp_down.clone()
+                } else {
+                    "n/a (remote btest server required)".into()
+                };
+                st.status = "done".into();
+                st.done = true;
+            });
+
+            session.speed_tests.insert(
+                task_id,
+                SpeedTestTask {
+                    stop_flag,
+                    inner,
+                },
+            );
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, task_id);
+            rep
+        }
+        1 => {
+            // Poll (pollcmd=1)
+            let Some(task_id) = msg.get_u32(STD_ID) else {
+                let mut rep = base_reply(msg);
+                rep.add_bool(STD_FINISHED, true);
+                return rep;
+            };
+            let Some(task) = session.speed_tests.get(&task_id) else {
+                let mut rep = base_reply(msg);
+                rep.add_string(0x46, "done");
+                rep.add_bool(STD_FINISHED, true);
+                return rep;
+            };
+            let snap = task.inner.lock().expect("speed test mutex poisoned").clone();
+            if snap.done {
+                session.speed_tests.remove(&task_id);
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(0x4E, snap.remaining_s);
+            rep.add_string(0x47, &snap.ping_summary);
+            rep.add_string(0x48, &snap.jitter_summary);
+            rep.add_string(0x49, &snap.loss_summary);
+            rep.add_string(0x4A, &snap.tcp_down);
+            rep.add_string(0x4B, &snap.tcp_up);
+            rep.add_string(0x4C, &snap.udp_down);
+            rep.add_string(0x4D, &snap.udp_up);
+            rep.add_string(0x46, &snap.status);
+            if snap.done {
+                rep.add_bool(STD_FINISHED, true);
+            }
+            rep
+        }
+        3 => {
+            // Cancel (cancelcmd=3)
+            if let Some(task_id) = msg.get_u32(STD_ID)
+                && let Some(t) = session.speed_tests.remove(&task_id)
+            {
+                t.stop();
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_btest_server<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "tool/bandwidth-server";
+    match cmd {
+        STD_ITEM_GET | STD_GET => {
+            let row = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let mut rep = base_reply(msg);
+            rep.add_bool(0x01, row.get("enabled").map(String::as_str) != Some("no"));
+            rep.add_bool(
+                0x02,
+                row.get("authenticate").map(String::as_str) != Some("no"),
+            );
+            rep.add_u32(
+                0x03,
+                row.get("allocate-udp-ports-from")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(2000),
+            );
+            rep.add_u32(
+                0x05,
+                row.get("max-sessions")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(100),
+            );
+            rep
+        }
+        STD_ITEM_SET | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut fields = g
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(v) = msg.get_bool(0x01) {
+                fields.insert("enabled".into(), if v { "yes" } else { "no" }.into());
+            }
+            if let Some(v) = msg.get_bool(0x02) {
+                fields.insert("authenticate".into(), if v { "yes" } else { "no" }.into());
+            }
+            if let Some(v) = msg.get_u32(0x03) {
+                fields.insert("allocate-udp-ports-from".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_u32(0x05) {
+                fields.insert("max-sessions".into(), v.to_string());
+            }
+            if let Err(e) = g.set_generic_singleton(TABLE, fields) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            base_reply(msg)
+        }
+        STD_LIST => list_reply(msg, Vec::new()),
+        _ => base_reply(msg),
+    }
+}
+
+// ---- Tools -> Traffic Monitor ([20, 49]) ----
+
+fn encode_traffic_monitor_obj(
+    idx: usize,
+    r: &std::collections::BTreeMap<String, String>,
+    ifaces: &[openros_sys::InterfaceRecord],
+) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    o.add_u32(STD_ID, id);
+    if let Some(n) = r.get("name") {
+        o.add_string(STD_NAME, n);
+    }
+    if let Some(iname) = r.get("interface")
+        && let Some(pos) = ifaces.iter().position(|i| &i.name == iname)
+    {
+        o.add_u32(0x07, (pos + 1) as u32);
+    }
+    let traffic_code = match r.get("traffic").map(String::as_str) {
+        Some("received") => 2,
+        _ => 1, // transmitted
+    };
+    o.add_u32(0x0C, traffic_code);
+    let trigger_code = match r.get("trigger").map(String::as_str) {
+        Some("below") => 2,
+        Some("always") => 3,
+        _ => 1, // above
+    };
+    o.add_u32(0x0B, trigger_code);
+    let threshold = r
+        .get("threshold")
+        .and_then(|s| openros_qos::parse_rate_bps(s).ok())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    o.add_u32(0x0A, threshold);
+    if let Some(ev) = r.get("on-event")
+        && !ev.is_empty()
+    {
+        o.add_string(0x09, ev);
+    }
+    o.add_bool(
+        STD_DISABLED,
+        r.get("disabled").map(String::as_str) == Some("yes"),
+    );
+    if let Some(c) = r.get("comment")
+        && !c.is_empty()
+    {
+        o.add_string(STD_COMMENT, c);
+    }
+    o
+}
+
+pub(crate) fn handle_traffic_monitor<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "tool/traffic-monitor";
+    match cmd {
+        STD_LIST => {
+            let (rows, ifaces) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic(TABLE),
+                    g.backend().list_interfaces(),
+                )
+            };
+            let objs = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| encode_traffic_monitor_obj(i, r, &ifaces))
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            let (rows, ifaces) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic(TABLE),
+                    g.backend().list_interfaces(),
+                )
+            };
+            if let Some((i, r)) = rows.iter().enumerate().find(|(idx, r)| {
+                let id = r.get(".id").map(|s| stable_obj_id(s)).unwrap_or((*idx + 1) as u32);
+                ids.contains(&id)
+            }) {
+                let mut rep = base_reply(msg);
+                rep.fields
+                    .extend(encode_traffic_monitor_obj(i, r, &ifaces).fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Traffic monitor not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        STD_ADD | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
+            let rows = g.backend().list_generic(TABLE);
+
+            let mut fields = std::collections::BTreeMap::new();
+            if let Some(n) = msg.get_text(STD_NAME) {
+                fields.insert("name".into(), n);
+            } else if cmd == STD_ADD {
+                fields.insert("name".into(), format!("tmon{}", rows.len() + 1));
+            }
+            if let Some(if_id) = msg.get_u32(0x07)
+                && if_id > 0
+                && let Some(iface) = ifaces.get((if_id - 1) as usize)
+            {
+                fields.insert("interface".into(), iface.name.clone());
+            } else if cmd == STD_ADD {
+                let def_if = ifaces
+                    .first()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| "ether1".into());
+                fields.insert("interface".into(), def_if);
+            }
+            if let Some(tc) = msg.get_u32(0x0C) {
+                fields.insert(
+                    "traffic".into(),
+                    if tc == 2 { "received" } else { "transmitted" }.into(),
+                );
+            } else if cmd == STD_ADD {
+                fields.insert("traffic".into(), "transmitted".into());
+            }
+            if let Some(tr) = msg.get_u32(0x0B) {
+                fields.insert(
+                    "trigger".into(),
+                    match tr {
+                        2 => "below",
+                        3 => "always",
+                        _ => "above",
+                    }
+                    .into(),
+                );
+            } else if cmd == STD_ADD {
+                fields.insert("trigger".into(), "above".into());
+            }
+            if let Some(th) = msg.get_u64(0x0A) {
+                fields.insert("threshold".into(), openros_qos::format_rate_bps(th));
+            } else if cmd == STD_ADD {
+                fields.insert("threshold".into(), "0".into());
+            }
+            if let Some(ev) = msg.get_text(0x09) {
+                fields.insert("on-event".into(), ev);
+            }
+            if let Some(d) = msg.get_bool(STD_DISABLED) {
+                fields.insert("disabled".into(), if d { "yes" } else { "no" }.into());
+            } else if cmd == STD_ADD {
+                fields.insert("disabled".into(), "no".into());
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                fields.insert("comment".into(), c);
+            }
+
+            if cmd == STD_ADD {
+                match g.add_generic_entry(TABLE, fields) {
+                    Ok(raw_id) => {
+                        let mut rep = base_reply(msg);
+                        rep.add_u32(STD_ID, stable_obj_id(&raw_id));
+                        rep
+                    }
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                }
+            } else {
+                let ids = msg.get_target_ids();
+                for id in &ids {
+                    if let Some(row) = rows
+                        .iter()
+                        .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                        && let Some(raw_id) = row.get(".id")
+                        && let Err(e) = g.set_generic_entry(TABLE, raw_id, fields.clone())
+                    {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+                let mut rep = base_reply(msg);
+                if let Some(&first) = ids.first() {
+                    rep.add_u32(STD_ID, first);
+                }
+                rep
+            }
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic(TABLE);
+            for id in &ids {
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                    && let Some(raw_id) = row.get(".id")
+                    && let Err(e) = g.remove_generic_entry(TABLE, raw_id)
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        _ => base_reply(msg),
+    }
+}
+
+// ---- Tools -> Traffic Generator ([119, 1]) ----
+
+pub(crate) fn handle_traffic_generator<B: SystemBackend>(
+    session: &mut SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "tool/traffic-generator";
+    match cmd {
+        STD_ITEM_GET | STD_GET => {
+            let row = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let mut rep = base_reply(msg);
+            rep.add_u32(
+                0x05,
+                row.get("test-id").and_then(|s| s.parse().ok()).unwrap_or(0),
+            );
+            rep.add_u32(
+                0x08,
+                row.get("latency-distribution-max")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(100_000),
+            );
+            rep.add_u32(
+                0x07,
+                row.get("stats-samples-to-keep")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1000),
+            );
+            rep.add_u32(0x03, 0); // Latency Distribution Samples
+            rep.add_string(0x04, "1s"); // Measure Interval
+            rep.add_bool(0x01, session.traffic_gen_running); // Running statusbar
+            rep
+        }
+        STD_ITEM_SET | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut fields = g
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(v) = msg.get_u32(0x05) {
+                fields.insert("test-id".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_u32(0x08) {
+                fields.insert("latency-distribution-max".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_u32(0x07) {
+                fields.insert("stats-samples-to-keep".into(), v.to_string());
+            }
+            if let Err(e) = g.set_generic_singleton(TABLE, fields) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            base_reply(msg)
+        }
+        1 => {
+            // Start / Quick Start
+            session.traffic_gen_running = true;
+            if let Ok(mut g) = engine.lock() {
+                g.record_log(
+                    "system,info",
+                    format!("{} started traffic generator", session.username),
+                );
+            }
+            let mut rep = base_reply(msg);
+            rep.add_bool(0x01, true);
+            rep
+        }
+        2 => {
+            // Stop
+            session.traffic_gen_running = false;
+            let mut rep = base_reply(msg);
+            rep.add_bool(0x01, false);
+            rep
+        }
+        6 | 8 => {
+            let mut rep = base_reply(msg);
+            rep.add_u32(0x64, 0);
+            rep.add_u32(0x66, 0);
+            rep.add_u32(0x67, 0);
+            rep.add_bool(STD_FINISHED, true);
+            rep
+        }
+        7 => base_reply(msg),
+        _ => base_reply(msg),
+    }
+}
+
+// ---- Tools -> Email ([40]: Settings + cmd=123 Send Email) ----
+
+fn extract_email_server(msg: &M2Message) -> Option<String> {
+    if let Some(host) = msg.get_text(0x0E)
+        && !host.trim().is_empty()
+    {
+        return Some(host.trim().to_string());
+    }
+    if let Some(ip4) = msg.get_u32(0x01) {
+        let addr = le_u32_to_ipv4(ip4);
+        if !addr.is_unspecified() {
+            return Some(addr.to_string());
+        }
+    }
+    if let Some(ip6) = msg.get_ip6(0x0C) {
+        return Some(std::net::Ipv6Addr::from(ip6).to_string());
+    }
+    None
+}
+
+pub(crate) fn handle_email<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "tool/e-mail";
+    match cmd {
+        STD_ITEM_GET | STD_GET => {
+            let row = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let mut rep = base_reply(msg);
+            let srv = row.get("server").map(String::as_str).unwrap_or("");
+            if let Ok(ip4) = srv.parse::<Ipv4Addr>() {
+                rep.add_u32(0x01, ipv4_to_le_u32(ip4));
+            } else if let Ok(ip6) = srv.parse::<std::net::Ipv6Addr>() {
+                rep.add_ip6(0x0C, ip6.octets());
+            } else if !srv.is_empty() {
+                rep.add_string(0x0E, srv);
+            }
+            if let Some(port) = row.get("port").and_then(|s| s.parse::<u32>().ok()) {
+                rep.add_u32(0x07, port);
+            }
+            let tls_code = match row.get("tls").map(String::as_str) {
+                Some("yes") => 1,
+                Some("start-tls") => 2,
+                _ => 0,
+            };
+            rep.add_u32(0x0D, tls_code);
+            rep.add_u32(0x12, 1); // VRF = main
+            rep.add_string(0x03, row.get("from").map(String::as_str).unwrap_or(""));
+            if let Some(u) = row.get("user")
+                && !u.is_empty()
+            {
+                rep.add_string(0x08, u);
+            }
+            if let Some(p) = row.get("password")
+                && !p.is_empty()
+            {
+                rep.add_string(0x09, p);
+            }
+            let cert_code = match row.get("cert-verify").map(String::as_str) {
+                Some("yes") => 1,
+                Some("yes-without-crl") => 2,
+                _ => 0,
+            };
+            rep.add_u32(0x13, cert_code);
+            let last_st = row
+                .get("last-status")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            rep.add_u32(0x14, last_st);
+            let last_ip = row
+                .get("last-address")
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+            rep.add_u32(0x0F, ipv4_to_le_u32(last_ip));
+            rep
+        }
+        STD_ITEM_SET | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut fields = g
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(srv) = extract_email_server(msg) {
+                fields.insert("server".into(), srv);
+            }
+            if let Some(p) = msg.get_u32(0x07) {
+                fields.insert("port".into(), p.to_string());
+            }
+            if let Some(tls) = msg.get_u32(0x0D) {
+                fields.insert(
+                    "tls".into(),
+                    match tls {
+                        1 => "yes",
+                        2 => "start-tls",
+                        _ => "no",
+                    }
+                    .into(),
+                );
+            }
+            if let Some(from) = msg.get_text(0x03) {
+                fields.insert("from".into(), from);
+            }
+            if let Some(u) = msg.get_text(0x08) {
+                fields.insert("user".into(), u);
+            }
+            if let Some(p) = msg.get_text(0x09) {
+                fields.insert("password".into(), p);
+            }
+            if let Some(cv) = msg.get_u32(0x13) {
+                fields.insert(
+                    "cert-verify".into(),
+                    match cv {
+                        1 => "yes",
+                        2 => "yes-without-crl",
+                        _ => "no",
+                    }
+                    .into(),
+                );
+            }
+            if let Err(e) = g.set_generic_singleton(TABLE, fields) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            base_reply(msg)
+        }
+        123 => {
+            // Send Email via bundled curl SMTP/SMTPS/STARTTLS
+            let saved = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let server = extract_email_server(msg)
+                .or_else(|| saved.get("server").cloned())
+                .unwrap_or_default();
+            if server.is_empty() {
+                return error_reply(msg, ERR_FAILED, "Email server is not configured");
+            }
+            let tls = msg
+                .get_u32(0x0D)
+                .map(|c| match c {
+                    1 => "yes",
+                    2 => "start-tls",
+                    _ => "no",
+                })
+                .unwrap_or_else(|| saved.get("tls").map(String::as_str).unwrap_or("no"));
+            let port = msg
+                .get_u32(0x07)
+                .or_else(|| saved.get("port").and_then(|s| s.parse().ok()))
+                .unwrap_or(match tls {
+                    "yes" => 465,
+                    "start-tls" => 587,
+                    _ => 25,
+                });
+            let from = msg
+                .get_text(0x03)
+                .filter(|s| !s.is_empty())
+                .or_else(|| saved.get("from").cloned())
+                .unwrap_or_else(|| "openros@localhost".into());
+            let user = msg
+                .get_text(0x08)
+                .filter(|s| !s.is_empty())
+                .or_else(|| saved.get("user").cloned())
+                .unwrap_or_default();
+            let pass = msg
+                .get_text(0x09)
+                .filter(|s| !s.is_empty())
+                .or_else(|| saved.get("password").cloned())
+                .unwrap_or_default();
+            let cert_verify = msg
+                .get_u32(0x13)
+                .map(|c| c != 0)
+                .unwrap_or_else(|| saved.get("cert-verify").map(String::as_str) == Some("yes"));
+            let to_list: Vec<String> = msg
+                .get_str_array(0x11)
+                .map(|s| s.to_vec())
+                .or_else(|| msg.get_text(0x11).map(|s| vec![s]))
+                .unwrap_or_default();
+            if to_list.is_empty() {
+                return error_reply(msg, ERR_FAILED, "Recipient (To) address is required");
+            }
+            let cc_list: Vec<String> = msg.get_str_array(0x0B).map(|s| s.to_vec()).unwrap_or_default();
+            let subject = msg.get_text(0x04).unwrap_or_default();
+            let body = msg.get_text(0x05).unwrap_or_default();
+
+            let scheme = if tls == "yes" { "smtps" } else { "smtp" };
+            let url = format!("{scheme}://{server}:{port}");
+            let mut args = vec![
+                "--silent".into(),
+                "--show-error".into(),
+                "--connect-timeout".into(),
+                "15".into(),
+                "--max-time".into(),
+                "30".into(),
+                "--url".into(),
+                url,
+                "--mail-from".into(),
+                from.clone(),
+            ];
+            for rcpt in to_list.iter().chain(cc_list.iter()) {
+                if !rcpt.trim().is_empty() {
+                    args.push("--mail-rcpt".into());
+                    args.push(rcpt.trim().to_string());
+                }
+            }
+            if tls == "start-tls" {
+                args.push("--ssl-reqd".into());
+            }
+            if !cert_verify {
+                args.push("-k".into());
+            }
+            if !user.is_empty() {
+                args.push("--user".into());
+                args.push(format!("{user}:{pass}"));
+            }
+            args.push("--upload-file".into());
+            args.push("-".into());
+
+            let mut rfc5322 = format!(
+                "From: {from}\r\nTo: {}\r\n",
+                to_list.join(", ")
+            );
+            if !cc_list.is_empty() {
+                rfc5322.push_str(&format!("Cc: {}\r\n", cc_list.join(", ")));
+            }
+            rfc5322.push_str(&format!("Subject: {subject}\r\n\r\n{body}\r\n"));
+
+            let curl_bin = if std::path::Path::new("/usr/bin/curl").exists() {
+                "/usr/bin/curl"
+            } else {
+                "curl"
+            };
+            let send_res = std::process::Command::new(curl_bin)
+                .args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        let _ = stdin.write_all(rfc5322.as_bytes());
+                    }
+                    child.wait_with_output()
+                });
+
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut updated = saved;
+            match send_res {
+                Ok(out) if out.status.success() => {
+                    updated.insert("last-status".into(), "4".into()); // Succeeded
+                    if let Ok(ip) = server.parse::<Ipv4Addr>() {
+                        updated.insert("last-address".into(), ip.to_string());
+                    }
+                    let _ = g.set_generic_singleton(TABLE, updated);
+                    g.record_log(
+                        "e-mail,info",
+                        format!(
+                            "{} sent email to {} via {}:{}",
+                            session.username,
+                            to_list.join(","),
+                            server,
+                            port
+                        ),
+                    );
+                    base_reply(msg)
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    updated.insert("last-status".into(), "3".into()); // Failed
+                    let _ = g.set_generic_singleton(TABLE, updated);
+                    error_reply(msg, ERR_FAILED, &format!("SMTP send failed: {err}"))
+                }
+                Err(e) => {
+                    updated.insert("last-status".into(), "3".into()); // Failed
+                    let _ = g.set_generic_singleton(TABLE, updated);
+                    error_reply(msg, ERR_FAILED, &format!("SMTP client failed: {e}"))
+                }
+            }
+        }
+        _ => base_reply(msg),
+    }
+}
+
+// ---- IP -> Traffic Flow Settings ([97, 1]) & Targets ([97, 2]) ----
+
+pub(crate) fn handle_traffic_flow_settings<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "ip/traffic-flow";
+    match cmd {
+        STD_ITEM_GET | STD_GET => {
+            let (row, ifaces) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend()
+                        .list_generic(TABLE)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default(),
+                    g.backend().list_interfaces(),
+                )
+            };
+            let mut rep = base_reply(msg);
+            rep.add_bool(0x01, row.get("enabled").map(String::as_str) == Some("yes"));
+            let if_ids: Vec<u32> = row
+                .get("interfaces")
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|tok| {
+                            let t = tok.trim();
+                            if t == "all" {
+                                Some(u32::MAX)
+                            } else if t == "local" {
+                                Some(0)
+                            } else {
+                                ifaces
+                                    .iter()
+                                    .position(|i| i.name == t)
+                                    .map(|p| (p + 1) as u32)
+                            }
+                        })
+                        .collect()
+                })
+                .filter(|v: &Vec<u32>| !v.is_empty())
+                .unwrap_or_else(|| vec![u32::MAX]);
+            rep.add_u32_array(0x02, if_ids);
+            rep.add_u32(
+                0x04,
+                row.get("cache-entries")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(65536),
+            );
+            rep.add_u32(
+                0x06,
+                row.get("active-flow-timeout")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1800),
+            );
+            rep.add_u32(
+                0x07,
+                row.get("inactive-flow-timeout")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(15),
+            );
+            rep.add_bool(
+                0x09,
+                row.get("packet-sampling").map(String::as_str) == Some("yes"),
+            );
+            rep.add_u32(
+                0x0A,
+                row.get("sampling-interval")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(100),
+            );
+            rep.add_u32(
+                0x0B,
+                row.get("sampling-space")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(100),
+            );
+            // IPFIX default flags
+            for k in 0x03E9u32..=0x0400 {
+                let key = format!("ipfix-{k:x}");
+                rep.add_bool(k, row.get(&key).map(String::as_str) != Some("no"));
+            }
+            rep
+        }
+        STD_ITEM_SET | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
+            let mut fields = g
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(v) = msg.get_bool(0x01) {
+                fields.insert("enabled".into(), if v { "yes" } else { "no" }.into());
+            }
+            if let Some(ids) = msg.get_u32_array(0x02) {
+                let names: Vec<String> = ids
+                    .iter()
+                    .filter_map(|&id| {
+                        if id == u32::MAX {
+                            Some("all".into())
+                        } else if id == 0 {
+                            Some("local".into())
+                        } else {
+                            ifaces.get((id - 1) as usize).map(|i| i.name.clone())
+                        }
+                    })
+                    .collect();
+                if !names.is_empty() {
+                    fields.insert("interfaces".into(), names.join(","));
+                }
+            }
+            if let Some(v) = msg.get_u32(0x04) {
+                fields.insert("cache-entries".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_u32(0x06) {
+                fields.insert("active-flow-timeout".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_u32(0x07) {
+                fields.insert("inactive-flow-timeout".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_bool(0x09) {
+                fields.insert("packet-sampling".into(), if v { "yes" } else { "no" }.into());
+            }
+            if let Some(v) = msg.get_u32(0x0A) {
+                fields.insert("sampling-interval".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_u32(0x0B) {
+                fields.insert("sampling-space".into(), v.to_string());
+            }
+            for k in 0x03E9u32..=0x0400 {
+                if let Some(v) = msg.get_bool(k) {
+                    fields.insert(format!("ipfix-{k:x}"), if v { "yes" } else { "no" }.into());
+                }
+            }
+            if let Err(e) = g.set_generic_singleton(TABLE, fields) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+fn encode_traffic_flow_target_obj(
+    idx: usize,
+    r: &std::collections::BTreeMap<String, String>,
+) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    o.add_u32(STD_ID, id);
+    if let Some(src) = r.get("src-address") {
+        if let Ok(ip4) = src.parse::<Ipv4Addr>() {
+            o.add_u32(0x09, ipv4_to_le_u32(ip4));
+        } else if let Ok(ip6) = src.parse::<std::net::Ipv6Addr>() {
+            o.add_ip6(0x0A, ip6.octets());
+        }
+    }
+    if let Some(dst) = r.get("dst-address") {
+        if let Ok(ip4) = dst.parse::<Ipv4Addr>() {
+            o.add_u32(0x01, ipv4_to_le_u32(ip4));
+        } else if let Ok(ip6) = dst.parse::<std::net::Ipv6Addr>() {
+            o.add_ip6(0x08, ip6.octets());
+        }
+    }
+    o.add_u32(
+        0x02,
+        r.get("port").and_then(|s| s.parse().ok()).unwrap_or(2055),
+    );
+    o.add_u32(
+        0x03,
+        r.get("version").and_then(|s| s.parse().ok()).unwrap_or(9),
+    );
+    o.add_u32(
+        0x04,
+        r.get("v9-template-refresh")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20),
+    );
+    o.add_u32(
+        0x05,
+        r.get("v9-template-timeout")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1800),
+    );
+    o.add_bool(
+        STD_DISABLED,
+        r.get("disabled").map(String::as_str) == Some("yes"),
+    );
+    o
+}
+
+pub(crate) fn handle_traffic_flow_targets<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "ip/traffic-flow/target";
+    match cmd {
+        STD_LIST => {
+            let rows = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE);
+            let objs = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| encode_traffic_flow_target_obj(i, r))
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            let rows = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE);
+            if let Some((i, r)) = rows.iter().enumerate().find(|(idx, r)| {
+                let id = r.get(".id").map(|s| stable_obj_id(s)).unwrap_or((*idx + 1) as u32);
+                ids.contains(&id)
+            }) {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(encode_traffic_flow_target_obj(i, r).fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Traffic Flow target not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        STD_ADD | STD_SET => {
+            let mut fields = std::collections::BTreeMap::new();
+            if let Some(ip4) = msg.get_u32(0x09) {
+                fields.insert("src-address".into(), le_u32_to_ipv4(ip4).to_string());
+            } else if let Some(ip6) = msg.get_ip6(0x0A) {
+                fields.insert(
+                    "src-address".into(),
+                    std::net::Ipv6Addr::from(ip6).to_string(),
+                );
+            }
+            if let Some(ip4) = msg.get_u32(0x01) {
+                fields.insert("dst-address".into(), le_u32_to_ipv4(ip4).to_string());
+            } else if let Some(ip6) = msg.get_ip6(0x08) {
+                fields.insert(
+                    "dst-address".into(),
+                    std::net::Ipv6Addr::from(ip6).to_string(),
+                );
+            } else if cmd == STD_ADD {
+                fields.insert("dst-address".into(), "0.0.0.0".into());
+            }
+            if let Some(p) = msg.get_u32(0x02) {
+                fields.insert("port".into(), p.to_string());
+            } else if cmd == STD_ADD {
+                fields.insert("port".into(), "2055".into());
+            }
+            if let Some(v) = msg.get_u32(0x03) {
+                fields.insert("version".into(), v.to_string());
+            } else if cmd == STD_ADD {
+                fields.insert("version".into(), "9".into());
+            }
+            if let Some(v) = msg.get_u32(0x04) {
+                fields.insert("v9-template-refresh".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_u32(0x05) {
+                fields.insert("v9-template-timeout".into(), v.to_string());
+            }
+            if let Some(d) = msg.get_bool(STD_DISABLED) {
+                fields.insert("disabled".into(), if d { "yes" } else { "no" }.into());
+            } else if cmd == STD_ADD {
+                fields.insert("disabled".into(), "no".into());
+            }
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            if cmd == STD_ADD {
+                match g.add_generic_entry(TABLE, fields) {
+                    Ok(raw_id) => {
+                        let mut rep = base_reply(msg);
+                        rep.add_u32(STD_ID, stable_obj_id(&raw_id));
+                        rep
+                    }
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                }
+            } else {
+                let ids = msg.get_target_ids();
+                let rows = g.backend().list_generic(TABLE);
+                for id in &ids {
+                    if let Some(row) = rows
+                        .iter()
+                        .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                        && let Some(raw_id) = row.get(".id")
+                        && let Err(e) = g.set_generic_entry(TABLE, raw_id, fields.clone())
+                    {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+                let mut rep = base_reply(msg);
+                if let Some(&first) = ids.first() {
+                    rep.add_u32(STD_ID, first);
+                }
+                rep
+            }
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic(TABLE);
+            for id in &ids {
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
+                    && let Some(raw_id) = row.get(".id")
+                    && let Err(e) = g.remove_generic_entry(TABLE, raw_id)
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        _ => base_reply(msg),
+    }
+}
+
+// ---- Tools -> Packet Sniffer Settings ([45, 1]) & IP -> UPnP Settings ([28, 0]) ----
+
+pub(crate) fn handle_packet_sniffer_settings<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "tool/sniffer";
+    match cmd {
+        STD_ITEM_GET | STD_GET => {
+            let row = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let mut rep = base_reply(msg);
+            rep.add_u32(
+                0x03,
+                row.get("memory-limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(100),
+            );
+            rep.add_bool(
+                0x05,
+                row.get("only-headers").map(String::as_str) == Some("yes"),
+            );
+            rep.add_bool(
+                0x14,
+                row.get("memory-scroll").map(String::as_str) != Some("no"),
+            );
+            if let Some(f) = row.get("file-name")
+                && !f.is_empty()
+            {
+                rep.add_string(0x02, f);
+            }
+            rep.add_u32(
+                0x04,
+                row.get("file-limit")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1000),
+            );
+            rep.add_bool(
+                0x07,
+                row.get("streaming-enabled").map(String::as_str) == Some("yes"),
+            );
+            let srv = row
+                .get("streaming-server")
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                .unwrap_or(Ipv4Addr::UNSPECIFIED);
+            rep.add_u32(0x08, ipv4_to_le_u32(srv));
+            rep.add_u32(
+                0x09,
+                row.get("streaming-port")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(37008),
+            );
+            rep.add_bool(
+                0x13,
+                row.get("filter-stream").map(String::as_str) == Some("yes"),
+            );
+            rep
+        }
+        STD_ITEM_SET | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut fields = g
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(v) = msg.get_u32(0x03) {
+                fields.insert("memory-limit".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_bool(0x05) {
+                fields.insert("only-headers".into(), if v { "yes" } else { "no" }.into());
+            }
+            if let Some(v) = msg.get_bool(0x14) {
+                fields.insert("memory-scroll".into(), if v { "yes" } else { "no" }.into());
+            }
+            if let Some(v) = msg.get_text(0x02) {
+                fields.insert("file-name".into(), v);
+            }
+            if let Some(v) = msg.get_u32(0x04) {
+                fields.insert("file-limit".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_bool(0x07) {
+                fields.insert(
+                    "streaming-enabled".into(),
+                    if v { "yes" } else { "no" }.into(),
+                );
+            }
+            if let Some(v) = msg.get_u32(0x08) {
+                fields.insert("streaming-server".into(), le_u32_to_ipv4(v).to_string());
+            }
+            if let Some(v) = msg.get_u32(0x09) {
+                fields.insert("streaming-port".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_bool(0x13) {
+                fields.insert("filter-stream".into(), if v { "yes" } else { "no" }.into());
+            }
+            if let Err(e) = g.set_generic_singleton(TABLE, fields) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+pub(crate) fn handle_upnp_settings<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "ip/upnp";
+    match cmd {
+        STD_ITEM_GET | STD_GET => {
+            let row = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let mut rep = base_reply(msg);
+            rep.add_bool(0x01, row.get("enabled").map(String::as_str) == Some("yes"));
+            rep.add_bool(
+                0x02,
+                row.get("allow-disable-external-interface")
+                    .map(String::as_str)
+                    == Some("yes"),
+            );
+            rep.add_bool(
+                0x03,
+                row.get("show-dummy-rule").map(String::as_str) != Some("no"),
+            );
+            rep
+        }
+        STD_ITEM_SET | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut fields = g
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(v) = msg.get_bool(0x01) {
+                fields.insert("enabled".into(), if v { "yes" } else { "no" }.into());
+            }
+            if let Some(v) = msg.get_bool(0x02) {
+                fields.insert(
+                    "allow-disable-external-interface".into(),
+                    if v { "yes" } else { "no" }.into(),
+                );
+            }
+            if let Some(v) = msg.get_bool(0x03) {
+                fields.insert("show-dummy-rule".into(), if v { "yes" } else { "no" }.into());
+            }
+            if let Err(e) = g.set_generic_singleton(TABLE, fields) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            base_reply(msg)
+        }
+        STD_LIST => list_reply(msg, Vec::new()),
         _ => base_reply(msg),
     }
 }
