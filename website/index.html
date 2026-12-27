@@ -1,0 +1,867 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenROS-Rust — Router OS open-source, ditulis dengan Rust</title>
+  <meta name="description" content="Router OS open-source, ditulis dengan Rust: WebFig, console, API, dan WinBox 4. Lengkap dengan firewall, VPN, DHCP, SNMP, dan container OCI." />
+  <meta name="theme-color" content="#15100E" />
+
+  <!-- Open Graph & Social Preview (Branding/Preview media sosial.png) -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="OpenROS-Rust — Router OS open-source, ditulis dengan Rust" />
+  <meta property="og:description" content="Router OS open-source, ditulis dengan Rust: WebFig, console, API, dan WinBox 4." />
+  <meta property="og:url" content="https://dionipe.github.io/OpenROS-Rust/" />
+  <meta property="og:image" content="https://dionipe.github.io/OpenROS-Rust/assets/og-image.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="OpenROS-Rust — Router OS open-source, ditulis dengan Rust" />
+  <meta name="twitter:description" content="Router OS open-source, ditulis dengan Rust: WebFig, console, API, dan WinBox 4." />
+  <meta name="twitter:image" content="https://dionipe.github.io/OpenROS-Rust/assets/og-image.png" />
+
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+
+  <style>
+    :root {
+      /* Panduan Brand OpenROS-Rust */
+      --karat: #F27A35;
+      --karat-hover: #FF8C49;
+      --karat-tua: #B24A0F;
+      --arang: #15100E;
+      --panel: #1F1917;
+      --panel-hover: #27201D;
+      --krem: #F6EDE6;
+      --krem-muted: #B6AAA1;
+      --krem-dim: #8D8178;
+      --kertas: #FBF9F7;
+      --border: #302723;
+      --border-strong: #463A34;
+
+      --font-display: "Space Grotesk", system-ui, -apple-system, sans-serif;
+      --font-body: "Inter", system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      --container: 1080px;
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--arang);
+      color: var(--krem);
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-body);
+      font-size: 15.5px;
+      line-height: 1.6;
+      color: var(--krem);
+      background: var(--arang);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    img {
+      max-width: 100%;
+      display: block;
+    }
+
+    .wrap {
+      width: 100%;
+      max-width: var(--container);
+      margin: 0 auto;
+      padding: 0 28px;
+    }
+
+    /* Header Navigation */
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(21, 16, 14, 0.88);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid rgba(48, 39, 35, 0.55);
+    }
+
+    .nav-inner {
+      height: 70px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    /* Brand Logo (min 160px horizontal, clearspace >= half icon width) */
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 160px;
+      padding: 4px 0;
+    }
+
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      flex-shrink: 0;
+    }
+
+    .brand-wordmark {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 20px;
+      letter-spacing: -0.02em;
+      line-height: 1;
+      color: var(--krem);
+    }
+
+    .brand-wordmark span {
+      color: var(--karat);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 28px;
+      font-size: 14.5px;
+      font-weight: 500;
+      color: var(--krem-muted);
+    }
+
+    .nav-links a {
+      transition: color 0.15s ease;
+    }
+
+    .nav-links a:hover {
+      color: var(--krem);
+    }
+
+    /* Hero Section */
+    .hero {
+      padding: 58px 0 76px;
+    }
+
+    .version-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 7px;
+      background: #281F1B;
+      border: 1px solid #3A2C24;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--karat);
+      margin-bottom: 22px;
+    }
+
+    .hero h1 {
+      margin: 0 0 22px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: clamp(40px, 6vw, 66px);
+      line-height: 1.07;
+      letter-spacing: -0.03em;
+      color: var(--krem);
+      max-width: 820px;
+    }
+
+    .hero h1 .accent {
+      color: var(--karat);
+    }
+
+    .hero-sub {
+      margin: 0 0 32px;
+      font-size: 18px;
+      line-height: 1.58;
+      color: var(--krem-muted);
+      max-width: 580px;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 48px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 22px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-body);
+      font-size: 14.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+      border: 1px solid transparent;
+    }
+
+    .btn:active {
+      transform: translateY(1px);
+    }
+
+    .btn-primary {
+      background: var(--karat);
+      color: var(--arang);
+      border-color: var(--karat);
+    }
+
+    .btn-primary:hover {
+      background: var(--karat-hover);
+      border-color: var(--karat-hover);
+    }
+
+    .btn-secondary {
+      background: transparent;
+      color: var(--krem);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover {
+      background: var(--panel);
+      border-color: #63534A;
+    }
+
+    /* Screenshot Frames */
+    .showcase-frame {
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+
+    .showcase-frame img {
+      width: 100%;
+      height: auto;
+    }
+
+    /* Section Headings */
+    .section {
+      padding: 52px 0;
+    }
+
+    .section-title {
+      margin: 0 0 28px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: clamp(26px, 3.4vw, 34px);
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+      color: var(--krem);
+    }
+
+    /* Feature Grid (3x2 matching Halaman utama.png) */
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .feature-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 24px 24px 26px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .feature-card:hover {
+      border-color: var(--border-strong);
+      background: var(--panel-hover);
+    }
+
+    .feature-card h3 {
+      margin: 0 0 10px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.015em;
+      color: var(--krem);
+    }
+
+    .feature-card p {
+      margin: 0;
+      font-size: 14.5px;
+      line-height: 1.58;
+      color: var(--krem-muted);
+    }
+
+    /* WinBox 4 Split Section */
+    .winbox-split {
+      display: grid;
+      grid-template-columns: 0.92fr 1.65fr;
+      gap: 44px;
+      align-items: center;
+      padding: 64px 0;
+    }
+
+    .winbox-copy h2 {
+      margin: 0 0 16px;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: clamp(28px, 3.4vw, 36px);
+      line-height: 1.12;
+      letter-spacing: -0.025em;
+      color: var(--krem);
+    }
+
+    .winbox-copy p {
+      margin: 0;
+      font-size: 15.5px;
+      line-height: 1.62;
+      color: var(--krem-muted);
+    }
+
+    /* Upgrade Highlight Card (orange border matching Halaman utama.png) */
+    .upgrade-box {
+      background: var(--panel);
+      border: 1px solid var(--karat);
+      border-radius: var(--radius-lg);
+      padding: 30px 32px;
+    }
+
+    .upgrade-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 20px;
+      flex-wrap: wrap;
+    }
+
+    .upgrade-box h2 {
+      margin: 0;
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: clamp(21px, 2.5vw, 25px);
+      letter-spacing: -0.02em;
+      color: var(--krem);
+    }
+
+    .copy-btn {
+      background: #2A211E;
+      color: var(--krem-muted);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .copy-btn:hover {
+      color: var(--krem);
+      border-color: var(--karat);
+    }
+
+    .cli-block {
+      margin: 0;
+      padding: 20px 22px;
+      border-radius: var(--radius-sm);
+      background: var(--arang);
+      border: 1px solid #2A221F;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      line-height: 1.75;
+      color: var(--krem);
+      overflow-x: auto;
+    }
+
+    /* Release & Packages Section */
+    .release-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .release-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 22px 24px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .release-card h3 {
+      margin: 0 0 6px;
+      font-family: var(--font-display);
+      font-size: 17px;
+      color: var(--krem);
+    }
+
+    .release-card p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--krem-muted);
+    }
+
+    .release-meta {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--karat);
+      word-break: break-all;
+    }
+
+    .pkg-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 16px;
+    }
+
+    .pkg-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 11px;
+      border-radius: 6px;
+      background: var(--arang);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--krem-muted);
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .pkg-chip:hover {
+      border-color: var(--karat);
+      color: var(--krem);
+    }
+
+    /* Sponsors Section */
+    .sponsor-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .sponsor-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 22px 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 14px;
+      transition: border-color 0.15s ease;
+    }
+
+    .sponsor-card:hover {
+      border-color: var(--border-strong);
+    }
+
+    .sponsor-logo-mat {
+      width: 100%;
+      height: 92px;
+      border-radius: 9px;
+      background: var(--kertas);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px 18px;
+    }
+
+    .sponsor-logo-mat img {
+      max-height: 58px;
+      max-width: 100%;
+      width: auto;
+      object-fit: contain;
+    }
+
+    .sponsor-logo-mat img.square {
+      max-height: 68px;
+    }
+
+    .sponsor-name {
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 16px;
+      color: var(--krem);
+    }
+
+    .sponsor-links {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--karat);
+    }
+
+    .sponsor-links a:hover {
+      text-decoration: underline;
+    }
+
+    /* Footer */
+    .site-footer {
+      margin-top: 48px;
+      border-top: 1px solid var(--border);
+      padding: 28px 0 44px;
+      font-size: 13px;
+      color: var(--krem-dim);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .footer-links {
+      display: flex;
+      gap: 18px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+    }
+
+    .footer-links a:hover {
+      color: var(--krem);
+    }
+
+    /* Responsive */
+    @media (max-width: 900px) {
+      .feature-grid,
+      .sponsor-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .winbox-split {
+        grid-template-columns: 1fr;
+        gap: 28px;
+      }
+      .release-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 620px) {
+      .wrap {
+        padding: 0 18px;
+      }
+      .nav-links {
+        gap: 14px;
+        font-size: 13.5px;
+      }
+      .feature-grid,
+      .sponsor-grid {
+        grid-template-columns: 1fr;
+      }
+      .hero {
+        padding: 40px 0 52px;
+      }
+      .upgrade-box {
+        padding: 22px 20px;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Header -->
+  <header class="site-header">
+    <div class="wrap nav-inner">
+      <a class="brand" href="#" aria-label="OpenROS-Rust">
+        <svg class="brand-icon" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <polygon points="32,3 57,17.5 57,46.5 32,61 7,46.5 7,17.5" fill="#F27A35" stroke="#F27A35" stroke-width="2" stroke-linejoin="round" />
+          <path d="M18 24H37V17.5L48 26.5L37 35.5V29H18V24Z" fill="#15100E" />
+          <path d="M46 40H27V46.5L16 37.5L27 28.5V35H46V40Z" fill="#15100E" />
+        </svg>
+        <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
+      </a>
+      <nav class="nav-links" aria-label="Navigasi utama">
+        <a href="#fitur">Fitur</a>
+        <a href="#upgrade">Upgrade</a>
+        <a href="#rilis">Rilis</a>
+        <a href="#sponsor">Sponsor</a>
+        <a href="https://github.com/dionipe/OpenROS-Rust" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="wrap">
+        <a class="version-pill" id="hero-version-pill" href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">v0.3.10</a>
+
+        <h1>
+          Router OS open-source,<br />
+          ditulis dengan <span class="accent">Rust</span>
+        </h1>
+
+        <p class="hero-sub">
+          Kelola lewat WebFig, console, API, atau WinBox 4. Lengkap dengan
+          firewall, VPN, DHCP, SNMP, dan container OCI.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" id="hero-dl-btn" href="#rilis">Unduh v0.3.10</a>
+          <a class="btn btn-secondary" href="https://github.com/dionipe/OpenROS-Rust" target="_blank" rel="noopener">Lihat source code</a>
+        </div>
+
+        <div class="showcase-frame">
+          <img src="assets/webfig-preview.png" alt="Antarmuka WebFig OpenROS-Rust menampilkan System Resources, menu navigasi, Safe Mode, dan Quick Set" width="1600" height="690" />
+        </div>
+      </div>
+    </section>
+
+    <!-- Feature Grid: Yang ada di dalamnya -->
+    <section class="section" id="fitur">
+      <div class="wrap">
+        <h2 class="section-title">Yang ada di dalamnya</h2>
+        <div class="feature-grid">
+          <article class="feature-card">
+            <h3>WebFig</h3>
+            <p>Antarmuka web tema terang dan gelap, Safe Mode, Undo/Redo, dan Web Terminal.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Container OCI</h3>
+            <p>Tarik image dari Docker Hub atau GHCR, jalankan dengan crun.</p>
+          </article>
+          <article class="feature-card">
+            <h3>VPN</h3>
+            <p>WireGuard, SSTP, L2TP, PPTP, OpenVPN, dan PPPoE.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Monitoring</h3>
+            <p>Agent SNMPv1/v2c, Torch live, dan ekspor NetFlow v5/v9 serta IPFIX.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Jaringan</h3>
+            <p>DHCP Server dengan Setup Wizard, Simple Queues, dan Queue Tree.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Instalasi</h3>
+            <p>Installer disk dengan boot BIOS dan UEFI, serta upgrade atomik dengan rollback.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- WinBox 4 Compatibility -->
+    <section class="section" aria-label="Kompatibilitas WinBox 4">
+      <div class="wrap winbox-split">
+        <div class="winbox-copy">
+          <h2>Cocok dengan<br />WinBox 4</h2>
+          <p>
+            Buka Resources, Hardware, Disks, dan menu lain dari aplikasi yang
+            sudah Anda kenal.
+          </p>
+        </div>
+        <div class="showcase-frame">
+          <img src="assets/winbox4-preview.png" alt="OpenROS-Rust dibuka dari WinBox 4 menampilkan jendela Resources, Hardware PCI, dan Disks" width="1400" height="986" loading="lazy" />
+        </div>
+      </div>
+    </section>
+
+    <!-- Upgrade Box -->
+    <section class="section" id="upgrade">
+      <div class="wrap">
+        <div class="upgrade-box">
+          <div class="upgrade-hdr">
+            <h2>Upgrade tanpa kehilangan konfigurasi</h2>
+            <button class="copy-btn" type="button" onclick="copyUpgradeCmd(this)">Salin perintah</button>
+          </div>
+          <pre class="cli-block" id="upgrade-cli">/system package update check-for-updates
+/system package update install</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Releases & Modular Extra Packages -->
+    <section class="section" id="rilis">
+      <div class="wrap">
+        <h2 class="section-title">Rilis &amp; Paket (<span id="release-ver-label">v0.3.10</span>)</h2>
+        <div class="release-grid">
+          <div class="release-card">
+            <div>
+              <h3>ISO Instalasi (BIOS &amp; UEFI)</h3>
+              <p>Image bootable x86_64 untuk mesin fisik maupun VM (Proxmox, KVM, QEMU, VMware). Mendukung <code>/system install</code> ke disk.</p>
+            </div>
+            <div>
+              <div class="release-meta" id="iso-name">openros-rust-0.3.10-x86_64.iso</div>
+              <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
+                <a class="btn btn-primary" id="iso-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/openros-rust-0.3.10-x86_64.iso">Unduh ISO</a>
+                <a class="btn btn-secondary" id="sha-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/SHA256SUMS">SHA256SUMS</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="release-card">
+            <div>
+              <h3>Paket Upgrade Core (.orospkg)</h3>
+              <p>Arsip upgrade atomik untuk router yang sudah terinstal. Upload ke menu <strong>Files</strong> lalu reboot, atau jalankan update online via CLI/WinBox.</p>
+            </div>
+            <div>
+              <div class="release-meta" id="pkg-name">openros-rust-0.3.10-x86_64.orospkg</div>
+              <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
+                <a class="btn btn-primary" id="pkg-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/openros-rust-0.3.10-x86_64.orospkg">Unduh .orospkg</a>
+                <a class="btn btn-secondary" id="rel-page" href="https://github.com/dionipe/OpenROS-Rust/releases/tag/v0.3.10" target="_blank" rel="noopener">Catatan rilis</a>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="release-card" style="margin-top:18px">
+          <div>
+            <h3>Paket Ekstra Modular (OverlayFS)</h3>
+            <p>Pasang fitur tambahan secara terpisah tanpa mengubah sistem dasar lewat <code>/system package update download package=&lt;nama&gt;</code> atau unduh langsung:</p>
+            <div class="pkg-chips" id="extra-pkg-chips">
+              <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/container-0.3.10-x86_64.orospkg">container</a>
+              <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/user-manager-0.3.10-x86_64.orospkg">user-manager</a>
+              <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/proxy-lb-0.3.10-x86_64.orospkg">proxy-lb</a>
+              <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/iot-0.3.10-x86_64.orospkg">iot</a>
+              <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/ups-0.3.10-x86_64.orospkg">ups</a>
+              <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/gps-0.3.10-x86_64.orospkg">gps</a>
+              <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/ipv6-ra-0.3.10-x86_64.orospkg">ipv6-ra</a>
+              <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/extra-tools-0.3.10-x86_64.orospkg">extra-tools</a>
+              <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/all-extra-packages-0.3.10-x86_64.tar.gz">all-extra-packages.tar.gz</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Sponsors -->
+    <section class="section" id="sponsor">
+      <div class="wrap">
+        <h2 class="section-title">Sponsor</h2>
+        <div class="sponsor-grid">
+          <div class="sponsor-card">
+            <a class="sponsor-logo-mat" href="https://idve.cloud" target="_blank" rel="noopener">
+              <img src="assets/sponsor/idve.png" alt="IDVE Cloud" loading="lazy" />
+            </a>
+            <div class="sponsor-name">IDVE</div>
+            <div class="sponsor-links">
+              <a href="https://idve.cloud" target="_blank" rel="noopener">idve.cloud</a>
+            </div>
+          </div>
+
+          <div class="sponsor-card">
+            <a class="sponsor-logo-mat" href="https://idbsd.com" target="_blank" rel="noopener">
+              <img src="assets/sponsor/indobsd.png" alt="IndoBSD" loading="lazy" />
+            </a>
+            <div class="sponsor-name">IndoBSD</div>
+            <div class="sponsor-links">
+              <a href="https://idbsd.com" target="_blank" rel="noopener">idbsd.com</a>
+              <span>&middot;</span>
+              <a href="https://indobsd.id" target="_blank" rel="noopener">indobsd.id</a>
+            </div>
+          </div>
+
+          <div class="sponsor-card">
+            <a class="sponsor-logo-mat" href="https://nocs-system.com" target="_blank" rel="noopener">
+              <img class="square" src="assets/sponsor/noc-system.png" alt="NOCS System" loading="lazy" />
+            </a>
+            <div class="sponsor-name">NOCS</div>
+            <div class="sponsor-links">
+              <a href="https://nocs-system.com" target="_blank" rel="noopener">nocs-system.com</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="wrap">
+    <div class="site-footer">
+      <span>OpenROS-Rust adalah proyek independen dan tidak berafiliasi dengan MikroTik. RouterOS dan WinBox adalah merek milik MikroTik.</span>
+      <div class="footer-links">
+        <a href="https://github.com/dionipe/OpenROS-Rust" target="_blank" rel="noopener">github.com/dionipe/OpenROS-Rust</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    function copyUpgradeCmd(btn) {
+      const txt = document.getElementById("upgrade-cli").textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(() => {
+          btn.textContent = "Tersalin";
+          setTimeout(() => (btn.textContent = "Salin perintah"), 1800);
+        });
+      }
+    }
+
+    // Automatically refresh download links from latest GitHub Release
+    (async function hydrateLatestRelease() {
+      try {
+        const res = await fetch("https://api.github.com/repos/dionipe/OpenROS-Rust/releases/latest", {
+          headers: { Accept: "application/vnd.github+json" }
+        });
+        if (!res.ok) return;
+        const rel = await res.json();
+        const tag = rel.tag_name;
+        if (!tag) return;
+        document.getElementById("hero-version-pill").textContent = tag;
+        document.getElementById("hero-dl-btn").textContent = "Unduh " + tag;
+        document.getElementById("release-ver-label").textContent = tag;
+        if (rel.html_url) {
+          document.getElementById("hero-version-pill").href = rel.html_url;
+          document.getElementById("rel-page").href = rel.html_url;
+        }
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        const iso = assets.find((a) => a.name.startsWith("openros-rust-") && a.name.endsWith(".iso"));
+        const pkg = assets.find((a) => a.name.startsWith("openros-rust-") && a.name.endsWith(".orospkg"));
+        const sha = assets.find((a) => a.name === "SHA256SUMS");
+        if (iso) {
+          document.getElementById("iso-name").textContent = iso.name;
+          document.getElementById("iso-dl").href = iso.browser_download_url;
+        }
+        if (pkg) {
+          document.getElementById("pkg-name").textContent = pkg.name;
+          document.getElementById("pkg-dl").href = pkg.browser_download_url;
+        }
+        if (sha) {
+          document.getElementById("sha-dl").href = sha.browser_download_url;
+        }
+        const extras = assets.filter(
+          (a) => (!a.name.startsWith("openros-rust-") && a.name.endsWith(".orospkg")) || a.name.startsWith("all-extra-packages-")
+        );
+        if (extras.length) {
+          const wrap = document.getElementById("extra-pkg-chips");
+          wrap.innerHTML = "";
+          for (const a of extras) {
+            const el = document.createElement("a");
+            el.className = "pkg-chip";
+            el.href = a.browser_download_url;
+            el.textContent = a.name.replace(/-\d+\.\d+\.\d+-x86_64\.orospkg$/, "").replace(/-\d+\.\d+\.\d+-x86_64\.tar\.gz$/, ".tar.gz");
+            wrap.appendChild(el);
+          }
+        }
+      } catch (_) {
+        // Keep static v0.3.10 fallback links silently
+      }
+    })();
+  </script>
+</body>
+</html>
