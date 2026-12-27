@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
+pub mod container;
 pub mod packages;
 pub mod proxy_lb;
 

@@ -598,7 +598,7 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         to,
         [20, 3] | [20, 5] | [20, 7] | [20, 87] | [20, 42] | [20, 111] | [20, 44] | [20, 89]
     );
-    let is_live_tool = matches!(to, [22] | [26]);
+    let is_live_tool = matches!(to, [22] | [26] | [27, 15]);
     let is_torch = to == [45, 5];
     let is_readonly = matches!(
         to,
@@ -614,6 +614,8 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [54, 2]
             | [84, 1]
             | [100, 12]
+            | [146, 6]
+            | [146, 9]
     );
     let is_removable_only = matches!(to, [27, 103]);
     let mut cmds: Vec<(u32, bool)> = vec![
@@ -633,6 +635,11 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         cmds.push((1, false));
         cmds.push((2, false));
         cmds.push((3, false));
+    } else if to == [27, 53] {
+        // OVPN Export .ovpn (421/422/423) & Import .ovpn (401/402/403)
+        for op in [401, 402, 403, 421, 422, 423] {
+            cmds.push((op, true));
+        }
     } else if is_singleton {
         cmds.push((STD_ITEM_GET, false));
         cmds.push((STD_ITEM_SET, true));
@@ -702,7 +709,11 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             cmds.push((4, true)); // Clear Log Action
         }
         if to == [19, 1] {
-            cmds.push((1, true)); // Sign Certificate
+            cmds.push((1, true)); // Import Certificate
+            cmds.push((5, true)); // Export Certificate
+            cmds.push((9, true)); // Sign Start
+            cmds.push((10, false)); // Sign Cancel
+            cmds.push((11, false)); // Sign Poll
         }
         if to == [23, 0] {
             cmds.push((STD_SETUP, true)); // DHCP Setup Wizard
@@ -944,12 +955,14 @@ fn dispatch_message<B: SystemBackend>(
         ([58, 1], _) => vec![extra_packages::handle_gps(session, msg, cmd, engine)],
         ([54, 1], _) => vec![extra_packages::handle_ups(session, msg, cmd, engine)],
         ([54, 2], _) => vec![extra_packages::handle_ups_ports(msg, cmd)],
-        // Container ([146], [146, 1], [146, 3], [146, 4], [146, 5])
+        // Container ([146], [146, 1], [146, 3], [146, 4], [146, 5], [146, 6], [146, 9])
         ([146], _) => vec![extra_packages::handle_container_actions(session, msg, cmd, engine)],
         ([146, 1], _) => vec![extra_packages::handle_containers(session, msg, cmd, engine)],
         ([146, 3], _) => vec![extra_packages::handle_container_envs(msg, cmd, engine)],
         ([146, 4], _) => vec![extra_packages::handle_container_mounts(msg, cmd, engine)],
         ([146, 5], _) => vec![extra_packages::handle_container_config(msg, cmd, engine)],
+        ([146, 6], _) => vec![extra_packages::handle_container_logs(msg, cmd, engine)],
+        ([146, 9], _) => vec![extra_packages::handle_container_layers(msg, cmd)],
         // User Manager / FreeRADIUS ([100, 1..=13])
         ([100, 1], _) => vec![extra_packages::handle_userman_settings(msg, cmd, engine)],
         ([100, 2], _) => vec![extra_packages::handle_userman_advanced(msg, cmd, engine)],
@@ -1150,6 +1163,8 @@ fn dispatch_message<B: SystemBackend>(
         ([27, 33], _) => vec![windows::handle_l2tp_secrets(session, msg, cmd, engine)],
         ([27, 61], _) => vec![windows::handle_sstp_server(session, msg, cmd, engine)],
         ([27, 54], _) => vec![windows::handle_ovpn_servers(session, msg, cmd, engine)],
+        ([27, 53], _) => vec![windows::handle_ovpn_export_import(msg, cmd, engine)],
+        ([27, 15], _) => vec![windows::handle_pppoe_scan(msg, cmd, engine)],
         ([27, 12], _) => vec![windows::handle_pppoe_servers(session, msg, cmd, engine)],
         // Users ([13, 1]), Groups ([13, 2]), Policies ([13, 3])
         ([13, 1], _) => vec![handle_users(session, msg, cmd, engine)],
@@ -6087,7 +6102,7 @@ mod tests {
             .unwrap()
             .to_vec();
         assert_eq!(c_objs.len(), 1);
-        assert_eq!(c_objs[0].get_u32(0x05), Some(1)); // running
+        assert_eq!(c_objs[0].get_u32(0x05), Some(2)); // running (R)
 
         // 4. User Manager ([100, 3] Router + [100, 4] User + FreeRADIUS render)
         let mut r_addr = M2Message::new();
@@ -6161,5 +6176,92 @@ mod tests {
         };
         let radvd = extra_packages::render_radvd_conf(&nd_ifs, &nd_pfxs, &["ether1".into()]);
         assert!(radvd.contains("interface ether1") && radvd.contains("prefix 2001:db8:1::/64"));
+    }
+
+    #[test]
+    fn winbox_certificates_sign_ovpn_export_and_pppoe_scan() {
+        let mut eng = Engine::new(openros_sys::MockBackend::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "openros-ovpn-winbox-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        eng.set_files_dir(tmp_dir.clone());
+        let engine = Arc::new(Mutex::new(eng));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Certificates ([19, 1]) exposes built-in signed 'openros-tls' (u5b=1) immediately
+        let mut c_list = M2Message::new();
+        c_list.add_u32_array(SYS_TO, vec![19, 1]);
+        c_list.add_u32(SYS_CMD, STD_LIST);
+        let c_objs = dispatch_message(&mut session, &c_list, &engine)[0]
+            .get_msg_array(STD_OBJECTS)
+            .unwrap()
+            .to_vec();
+        assert!(
+            c_objs
+                .iter()
+                .any(|o| o.get_text(STD_NAME).as_deref() == Some("openros-tls")
+                    && o.get_u32(0x5B) == Some(1)
+                    && o.get_bool(0x5C) == Some(true)
+                    && o.get_bool(0x0C) == Some(true))
+        );
+
+        // 2. Add cert1 + Sign via cmd=9 -> u5b becomes 1 (selectable in OVPN Server!)
+        let mut c_add = M2Message::new();
+        c_add.add_u32_array(SYS_TO, vec![19, 1]);
+        c_add.add_u32(SYS_CMD, STD_ADD);
+        c_add.add_string(STD_NAME, "cert1");
+        c_add.add_string(0x71, "vpn.openros.local");
+        let c1_id = dispatch_message(&mut session, &c_add, &engine)[0]
+            .get_u32(STD_ID)
+            .unwrap();
+        let mut c_sign = M2Message::new();
+        c_sign.add_u32_array(SYS_TO, vec![19, 1]);
+        c_sign.add_u32(SYS_CMD, 9);
+        c_sign.add_u32(STD_ID, c1_id);
+        let sign_rep = dispatch_message(&mut session, &c_sign, &engine);
+        assert!(sign_rep[0].get_u32(SYS_ERRNO).is_none());
+        let c_objs2 = dispatch_message(&mut session, &c_list, &engine)[0]
+            .get_msg_array(STD_OBJECTS)
+            .unwrap()
+            .to_vec();
+        assert!(
+            c_objs2
+                .iter()
+                .any(|o| o.get_text(STD_NAME).as_deref() == Some("cert1")
+                    && o.get_u32(0x5B) == Some(1))
+        );
+
+        // 3. Add OVPN Server ([27, 54]) using signed cert1 + Export .ovpn ([27, 53] cmd=421)
+        let mut ov_add = M2Message::new();
+        ov_add.add_u32_array(SYS_TO, vec![27, 54]);
+        ov_add.add_u32(SYS_CMD, STD_ADD);
+        ov_add.add_string(STD_NAME, "ovpn-server1");
+        ov_add.add_u32(0xC9, 1194);
+        ov_add.add_u32(0xD1, c1_id);
+        let ov_rep = dispatch_message(&mut session, &ov_add, &engine);
+        assert!(ov_rep[0].get_u32(SYS_ERRNO).is_none());
+        let ov_id = ov_rep[0].get_u32(STD_ID).unwrap();
+
+        let mut ov_exp = M2Message::new();
+        ov_exp.add_u32_array(SYS_TO, vec![27, 53]);
+        ov_exp.add_u32(SYS_CMD, 421);
+        ov_exp.add_u32(0x1AC, ov_id);
+        ov_exp.add_string(0x1A8, "vpn.dionipe.id");
+        let exp_rep = dispatch_message(&mut session, &ov_exp, &engine);
+        assert!(exp_rep[0].get_u32(SYS_ERRNO).is_none());
+        let ovpn_txt = std::fs::read_to_string(tmp_dir.join("ovpn-server1.ovpn")).unwrap();
+        assert!(ovpn_txt.contains("remote vpn.dionipe.id 1194"));
+
+        // 4. PPPoE AC Scan ([27, 15] STD_START) returns no error
+        let mut scan_req = M2Message::new();
+        scan_req.add_u32_array(SYS_TO, vec![27, 15]);
+        scan_req.add_u32(SYS_CMD, STD_START);
+        scan_req.add_u32(0x01, 1);
+        let scan_rep = dispatch_message(&mut session, &scan_req, &engine);
+        assert!(scan_rep[0].get_u32(SYS_ERRNO).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

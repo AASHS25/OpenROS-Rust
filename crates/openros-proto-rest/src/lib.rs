@@ -367,6 +367,90 @@ pub fn handle_http_request<B: SystemBackend>(
         );
     }
 
+    // Container Start/Stop/Restart/Repull action endpoint for WebFig
+    if menu_path == "container/action" && req.method == "POST" {
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON {\"action\":\"start|stop|restart|repull\",\"id\":\"...\"}"}),
+            );
+        };
+        let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let target_id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let mut guard = engine.lock().expect("engine mutex poisoned");
+        let live = guard.files_dir() == std::path::Path::new("/rw/files");
+        let rows = guard.backend().list_generic("container/list");
+        let Some(row) = rows
+            .iter()
+            .find(|r| r.get(".id").map(String::as_str) == Some(target_id) || r.get("name").map(String::as_str) == Some(target_id))
+            .cloned()
+        else {
+            return HttpResponse::json(404, "Not Found", &json!({"error": 404, "message": "container not found"}));
+        };
+        let raw_id = row.get(".id").cloned().unwrap_or_default();
+        let name = row.get("name").cloned().unwrap_or_else(|| "container1".into());
+        let root_dir = openros_engine::container::resolve_root_dir(
+            &name,
+            row.get("root-dir").map(String::as_str).unwrap_or(""),
+        );
+        let cfg_row = guard.backend().list_generic("container/config").into_iter().next().unwrap_or_default();
+        let spec = openros_engine::container::ContainerSpec {
+            name: name.clone(),
+            remote_image: row.get("remote-image").cloned().unwrap_or_default(),
+            file: row.get("file").cloned().unwrap_or_default(),
+            root_dir: root_dir.clone(),
+            entrypoint: row.get("entrypoint").cloned().unwrap_or_default(),
+            cmd: row.get("cmd").cloned().unwrap_or_default(),
+            hostname: row.get("hostname").cloned().unwrap_or_else(|| name.clone()),
+            start_on_boot: row.get("start-on-boot").map(String::as_str) == Some("yes"),
+            envs: Vec::new(),
+            mounts: Vec::new(),
+            registry_user: cfg_row.get("username").cloned().unwrap_or_default(),
+            registry_pass: cfg_row.get("password").cloned().unwrap_or_default(),
+        };
+        let res: Result<String, String> = match action {
+            "start" => {
+                if live {
+                    openros_engine::container::start_container(spec)
+                } else {
+                    Ok("running".into())
+                }
+            }
+            "stop" => {
+                if live {
+                    openros_engine::container::stop_container(&name, &root_dir);
+                }
+                Ok("stopped".into())
+            }
+            "restart" => {
+                if live {
+                    openros_engine::container::stop_container(&name, &root_dir);
+                    openros_engine::container::start_container(spec)
+                } else {
+                    Ok("running".into())
+                }
+            }
+            "repull" => {
+                if live {
+                    openros_engine::container::repull_container(spec).map(|_| "extracting".into())
+                } else {
+                    Ok("extracting".into())
+                }
+            }
+            _ => Err("unsupported container action".into()),
+        };
+        return match res {
+            Ok(st) => {
+                let mut patch = BTreeMap::new();
+                patch.insert("status".into(), st.clone());
+                let _ = guard.set_generic_entry("container/list", &raw_id, patch);
+                HttpResponse::json(200, "OK", &json!({"ok": true, "status": st}))
+            }
+            Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),
+        };
+    }
+
     // Generic table CRUD for WebFig extra-package panels: /rest/generic/<table_path>[/<id>]
     if let Some(rest_table) = menu_path.strip_prefix("generic/") {
         return handle_generic_rest(&req.method, rest_table, &req.body, engine);
@@ -570,11 +654,27 @@ fn handle_generic_rest<B: SystemBackend>(
 ) -> HttpResponse {
     match method {
         "GET" => {
-            let rows = engine
-                .lock()
-                .expect("engine mutex poisoned")
-                .backend()
-                .list_generic(rest_table);
+            let (mut rows, live) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                (
+                    guard.backend().list_generic(rest_table),
+                    guard.files_dir() == std::path::Path::new("/rw/files"),
+                )
+            };
+            if rest_table == "container/list" && live {
+                let crun_states = openros_engine::container::live_crun_states();
+                for r in &mut rows {
+                    if let Some(name) = r.get("name").cloned() {
+                        let cname = openros_engine::container::safe_container_name(&name);
+                        if let Some((st, _)) = crun_states.get(&cname) {
+                            r.insert("status".into(), st.clone());
+                        } else if let Some(rt) = openros_engine::container::get_runtime_state(&name)
+                        {
+                            r.insert("status".into(), rt.status);
+                        }
+                    }
+                }
+            }
             HttpResponse::json(200, "OK", &json!(rows))
         }
         "PUT" => {

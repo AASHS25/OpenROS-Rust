@@ -945,11 +945,17 @@ const VIEWS = {
       { id:'list', label:'Containers', endpoint:'/rest/generic/container/list', cols:[
         {k:'name',l:'Name'},{k:'status',l:'Status'},{k:'remote-image',l:'Remote Image'},{k:'root-dir',l:'Root Dir'},{k:'comment',l:'Comment'}
       ], fields:[
-        {k:'name',l:'Name',req:true,def:'app1'},{k:'remote-image',l:'Remote Image',placeholder:'alpine:latest'},{k:'root-dir',l:'Root Dir',def:'/rw/containers/app1'},{k:'entrypoint',l:'Entrypoint'},{k:'cmd',l:'Cmd'},{k:'comment',l:'Comment'}
+        {k:'name',l:'Name',req:true,def:'app1'},{k:'remote-image',l:'Remote Image (e.g. alpine:latest)',placeholder:'alpine:latest (blank = BusyBox)'},{k:'root-dir',l:'Root Dir',def:'/rw/containers/app1'},{k:'entrypoint',l:'Entrypoint'},{k:'cmd',l:'Cmd'},{k:'comment',l:'Comment'}
       ]},
       { id:'mounts', label:'Mounts', endpoint:'/rest/generic/container/mounts', cols:[{k:'name',l:'Name'},{k:'src',l:'Src'},{k:'dst',l:'Dst'}], fields:[{k:'name',l:'Name',req:true},{k:'src',l:'Src',req:true},{k:'dst',l:'Dst',req:true}]},
       { id:'envs', label:'Envs', endpoint:'/rest/generic/container/envs', cols:[{k:'name',l:'List'},{k:'key',l:'Key'},{k:'value',l:'Value'}], fields:[{k:'name',l:'List',req:true},{k:'key',l:'Key',req:true},{k:'value',l:'Value'}]},
       { id:'cfg', label:'Config', kind:'singleton', endpoint:'/rest/generic/container/config', fields:[{k:'layer-dir',l:'Layer Dir',def:'/rw/containers/layers'},{k:'tmp-dir',l:'Tmp Dir',def:'/rw/containers/tmp'},{k:'username',l:'Registry Username'}]}
+    ],
+    actions:[
+      { label:'Start Selected', fn:()=>containerAction('start') },
+      { label:'Stop Selected', fn:()=>containerAction('stop') },
+      { label:'Restart Selected', fn:()=>containerAction('restart') },
+      { label:'Repull Image', fn:()=>containerAction('repull') }
     ]
   },
 
@@ -1852,6 +1858,19 @@ async function quickExec(cmd){
     const r = await api('POST','/rest/exec',{command:cmd});
     toast(r.text ? r.text.split('\n')[0].slice(0,90) : 'Command executed');
     pollOverview();
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function containerAction(action){
+  const ids = [...selectedIds];
+  if(!ids.length && currentRows.length === 1) ids.push(currentRows[0]['.id'] || currentRows[0].name);
+  if(!ids.length){ toast('Select a container row first', true); return; }
+  try{
+    for(const id of ids){
+      const r = await api('POST','/rest/container/action',{action, id});
+      toast(`Container ${action}: ${r.status || 'ok'}`);
+    }
     refreshCurrent();
   }catch(e){ toast(e.message, true); }
 }

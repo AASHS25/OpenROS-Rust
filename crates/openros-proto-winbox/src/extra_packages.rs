@@ -721,51 +721,138 @@ const CONTAINER_CONFIG_TABLE: &str = "container/config";
 const CONTAINER_MOUNTS_TABLE: &str = "container/mounts";
 const CONTAINER_ENVS_TABLE: &str = "container/envs";
 
-fn live_running_containers() -> std::collections::BTreeSet<String> {
-    let mut running = std::collections::BTreeSet::new();
-    if !Path::new("/usr/bin/crun").exists() {
-        return running;
+fn container_status_to_u5(status: &str) -> u32 {
+    match status {
+        "starting" => 1,
+        "running" => 2,
+        "stopping" => 3,
+        "extracting" => 4,
+        "deleting" => 5,
+        "failed" => 6,
+        _ => 0, // stopped (S)
     }
-    if let Ok(out) = Command::new("/usr/bin/crun")
-        .args(["--root", "/run/crun", "list", "-q"])
-        .output()
-        && out.status.success()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let t = line.trim();
-            if !t.is_empty() {
-                running.insert(t.to_string());
-            }
-        }
+}
+
+fn build_container_spec_from_engine<B: SystemBackend>(
+    guard: &Engine<B>,
+    row: &BTreeMap<String, String>,
+) -> openros_engine::container::ContainerSpec {
+    let name = row
+        .get("name")
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "container1".into());
+    let root_dir = openros_engine::container::resolve_root_dir(
+        &name,
+        row.get("root-dir").map(String::as_str).unwrap_or(""),
+    );
+    let cfg_row = guard
+        .backend()
+        .list_generic(CONTAINER_CONFIG_TABLE)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let envs = guard
+        .backend()
+        .list_generic(CONTAINER_ENVS_TABLE)
+        .into_iter()
+        .filter(|e| !parse_bool_yes(e, "disabled", false))
+        .filter_map(|e| {
+            let k = e.get("key")?.clone();
+            let v = e.get("value").cloned().unwrap_or_default();
+            (!k.is_empty()).then_some((k, v))
+        })
+        .collect();
+    let mounts = guard
+        .backend()
+        .list_generic(CONTAINER_MOUNTS_TABLE)
+        .into_iter()
+        .filter(|m| !parse_bool_yes(m, "disabled", false))
+        .filter_map(|m| {
+            let src = m.get("src")?.clone();
+            let dst = m.get("dst")?.clone();
+            let ro = parse_u32_field(&m, "mode", 0) % 2 == 1;
+            (!src.is_empty() && !dst.is_empty()).then_some((src, dst, ro))
+        })
+        .collect();
+    openros_engine::container::ContainerSpec {
+        name: name.clone(),
+        remote_image: row.get("remote-image").cloned().unwrap_or_default(),
+        file: row.get("file").cloned().unwrap_or_default(),
+        root_dir,
+        entrypoint: row.get("entrypoint").cloned().unwrap_or_default(),
+        cmd: row.get("cmd").cloned().unwrap_or_default(),
+        hostname: row.get("hostname").cloned().unwrap_or(name),
+        start_on_boot: parse_bool_yes(row, "start-on-boot", false),
+        envs,
+        mounts,
+        registry_user: cfg_row.get("username").cloned().unwrap_or_default(),
+        registry_pass: cfg_row.get("password").cloned().unwrap_or_default(),
     }
-    running
 }
 
 fn encode_container_obj(
     row: &BTreeMap<String, String>,
     idx: usize,
-    running_set: &std::collections::BTreeSet<String>,
+    crun_states: &BTreeMap<String, (String, u32)>,
+    live: bool,
 ) -> M2Message {
     let mut o = M2Message::new();
     let name = row.get("name").map(String::as_str).unwrap_or("container1");
-    let is_running = running_set.contains(name)
-        || row.get("status").map(String::as_str) == Some("running");
-    let status_code: u32 = if is_running { 1 } else { 0 };
+    let cname = openros_engine::container::safe_container_name(name);
+    let root_dir = openros_engine::container::resolve_root_dir(
+        name,
+        row.get("root-dir").map(String::as_str).unwrap_or(""),
+    );
+
+    let (status_str, pid) = if let Some((st, p)) = crun_states.get(&cname) {
+        (st.as_str(), *p)
+    } else if let Some(rt) = openros_engine::container::get_runtime_state(name) {
+        (
+            match rt.status.as_str() {
+                "extracting" => "extracting",
+                "starting" => "starting",
+                "stopping" => "stopping",
+                "failed" => "failed",
+                "running" if !live => "running",
+                _ => "stopped",
+            },
+            0,
+        )
+    } else if !live {
+        (row.get("status").map(String::as_str).unwrap_or("stopped"), 0)
+    } else {
+        ("stopped", 0)
+    };
+
     o.add_u32(STD_ID, row_obj_id(row, idx));
     o.add_string(STD_NAME, name);
-    o.add_u32(0x05, status_code); // 0=stopped, 1=running
+    o.add_u32(0x05, container_status_to_u5(status_str));
+    let remote = row.get("remote-image").map(String::as_str).unwrap_or("");
+    o.add_string(0x13, remote);
+    if !remote.is_empty() {
+        o.add_string(0x03, remote); // Tag column
+    }
+    o.add_string(0x06, "linux"); // OS
     o.add_string(
-        0x13,
-        row.get("remote-image").map(String::as_str).unwrap_or(""),
-    );
+        0x07,
+        if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "amd64"
+        },
+    ); // Arch
     o.add_bool(0x27, parse_bool_yes(row, "check-certificate", false));
+    o.add_string(0x11, root_dir.display().to_string());
     o.add_string(
-        0x11,
-        row.get("root-dir")
+        0x0D,
+        row.get("hostname")
             .map(String::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&format!("/rw/containers/{name}")),
+            .unwrap_or(name),
     );
+    o.add_bool(0x15, parse_bool_yes(row, "start-on-boot", false));
+    o.add_bool(0x12, true); // Logging enabled
     if let Some(ep) = row.get("entrypoint").filter(|s| !s.is_empty()) {
         o.add_string(0x3F, ep);
     }
@@ -774,6 +861,14 @@ fn encode_container_obj(
     }
     if let Some(c) = row.get("comment").filter(|s| !s.is_empty()) {
         o.add_string(STD_COMMENT, c);
+    }
+    if live {
+        if let Ok(cfg_txt) = fs::read_to_string(root_dir.join("config.json")) {
+            o.add_string(0x1E, cfg_txt); // Config JSON tab
+        }
+        if pid > 0 {
+            o.add_u64(0x19, openros_engine::container::process_rss_bytes(pid)); // Memory Current
+        }
     }
     o
 }
@@ -794,15 +889,15 @@ pub(crate) fn handle_containers<B: SystemBackend>(
                     is_live_router(&guard),
                 )
             };
-            let running = if live {
-                live_running_containers()
+            let crun_states = if live {
+                openros_engine::container::live_crun_states()
             } else {
-                std::collections::BTreeSet::new()
+                BTreeMap::new()
             };
             let objs: Vec<M2Message> = rows
                 .iter()
                 .enumerate()
-                .map(|(i, r)| encode_container_obj(r, i, &running))
+                .map(|(i, r)| encode_container_obj(r, i, &crun_states, live))
                 .collect();
             list_reply(msg, objs)
         }
@@ -817,10 +912,10 @@ pub(crate) fn handle_containers<B: SystemBackend>(
                     is_live_router(&guard),
                 )
             };
-            let running = if live {
-                live_running_containers()
+            let crun_states = if live {
+                openros_engine::container::live_crun_states()
             } else {
-                std::collections::BTreeSet::new()
+                BTreeMap::new()
             };
             let Some((idx, row)) = rows
                 .iter()
@@ -831,7 +926,7 @@ pub(crate) fn handle_containers<B: SystemBackend>(
             };
             let mut rep = base_reply(msg);
             rep.fields
-                .extend(encode_container_obj(row, idx, &running).fields);
+                .extend(encode_container_obj(row, idx, &crun_states, live).fields);
             rep
         }
         STD_ADD => {
@@ -852,6 +947,9 @@ pub(crate) fn handle_containers<B: SystemBackend>(
                 "remote-image".into(),
                 msg.get_text(0x13).unwrap_or_default(),
             );
+            if let Some(f) = msg.get_text(0x01).filter(|s| !s.is_empty()) {
+                row.insert("file".into(), f);
+            }
             row.insert(
                 "check-certificate".into(),
                 if msg.get_bool(0x27).unwrap_or(false) {
@@ -862,6 +960,12 @@ pub(crate) fn handle_containers<B: SystemBackend>(
                 .into(),
             );
             row.insert("root-dir".into(), root_dir);
+            if let Some(h) = msg.get_text(0x0D).filter(|s| !s.is_empty()) {
+                row.insert("hostname".into(), h);
+            }
+            if let Some(b) = msg.get_bool(0x15) {
+                row.insert("start-on-boot".into(), if b { "yes" } else { "no" }.into());
+            }
             if let Some(v) = msg.get_text(0x3F) {
                 row.insert("entrypoint".into(), v);
             }
@@ -872,14 +976,31 @@ pub(crate) fn handle_containers<B: SystemBackend>(
                 row.insert("comment".into(), c);
             }
             let live = is_live_router(&guard);
+            let spec = build_container_spec_from_engine(&guard, &row);
             match guard.add_generic_entry(CONTAINER_TABLE, row) {
                 Ok(raw_id) => {
-                    if live && Path::new("/usr/sbin/openros-container").exists() {
-                        let bundle_cfg = format!("/rw/containers/{name}/config.json");
-                        if !Path::new(&bundle_cfg).exists() {
-                            let _ = Command::new("/usr/sbin/openros-container")
-                                .args(["spec", &name])
-                                .status();
+                    if live {
+                        if !spec.remote_image.trim().is_empty() {
+                            let cname = spec.name.clone();
+                            openros_engine::container::set_runtime_state(&cname, "extracting", "");
+                            std::thread::spawn(move || {
+                                match openros_engine::container::prepare_bundle(&spec, false) {
+                                    Ok(()) => openros_engine::container::set_runtime_state(
+                                        &spec.name, "stopped", "",
+                                    ),
+                                    Err(e) => {
+                                        openros_engine::container::append_container_log(
+                                            &spec.root_dir,
+                                            &format!("PULL ERROR: {e}"),
+                                        );
+                                        openros_engine::container::set_runtime_state(
+                                            &spec.name, "failed", &e,
+                                        );
+                                    }
+                                }
+                            });
+                        } else {
+                            let _ = openros_engine::container::prepare_bundle(&spec, false);
                         }
                     }
                     let mut rep = base_reply(msg);
@@ -906,6 +1027,12 @@ pub(crate) fn handle_containers<B: SystemBackend>(
                     }
                     if let Some(v) = msg.get_text(0x11) {
                         patch.insert("root-dir".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x0D) {
+                        patch.insert("hostname".into(), v);
+                    }
+                    if let Some(v) = msg.get_bool(0x15) {
+                        patch.insert("start-on-boot".into(), if v { "yes" } else { "no" }.into());
                     }
                     if let Some(v) = msg.get_text(0x3F) {
                         patch.insert("entrypoint".into(), v);
@@ -936,13 +1063,12 @@ pub(crate) fn handle_containers<B: SystemBackend>(
                 if let Some(existing) = find_row_by_obj_id(&rows, *id)
                     && let Some(raw_id) = existing.get(".id").cloned()
                 {
-                    if live
-                        && let Some(name) = existing.get("name")
-                        && Path::new("/usr/sbin/openros-container").exists()
-                    {
-                        let _ = Command::new("/usr/sbin/openros-container")
-                            .args(["stop", name])
-                            .status();
+                    if live && let Some(name) = existing.get("name") {
+                        let root_dir = openros_engine::container::resolve_root_dir(
+                            name,
+                            existing.get("root-dir").map(String::as_str).unwrap_or(""),
+                        );
+                        openros_engine::container::stop_container(name, &root_dir);
                     }
                     let _ = guard.remove_generic_entry(CONTAINER_TABLE, &raw_id);
                 }
@@ -975,50 +1101,31 @@ pub(crate) fn handle_container_actions<B: SystemBackend>(
         let Some(raw_id) = existing.get(".id").cloned() else {
             continue;
         };
-        let name = existing
-            .get("name")
-            .cloned()
-            .unwrap_or_else(|| "container1".into());
+        let spec = build_container_spec_from_engine(&guard, existing);
+        let name = spec.name.clone();
         match cmd {
             2 => {
                 // Start
-                if live {
-                    if !Path::new("/usr/sbin/openros-container").exists() {
-                        return error_reply(
-                            msg,
-                            ERR_FAILED,
-                            "container package not installed (install container-*.orospkg)",
-                        );
+                let next_status = if live {
+                    match openros_engine::container::start_container(spec) {
+                        Ok(st) => st,
+                        Err(e) => return error_reply(msg, ERR_FAILED, &e),
                     }
-                    let out = Command::new("/usr/sbin/openros-container")
-                        .args(["start", &name])
-                        .output();
-                    if let Ok(o) = out
-                        && !o.status.success()
-                    {
-                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                        return error_reply(
-                            msg,
-                            ERR_FAILED,
-                            if err.is_empty() {
-                                "failed to start container"
-                            } else {
-                                &err
-                            },
-                        );
-                    }
-                }
+                } else {
+                    "running".into()
+                };
                 let mut patch = BTreeMap::new();
-                patch.insert("status".into(), "running".into());
+                patch.insert("status".into(), next_status.clone());
                 let _ = guard.set_generic_entry(CONTAINER_TABLE, &raw_id, patch);
-                guard.record_log("container,info", format!("started container '{name}'"));
+                guard.record_log(
+                    "container,info",
+                    format!("container '{name}' -> {next_status}"),
+                );
             }
             3 => {
                 // Stop
-                if live && Path::new("/usr/sbin/openros-container").exists() {
-                    let _ = Command::new("/usr/sbin/openros-container")
-                        .args(["stop", &name])
-                        .status();
+                if live {
+                    openros_engine::container::stop_container(&name, &spec.root_dir);
                 }
                 let mut patch = BTreeMap::new();
                 patch.insert("status".into(), "stopped".into());
@@ -1027,15 +1134,99 @@ pub(crate) fn handle_container_actions<B: SystemBackend>(
             }
             4 => {
                 // Repull
+                if live {
+                    if let Err(e) = openros_engine::container::repull_container(spec) {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
                 guard.record_log(
                     "container,info",
-                    format!("repull requested for container '{name}'"),
+                    format!("repulling image for container '{name}'"),
+                );
+            }
+            8 => {
+                // Restart
+                let next_status = if live {
+                    openros_engine::container::stop_container(&name, &spec.root_dir);
+                    match openros_engine::container::start_container(spec) {
+                        Ok(st) => st,
+                        Err(e) => return error_reply(msg, ERR_FAILED, &e),
+                    }
+                } else {
+                    "running".into()
+                };
+                let mut patch = BTreeMap::new();
+                patch.insert("status".into(), next_status.clone());
+                let _ = guard.set_generic_entry(CONTAINER_TABLE, &raw_id, patch);
+                guard.record_log(
+                    "container,info",
+                    format!("restarted container '{name}' -> {next_status}"),
                 );
             }
             _ => {}
         }
     }
     base_reply(msg)
+}
+
+pub(crate) fn handle_container_logs<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    if cmd != STD_LIST {
+        return base_reply(msg);
+    }
+    let (rows, live) = {
+        let guard = engine.lock().expect("engine mutex poisoned");
+        (
+            guard.backend().list_generic(CONTAINER_TABLE),
+            is_live_router(&guard),
+        )
+    };
+    let mut objs = Vec::new();
+    let mut seq = 1u32;
+    if live {
+        for (i, r) in rows.iter().enumerate() {
+            let cid = row_obj_id(r, i);
+            let name = r.get("name").map(String::as_str).unwrap_or("container1");
+            let root_dir = openros_engine::container::resolve_root_dir(
+                name,
+                r.get("root-dir").map(String::as_str).unwrap_or(""),
+            );
+            for (ts, line) in openros_engine::container::read_container_log_lines(&root_dir, 80) {
+                let mut o = M2Message::new();
+                o.add_u32(STD_ID, seq);
+                o.add_u32(0x190, ts);
+                o.add_u32(0x191, cid);
+                o.add_string(0x192, line);
+                objs.push(o);
+                seq = seq.saturating_add(1);
+            }
+        }
+    }
+    list_reply(msg, objs)
+}
+
+pub(crate) fn handle_container_layers(msg: &M2Message, cmd: u32) -> M2Message {
+    if cmd != STD_LIST {
+        return base_reply(msg);
+    }
+    let mut objs = Vec::new();
+    if let Ok(rd) = fs::read_dir(openros_engine::container::LAYERS_DIR) {
+        for (idx, ent) in rd.flatten().enumerate() {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, (idx + 1) as u32);
+            o.add_string(STD_NAME, fname);
+            o.add_string(0x1F6, openros_engine::container::LAYERS_DIR);
+            o.add_u64(0x1F7, size);
+            o.add_u32(0x1F9, 0); // Layer
+            objs.push(o);
+        }
+    }
+    list_reply(msg, objs)
 }
 
 pub(crate) fn handle_container_config<B: SystemBackend>(

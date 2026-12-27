@@ -8486,6 +8486,92 @@ pub(crate) fn handle_snmp_traps(msg: &M2Message, cmd: u32) -> M2Message {
     list_reply(msg, vec![o])
 }
 
+const BUILTIN_TLS_CERT_ID: u32 = 0x7FFF_0001;
+const BUILTIN_TLS_CERT_NAME: &str = "openros-tls";
+
+fn encode_cert_obj(idx: usize, r: &std::collections::BTreeMap<String, String>) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    let name = r.get("name").map(String::as_str).unwrap_or("cert");
+    let cn = r.get("common-name").map(String::as_str).unwrap_or(name);
+    let has_cert = r
+        .get("fingerprint")
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+        || r.get("status").map(String::as_str) == Some("signed");
+    let trusted = r.get("trusted").map(String::as_str) == Some("yes") || has_cert;
+
+    o.add_u32(STD_ID, id);
+    o.add_string(STD_NAME, name);
+    // u5b (slot "type"): 1 = signed certificate with private key (required by OVPN/SSTP/IPsec dropdowns!), 0 = template
+    o.add_u32(0x5B, if has_cert { 1 } else { 0 });
+    o.add_u32(0x25, if has_cert { 8 } else { 16 });
+    o.add_string(0x71, cn); // Common Name
+    if let Some(v) = r.get("country").filter(|s| !s.is_empty()) {
+        o.add_string(0x6C, v);
+    }
+    if let Some(v) = r.get("state").filter(|s| !s.is_empty()) {
+        o.add_string(0x6D, v);
+    }
+    if let Some(v) = r.get("locality").filter(|s| !s.is_empty()) {
+        o.add_string(0x6E, v);
+    }
+    if let Some(v) = r.get("organization").filter(|s| !s.is_empty()) {
+        o.add_string(0x6F, v);
+    }
+    if let Some(v) = r.get("unit").filter(|s| !s.is_empty()) {
+        o.add_string(0x70, v);
+    }
+    let ks = r
+        .get("key-size")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(2048);
+    o.add_u32(0x67, ks);
+    let dv = r
+        .get("days-valid")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(365);
+    o.add_u32(0x75, dv);
+    if let Some(fp) = r.get("fingerprint").filter(|s| !s.is_empty()) {
+        o.add_string(0x74, fp);
+    }
+    // RouterOS 7 Certificate flags (K=b5c, A=bfb, I=b5f, T=bc) & Issuer (S8e)
+    o.add_bool(0x5C, has_cert); // K (private key)
+    o.add_bool(0xFB, has_cert); // A (authority)
+    o.add_bool(0x5F, has_cert); // I (issued)
+    o.add_bool(0x0C, trusted); // T (trusted)
+    if has_cert {
+        let issuer = r
+            .get("issuer")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("CN={cn}"));
+        o.add_string_array(0x8E, vec![issuer]);
+    }
+    o
+}
+
+fn builtin_tls_cert_obj() -> M2Message {
+    let mut o = M2Message::new();
+    o.add_u32(STD_ID, BUILTIN_TLS_CERT_ID);
+    o.add_string(STD_NAME, BUILTIN_TLS_CERT_NAME);
+    o.add_u32(0x5B, 1); // signed cert with private key -> selectable in OVPN/SSTP/IPsec!
+    o.add_u32(0x25, 8);
+    o.add_string(0x71, "OpenROS-Rust");
+    o.add_string(0x6F, "OpenROS-Rust");
+    o.add_u32(0x67, 2048);
+    o.add_u32(0x75, 3650);
+    o.add_bool(0x5C, true); // K
+    o.add_bool(0xFB, true); // A
+    o.add_bool(0x5F, true); // I
+    o.add_bool(0x0C, true); // T
+    o.add_string_array(0x8E, vec!["CN=OpenROS-Rust".into()]);
+    o
+}
+
 pub(crate) fn handle_certificates<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -8493,79 +8579,105 @@ pub(crate) fn handle_certificates<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
     match cmd {
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
         STD_LIST => {
             let rows = {
                 let g = engine.lock().expect("engine mutex poisoned");
                 g.backend().list_generic("certificate")
             };
             let mut objs = Vec::new();
+            // Always expose built-in self-signed router certificate so OVPN/SSTP have a valid cert immediately
+            if !rows
+                .iter()
+                .any(|r| r.get("name").map(String::as_str) == Some(BUILTIN_TLS_CERT_NAME))
+            {
+                objs.push(builtin_tls_cert_obj());
+            }
             for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                o.add_u32(STD_ID, id);
-                o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("cert"));
-                let has_cert = r
-                    .get("fingerprint")
-                    .map(|s| !s.is_empty())
-                    .unwrap_or(false)
-                    || r.get("status").map(String::as_str) == Some("signed");
-                o.add_u32(0x5B, if has_cert { 1 } else { 0 }); // type: 1=signed cert with key, 0=template
-                o.add_u32(0x25, if has_cert { 8 } else { 16 });
-                o.add_string(
-                    0x65,
-                    r.get("common-name").map(String::as_str).unwrap_or(""),
-                );
-                let ks = r
-                    .get("key-size")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(2048);
-                o.add_u32(0x67, ks);
-                let dv = r
-                    .get("days-valid")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(365);
-                o.add_u32(0x75, dv);
-                if let Some(fp) = r.get("fingerprint").filter(|s| !s.is_empty()) {
-                    o.add_string(0x74, fp);
-                }
-                o.add_bool(0x76, r.get("trusted").map(String::as_str) == Some("yes"));
-                objs.push(o);
+                objs.push(encode_cert_obj(idx, r));
             }
             list_reply(msg, objs)
         }
+        STD_GET => {
+            let Some(want) = msg.get_u32(STD_ID) else {
+                return base_reply(msg);
+            };
+            if want == BUILTIN_TLS_CERT_ID {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(builtin_tls_cert_obj().fields);
+                return rep;
+            }
+            let rows = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_generic("certificate")
+            };
+            let Some((idx, row)) = rows.iter().enumerate().find(|(i, r)| {
+                r.get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((*i + 1) as u32)
+                    == want
+            }) else {
+                return error_reply(msg, ERR_NO_ITEM, "Certificate not found");
+            };
+            let mut rep = base_reply(msg);
+            rep.fields.extend(encode_cert_obj(idx, row).fields);
+            rep
+        }
         STD_ADD => {
             let name = msg.get_text(STD_NAME).unwrap_or_else(|| "cert1".into());
-            let cn = msg.get_text(0x65).unwrap_or_else(|| name.clone());
+            let cn = msg
+                .get_text(0x71)
+                .or_else(|| msg.get_text(0x65))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| name.clone());
             let ks = msg.get_u32(0x67).unwrap_or(2048);
             let dv = msg.get_u32(0x75).unwrap_or(365);
             let mut g = engine.lock().expect("engine mutex poisoned");
             match g.execute(
                 &format!(
                     "/certificate add name=\"{}\" common-name=\"{}\" key-size={ks} days-valid={dv}",
-                    name.replace('"', "\\\""),
-                    cn.replace('"', "\\\"")
+                    escape_q(&name),
+                    escape_q(&cn)
                 ),
                 &session.username,
             ) {
                 Ok(out) => {
-                    let id = out
+                    let raw_id = out
                         .rows
                         .first()
                         .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
+                        .cloned()
+                        .unwrap_or_else(|| "*1".into());
+                    let mut extra = std::collections::BTreeMap::new();
+                    if let Some(v) = msg.get_text(0x6C) {
+                        extra.insert("country".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x6D) {
+                        extra.insert("state".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x6E) {
+                        extra.insert("locality".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x6F) {
+                        extra.insert("organization".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x70) {
+                        extra.insert("unit".into(), v);
+                    }
+                    if let Some(t) = msg.get_bool(0x0C) {
+                        extra.insert("trusted".into(), if t { "yes" } else { "no" }.into());
+                    }
+                    if !extra.is_empty() {
+                        let _ = g.set_generic_entry("certificate", &raw_id, extra);
+                    }
                     let mut rep = base_reply(msg);
-                    rep.add_u32(STD_ID, id);
+                    rep.add_u32(STD_ID, stable_obj_id(&raw_id));
                     rep
                 }
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
-        1 => {
-            // Sign selected certificate(s)
+        STD_SET => {
             let ids = msg.get_target_ids();
             let mut g = engine.lock().expect("engine mutex poisoned");
             let rows = g.backend().list_generic("certificate");
@@ -8573,9 +8685,91 @@ pub(crate) fn handle_certificates<B: SystemBackend>(
                 if let Some(rid) = rows.iter().find_map(|r| {
                     let s = r.get(".id")?;
                     (stable_obj_id(s) == id).then(|| s.clone())
+                }) {
+                    let mut patch = std::collections::BTreeMap::new();
+                    if let Some(v) = msg.get_text(STD_NAME) {
+                        patch.insert("name".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x71).or_else(|| msg.get_text(0x65)) {
+                        patch.insert("common-name".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x6C) {
+                        patch.insert("country".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x6D) {
+                        patch.insert("state".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x6E) {
+                        patch.insert("locality".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x6F) {
+                        patch.insert("organization".into(), v);
+                    }
+                    if let Some(v) = msg.get_text(0x70) {
+                        patch.insert("unit".into(), v);
+                    }
+                    if let Some(v) = msg.get_u32(0x67) {
+                        patch.insert("key-size".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x75) {
+                        patch.insert("days-valid".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_bool(0x0C) {
+                        patch.insert("trusted".into(), if v { "yes" } else { "no" }.into());
+                    }
+                    if !patch.is_empty() {
+                        let _ = g.set_generic_entry("certificate", &rid, patch);
+                    }
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        // Sign action: WinBox 4 sends startcmd=9, pollcmd=11, cancelcmd=10 (and legacy cmd=1)
+        9 | 1 => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("certificate");
+            for &id in &ids {
+                if id == BUILTIN_TLS_CERT_ID {
+                    continue;
+                }
+                if let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
                 }) && let Err(e) = g.execute(&format!("/certificate sign {rid}"), &session.username)
                 {
                     return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            let mut rep = base_reply(msg);
+            rep.add_string(0x25, "done");
+            rep.add_bool(STD_FINISHED, true);
+            rep
+        }
+        10 | 11 => {
+            let mut rep = base_reply(msg);
+            rep.add_string(0x25, "done");
+            rep.add_bool(STD_FINISHED, true);
+            rep
+        }
+        // Export certificate (cmd=5)
+        5 => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("certificate");
+            for &id in &ids {
+                if let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) {
+                    let _ = g.execute(
+                        &format!("/certificate export-certificate {rid}"),
+                        &session.username,
+                    );
                 }
             }
             base_reply(msg)
@@ -8585,6 +8779,9 @@ pub(crate) fn handle_certificates<B: SystemBackend>(
             let mut g = engine.lock().expect("engine mutex poisoned");
             let rows = g.backend().list_generic("certificate");
             for &id in &ids {
+                if id == BUILTIN_TLS_CERT_ID {
+                    continue;
+                }
                 if let Some(rid) = rows.iter().find_map(|r| {
                     let s = r.get(".id")?;
                     (stable_obj_id(s) == id).then(|| s.clone())
@@ -9709,14 +9906,17 @@ fn cert_wire_id_by_name(
     name: &str,
 ) -> u32 {
     if name.is_empty() || name == "none" {
-        return 0;
+        return BUILTIN_TLS_CERT_ID;
+    }
+    if name == BUILTIN_TLS_CERT_NAME {
+        return BUILTIN_TLS_CERT_ID;
     }
     certs
         .iter()
         .enumerate()
         .find(|(_, c)| c.get("name").map(String::as_str) == Some(name))
         .map(|(i, c)| c.get(".id").map(|s| stable_obj_id(s)).unwrap_or((i + 1) as u32))
-        .unwrap_or(0)
+        .unwrap_or(BUILTIN_TLS_CERT_ID)
 }
 
 fn cert_name_by_wire_id(
@@ -9725,6 +9925,9 @@ fn cert_name_by_wire_id(
 ) -> String {
     if wire_id == 0 {
         return "none".into();
+    }
+    if wire_id == BUILTIN_TLS_CERT_ID {
+        return BUILTIN_TLS_CERT_NAME.into();
     }
     certs
         .iter()
@@ -11208,6 +11411,151 @@ pub(crate) fn handle_ovpn_servers<B: SystemBackend>(
             if let Some(&first) = ids.first() {
                 rep.add_u32(STD_ID, first);
             }
+            rep
+        }
+        _ => base_reply(msg),
+    }
+}
+
+/// OpenVPN Export `.ovpn` (`start=421, cancel=422, poll=423`) and Import `.ovpn` (`401..=403`) on `[27, 53]`.
+pub(crate) fn handle_ovpn_export_import<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        421 => {
+            let srv_id = msg.get_u32(0x1AC).unwrap_or(0);
+            let pub_addr = msg
+                .get_text(0x1A8)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "127.0.0.1".into());
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let servers = g.backend().list_generic("interface/ovpn-server/server");
+            let srv = servers
+                .iter()
+                .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(srv_id))
+                .or_else(|| servers.first())
+                .cloned()
+                .unwrap_or_default();
+            let sname = srv
+                .get("name")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ovpn-server1");
+            let port = srv.get("port").map(String::as_str).unwrap_or("1194");
+            let proto = srv.get("protocol").map(String::as_str).unwrap_or("tcp");
+            let dev = if srv.get("mode").map(String::as_str) == Some("ethernet") {
+                "tap"
+            } else {
+                "tun"
+            };
+            let cert_name = srv
+                .get("certificate")
+                .map(String::as_str)
+                .unwrap_or(BUILTIN_TLS_CERT_NAME);
+
+            let mut ovpn = format!(
+                "# Generated by OpenROS-Rust OVPN Server Export\n\
+client\n\
+dev {dev}\n\
+proto {proto}\n\
+remote {pub_addr} {port}\n\
+resolv-retry infinite\n\
+nobind\n\
+persist-key\n\
+persist-tun\n\
+auth-user-pass\n\
+cipher AES-256-GCM\n\
+auth SHA256\n\
+remote-cert-tls server\n\
+verb 3\n"
+            );
+            let crt_candidates = [
+                g.files_dir().join("certs").join(format!("{cert_name}.crt")),
+                std::path::PathBuf::from("/etc/openros/webfig.crt"),
+            ];
+            if let Some(pem) = crt_candidates
+                .iter()
+                .find_map(|p| std::fs::read_to_string(p).ok())
+            {
+                ovpn.push_str("\n<ca>\n");
+                ovpn.push_str(pem.trim());
+                ovpn.push_str("\n</ca>\n");
+            }
+            let fname = format!("{sname}.ovpn");
+            let dir = g.files_dir().to_path_buf();
+            let _ = std::fs::create_dir_all(&dir);
+            if let Err(e) = std::fs::write(dir.join(&fname), ovpn) {
+                return error_reply(msg, ERR_FAILED, &format!("failed to export {fname}: {e}"));
+            }
+            g.record_log("ovpn,info", format!("exported OpenVPN profile '{fname}'"));
+            let mut rep = base_reply(msg);
+            rep.add_string(0x194, format!("done ({fname})"));
+            rep.add_bool(STD_FINISHED, true);
+            rep
+        }
+        422 | 423 | 401 | 402 | 403 => {
+            let mut rep = base_reply(msg);
+            rep.add_string(0x194, "done");
+            rep.add_bool(STD_FINISHED, true);
+            rep
+        }
+        _ => base_reply(msg),
+    }
+}
+
+/// PPPoE Scan / Access Concentrator discovery (`[27, 15]`, `start=STD_START`, `cancel=STD_CANCEL`).
+pub(crate) fn handle_pppoe_scan<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_START | STD_POLL => {
+            let if_id = msg.get_u32(0x01).unwrap_or(1);
+            let (ifaces, servers, identity) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_interfaces(),
+                    g.backend().list_generic("interface/pppoe-server/server"),
+                    g.identity(),
+                )
+            };
+            let iface = ifaces.get(if_id.saturating_sub(1) as usize);
+            let if_name = iface.map(|i| i.name.as_str()).unwrap_or("ether1");
+            let mac_bytes: Vec<u8> = iface
+                .map(|i| {
+                    i.mac
+                        .split(':')
+                        .filter_map(|p| u8::from_str_radix(p, 16).ok())
+                        .collect()
+                })
+                .filter(|b: &Vec<u8>| b.len() == 6)
+                .unwrap_or_else(|| vec![0, 0, 0, 0, 0, 0]);
+
+            let mut objs = Vec::new();
+            for (idx, srv) in servers.iter().enumerate() {
+                if srv.get("disabled").map(String::as_str) == Some("yes") {
+                    continue;
+                }
+                if srv.get("interface").map(String::as_str) == Some(if_name) {
+                    let mut o = M2Message::new();
+                    o.add_u32(STD_ID, (idx + 1) as u32);
+                    o.add_string(
+                        0x01,
+                        srv.get("service-name").map(String::as_str).unwrap_or(""),
+                    );
+                    o.add_raw(0x02, mac_bytes.clone());
+                    o.add_string(0x03, &identity);
+                    objs.push(o);
+                }
+            }
+            list_reply(msg, objs)
+        }
+        STD_CANCEL => {
+            let mut rep = base_reply(msg);
+            rep.add_bool(STD_FINISHED, true);
             rep
         }
         _ => base_reply(msg),
