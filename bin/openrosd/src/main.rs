@@ -498,7 +498,7 @@ fn main() -> ExitCode {
                 seq: 0,
                 mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
                 identity: engine.identity(),
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: format!("7.3 (OpenROS-Rust {})", env!("CARGO_PKG_VERSION")),
                 platform: "OpenROS-Rust".into(),
                 uptime_secs: engine.backend().resources().uptime_secs as u32,
                 software_id: "OROS-RUST".into(),

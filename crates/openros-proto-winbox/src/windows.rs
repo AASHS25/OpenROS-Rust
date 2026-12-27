@@ -2548,6 +2548,472 @@ pub(crate) fn handle_files<B: SystemBackend>(
 
 // ---- WireGuard Peers ([20, 110]) ----
 
+fn encode_wg_addr(raw: &str) -> Option<M2Message> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (addr_part, pfx_opt) = match trimmed.split_once('/') {
+        Some((a, p)) => (a.trim(), p.trim().parse::<u32>().ok()),
+        None => (trimmed, None),
+    };
+    let mut sub = M2Message::new();
+    if let Ok(v4) = addr_part.parse::<Ipv4Addr>() {
+        sub.add_u32(0xFEFF1F, 1);
+        sub.add_u32(0xFEFF20, ipv4_to_le_u32(v4));
+        if let Some(pfx) = pfx_opt {
+            sub.add_u32(0xFEFF25, pfx.min(32));
+        }
+        return Some(sub);
+    }
+    if let Ok(v6) = addr_part.parse::<std::net::Ipv6Addr>() {
+        sub.add_u32(0xFEFF1F, 2);
+        sub.add_ip6(0xFEFF21, v6.octets());
+        if let Some(pfx) = pfx_opt {
+            sub.add_u32(0xFEFF25, pfx.min(128));
+        }
+        return Some(sub);
+    }
+    sub.add_string(0xFEFF26, addr_part);
+    Some(sub)
+}
+
+fn decode_wg_addr(sub: &M2Message) -> Option<String> {
+    // WinBox 4 standard `addr` submessage (0xFEFF1F/0xFEFF20/0xFEFF21/0xFEFF25/0xFEFF26)
+    if let Some(host) = sub.get_text(0xFEFF26)
+        && !host.trim().is_empty()
+    {
+        return Some(host.trim().to_string());
+    }
+    let fam = sub.get_u32(0xFEFF1F);
+    if fam == Some(2)
+        || (fam.is_none() && sub.get_ip6(0xFEFF21).is_some())
+    {
+        if let Some(raw6) = sub.get_ip6(0xFEFF21) {
+            let ip = std::net::Ipv6Addr::from(raw6);
+            return Some(match sub.get_u32(0xFEFF25) {
+                Some(pfx) => format!("{ip}/{}", pfx.min(128)),
+                None => ip.to_string(),
+            });
+        }
+    }
+    if let Some(ip_u32) = sub.get_u32(0xFEFF20) {
+        let ip = le_u32_to_ipv4(ip_u32);
+        return Some(match sub.get_u32(0xFEFF25) {
+            Some(pfx) => format!("{ip}/{}", pfx.min(32)),
+            None => ip.to_string(),
+        });
+    }
+    // Legacy fallback (u1/u2)
+    if let Some(ip_u32) = sub.get_u32(0x01) {
+        let mask = sub.get_u32(0x02).unwrap_or(0xFFFF_FFFF);
+        let pfx = u32::from(le_u32_to_ipv4(mask)).leading_ones();
+        return Some(format!("{}/{pfx}", le_u32_to_ipv4(ip_u32)));
+    }
+    None
+}
+
+fn encode_wg_addr_list(csv: &str) -> Vec<M2Message> {
+    csv.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(encode_wg_addr)
+        .collect()
+}
+
+fn decode_wg_addr_list(msg: &M2Message, field_id: u32) -> Option<String> {
+    let target = field_id & 0x00FF_FFFF;
+    let mut found = false;
+    let mut parts = Vec::new();
+    for (k, v) in &msg.fields {
+        if *k == target
+            && let crate::m2::M2Value::MsgArray(arr) = v
+        {
+            found = true;
+            for sub in arr {
+                if let Some(s) = decode_wg_addr(sub) {
+                    parts.push(s);
+                }
+            }
+        }
+    }
+    if found { Some(parts.join(",")) } else { None }
+}
+
+fn read_live_wg_peer_stats() -> std::collections::BTreeMap<(String, String), (String, u32, u64, u64, u32)> {
+    let mut map = std::collections::BTreeMap::new();
+    let wg = if std::path::Path::new("/usr/bin/wg").exists() {
+        "/usr/bin/wg"
+    } else if std::path::Path::new("/bin/wg").exists() {
+        "/bin/wg"
+    } else {
+        "wg"
+    };
+    let Ok(out) = std::process::Command::new(wg)
+        .args(["show", "all", "dump"])
+        .output()
+    else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        // Peer dump row has 9 columns: iface, pubkey, psk, endpoint, allowed-ips, latest-hs, rx, tx, keepalive
+        if cols.len() >= 8 {
+            let iface = cols[0].to_string();
+            let pubk = cols[1].to_string();
+            let (ep_host, ep_port) = if cols[3] == "(none)" || cols[3].is_empty() {
+                (String::new(), 0u32)
+            } else if let Some(rest) = cols[3].strip_prefix('[') {
+                rest.split_once("]:")
+                    .map(|(h, p)| (h.to_string(), p.parse::<u32>().unwrap_or(0)))
+                    .unwrap_or((cols[3].to_string(), 0))
+            } else if let Some((h, p)) = cols[3].rsplit_once(':') {
+                (h.to_string(), p.parse::<u32>().unwrap_or(0))
+            } else {
+                (cols[3].to_string(), 0)
+            };
+            let hs_ts = cols[5].parse::<u64>().unwrap_or(0);
+            let hs_age = if hs_ts == 0 {
+                0u32
+            } else {
+                now_s.saturating_sub(hs_ts).min(u32::MAX as u64) as u32
+            };
+            let rx = cols[6].parse::<u64>().unwrap_or(0);
+            let tx = cols[7].parse::<u64>().unwrap_or(0);
+            map.insert((iface, pubk), (ep_host, ep_port, rx, tx, hs_age));
+        }
+    }
+    map
+}
+
+fn render_wg_client_config(
+    peer: &std::collections::BTreeMap<String, String>,
+    wg_ifaces: &[std::collections::BTreeMap<String, String>],
+) -> Option<String> {
+    let priv_k = peer.get("private-key").filter(|s| !s.is_empty())?;
+    let iface_name = peer.get("interface").map(String::as_str).unwrap_or("");
+    let wg_iface = wg_ifaces
+        .iter()
+        .find(|w| w.get("name").map(String::as_str) == Some(iface_name));
+    let server_pub = wg_iface
+        .and_then(|w| w.get("public-key"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let server_port = wg_iface
+        .and_then(|w| w.get("listen-port"))
+        .map(String::as_str)
+        .unwrap_or("13231");
+
+    let mut lines = vec![
+        "[Interface]".to_string(),
+        format!(
+            "ListenPort = {}",
+            peer.get("client-listen-port")
+                .filter(|s| !s.is_empty() && *s != "0")
+                .map(String::as_str)
+                .unwrap_or("51820")
+        ),
+        format!("PrivateKey = {priv_k}"),
+    ];
+    if let Some(ca) = peer.get("client-address").filter(|s| !s.is_empty()) {
+        lines.push(format!("Address = {ca}"));
+    }
+    if let Some(dns) = peer.get("client-dns").filter(|s| !s.is_empty()) {
+        lines.push(format!("DNS = {dns}"));
+    }
+    lines.push(String::new());
+    lines.push("[Peer]".to_string());
+    lines.push(format!("PublicKey = {server_pub}"));
+    let client_allowed = peer
+        .get("client-allowed-address")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or("0.0.0.0/0, ::/0");
+    lines.push(format!("AllowedIPs = {}", client_allowed.replace(',', ", ")));
+    if let Some(ep) = peer.get("client-endpoint").filter(|s| !s.is_empty()) {
+        let host = if ep.contains(':') && !ep.starts_with('[') {
+            format!("[{ep}]")
+        } else {
+            ep.clone()
+        };
+        lines.push(format!("Endpoint = {host}:{server_port}"));
+    }
+    if let Some(psk) = peer.get("preshared-key").filter(|s| !s.is_empty()) {
+        lines.push(format!("PresharedKey = {psk}"));
+    }
+    if let Some(ka) = peer
+        .get("client-keepalive")
+        .map(|s| s.trim_end_matches('s'))
+        .filter(|s| !s.is_empty() && *s != "0")
+    {
+        lines.push(format!("PersistentKeepalive = {ka}"));
+    }
+    Some(format!("{}\n", lines.join("\n")))
+}
+
+fn encode_wg_peer_obj(
+    r: &std::collections::BTreeMap<String, String>,
+    idx: usize,
+    ifaces: &[openros_sys::InterfaceRecord],
+    wg_ifaces: &[std::collections::BTreeMap<String, String>],
+    live: &std::collections::BTreeMap<(String, String), (String, u32, u64, u64, u32)>,
+) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    o.add_u32(STD_ID, id);
+    if let Some(name) = r.get("name")
+        && !name.is_empty()
+    {
+        o.add_string(STD_NAME, name);
+    }
+    let iface_name = r.get("interface").map(String::as_str).unwrap_or("");
+    if let Some(pos) = ifaces.iter().position(|i| i.name == iface_name) {
+        o.add_u32(0x3EF, (pos + 1) as u32);
+    }
+    let pubk = r.get("public-key").map(String::as_str).unwrap_or("");
+    if !pubk.is_empty() {
+        o.add_string(0x3ED, pubk);
+    }
+    if let Some(privk) = r.get("private-key").filter(|s| !s.is_empty()) {
+        o.add_string(0x400, privk);
+    }
+    if let Some(ep) = r.get("endpoint-address").filter(|s| !s.is_empty())
+        && let Some(sub) = encode_wg_addr(ep)
+    {
+        o.add_msg(0x3EE, sub);
+    }
+    if let Some(ep_port) = r
+        .get("endpoint-port")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p > 0)
+    {
+        o.add_u32(0x3F6, ep_port);
+    }
+    if let Some(allowed) = r.get("allowed-address") {
+        let cidrs = encode_wg_addr_list(allowed);
+        if !cidrs.is_empty() {
+            o.add_msg_array(0x3F0, cidrs);
+        }
+    }
+    if let Some(psk) = r.get("preshared-key").filter(|s| !s.is_empty()) {
+        o.add_string(0x3F1, psk);
+    }
+    if let Some(ka) = r
+        .get("persistent-keepalive")
+        .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+        .filter(|&k| k > 0)
+    {
+        o.add_u32(0x3F2, ka);
+    }
+    if r.get("responder").map(String::as_str) == Some("yes") {
+        o.add_bool(0x406, true);
+    }
+
+    // Live kernel stats from `wg show all dump`
+    let (cur_ep, cur_port, rx, tx, hs_age) = live
+        .get(&(iface_name.to_string(), pubk.to_string()))
+        .cloned()
+        .unwrap_or_else(|| (String::new(), 0, 0, 0, 0));
+    if !cur_ep.is_empty()
+        && let Some(sub) = encode_wg_addr(&cur_ep)
+    {
+        o.add_msg(0x3F7, sub);
+    }
+    o.add_u32(0x3F8, cur_port);
+    o.add_u64(0x3F3, rx);
+    o.add_u64(0x3F4, tx);
+    o.add_u32(0x3F5, hs_age);
+
+    // Client config generator fields
+    if let Some(ca) = r.get("client-address").filter(|s| !s.is_empty()) {
+        let arr = encode_wg_addr_list(ca);
+        if !arr.is_empty() {
+            o.add_msg_array(0x3FB, arr);
+        }
+    }
+    if let Some(cdns) = r.get("client-dns").filter(|s| !s.is_empty()) {
+        let arr = encode_wg_addr_list(cdns);
+        if !arr.is_empty() {
+            o.add_msg_array(0x3FC, arr);
+        }
+    }
+    if let Some(cep) = r.get("client-endpoint").filter(|s| !s.is_empty())
+        && let Some(sub) = encode_wg_addr(cep)
+    {
+        o.add_msg(0x3FD, sub);
+    }
+    if let Some(cka) = r
+        .get("client-keepalive")
+        .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+        .filter(|&k| k > 0)
+    {
+        o.add_u32(0x404, cka);
+    }
+    if let Some(clp) = r
+        .get("client-listen-port")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p > 0)
+    {
+        o.add_u32(0x405, clp);
+    }
+    if let Some(cal) = r.get("client-allowed-address").filter(|s| !s.is_empty()) {
+        let arr = encode_wg_addr_list(cal);
+        if !arr.is_empty() {
+            o.add_msg_array(0x408, arr);
+        }
+    }
+    if let Some(cfg) = render_wg_client_config(r, wg_ifaces) {
+        o.add_string(0x403, cfg);
+    }
+
+    o.add_bool(
+        STD_DISABLED,
+        r.get("disabled").map(String::as_str) == Some("yes"),
+    );
+    if let Some(c) = r.get("comment")
+        && !c.is_empty()
+    {
+        o.add_string(STD_COMMENT, c);
+    }
+    o
+}
+
+fn collect_wg_peer_cli_args(
+    msg: &M2Message,
+    ifaces: &[openros_sys::InterfaceRecord],
+    is_set: bool,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    let cleared: Vec<u32> = msg
+        .get_u32_array(0x00FF_0014)
+        .map(|a| a.iter().map(|v| v & 0x00FF_FFFF).collect())
+        .unwrap_or_default();
+
+    if let Some(name) = msg.get_text(STD_NAME) {
+        parts.push(format!("name=\"{}\"", escape_q(&name)));
+    } else if is_set && cleared.contains(&(STD_NAME & 0x00FF_FFFF)) {
+        parts.push("name=\"\"".to_string());
+    }
+    if let Some(iface_id) = msg.get_u32(0x3EF)
+        && let Some(iface) = ifaces.get(iface_id.saturating_sub(1) as usize)
+    {
+        parts.push(format!("interface={}", iface.name));
+    }
+    if let Some(pubkey) = msg.get_text(0x3ED)
+        && !pubkey.trim().is_empty()
+    {
+        parts.push(format!("public-key=\"{}\"", escape_q(pubkey.trim())));
+    }
+    if let Some(privk) = msg.get_text(0x400) {
+        parts.push(format!("private-key=\"{}\"", escape_q(privk.trim())));
+    } else if let Some(mode) = msg.get_u32(0x401) {
+        if mode == 1 {
+            parts.push("private-key=auto".to_string());
+        } else if mode == 0 && is_set {
+            parts.push("private-key=\"\"".to_string());
+        }
+    } else if is_set && (cleared.contains(&0x400) || cleared.contains(&0x401)) {
+        parts.push("private-key=\"\"".to_string());
+    }
+    if let Some(ep_msg) = msg.get_msg(0x3EE)
+        && let Some(ep) = decode_wg_addr(ep_msg)
+    {
+        parts.push(format!("endpoint-address=\"{}\"", escape_q(&ep)));
+    } else if is_set && cleared.contains(&0x3EE) {
+        parts.push("endpoint-address=\"\"".to_string());
+    }
+    if let Some(port) = msg.get_u32(0x3F6)
+        && (is_set || port > 0)
+    {
+        parts.push(format!("endpoint-port={port}"));
+    } else if is_set && cleared.contains(&0x3F6) {
+        parts.push("endpoint-port=0".to_string());
+    }
+    if let Some(allowed) = decode_wg_addr_list(msg, 0x3F0) {
+        parts.push(format!("allowed-address=\"{}\"", escape_q(&allowed)));
+    } else if is_set && cleared.contains(&0x3F0) {
+        parts.push("allowed-address=\"\"".to_string());
+    }
+    if let Some(psk) = msg.get_text(0x3F1) {
+        parts.push(format!("preshared-key=\"{}\"", escape_q(psk.trim())));
+    } else if let Some(mode) = msg.get_u32(0x402) {
+        if mode == 1 {
+            parts.push("preshared-key=auto".to_string());
+        } else if mode == 0 && is_set {
+            parts.push("preshared-key=\"\"".to_string());
+        }
+    } else if is_set && (cleared.contains(&0x3F1) || cleared.contains(&0x402)) {
+        parts.push("preshared-key=\"\"".to_string());
+    }
+    if let Some(ka) = msg.get_u32(0x3F2)
+        && (is_set || ka > 0)
+    {
+        parts.push(format!("persistent-keepalive={ka}s"));
+    } else if is_set && cleared.contains(&0x3F2) {
+        parts.push("persistent-keepalive=0s".to_string());
+    }
+    if let Some(resp) = msg.get_bool(0x406)
+        && (is_set || resp)
+    {
+        parts.push(format!("responder={}", if resp { "yes" } else { "no" }));
+    }
+    if let Some(ca) = decode_wg_addr_list(msg, 0x3FB) {
+        parts.push(format!("client-address=\"{}\"", escape_q(&ca)));
+    } else if is_set && cleared.contains(&0x3FB) {
+        parts.push("client-address=\"\"".to_string());
+    }
+    if let Some(cdns) = decode_wg_addr_list(msg, 0x3FC) {
+        parts.push(format!("client-dns=\"{}\"", escape_q(&cdns)));
+    } else if is_set && cleared.contains(&0x3FC) {
+        parts.push("client-dns=\"\"".to_string());
+    }
+    if let Some(cep_msg) = msg.get_msg(0x3FD)
+        && let Some(cep) = decode_wg_addr(cep_msg)
+    {
+        parts.push(format!("client-endpoint=\"{}\"", escape_q(&cep)));
+    } else if is_set && cleared.contains(&0x3FD) {
+        parts.push("client-endpoint=\"\"".to_string());
+    }
+    if let Some(cka) = msg.get_u32(0x404)
+        && (is_set || cka > 0)
+    {
+        parts.push(format!("client-keepalive={cka}s"));
+    } else if is_set && cleared.contains(&0x404) {
+        parts.push("client-keepalive=0s".to_string());
+    }
+    if let Some(clp) = msg.get_u32(0x405)
+        && (is_set || clp > 0)
+    {
+        parts.push(format!("client-listen-port={clp}"));
+    } else if is_set && cleared.contains(&0x405) {
+        parts.push("client-listen-port=0".to_string());
+    }
+    if let Some(cal) = decode_wg_addr_list(msg, 0x408) {
+        parts.push(format!("client-allowed-address=\"{}\"", escape_q(&cal)));
+    } else if is_set && cleared.contains(&0x408) {
+        parts.push("client-allowed-address=\"\"".to_string());
+    }
+    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+    }
+    if let Some(c) = msg.get_text(STD_COMMENT) {
+        parts.push(format!("comment=\"{}\"", escape_q(&c)));
+    } else if is_set && cleared.contains(&(STD_COMMENT & 0x00FF_FFFF)) {
+        parts.push("comment=\"\"".to_string());
+    }
+    parts
+}
+
 pub(crate) fn handle_wireguard_peers<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -2556,123 +3022,65 @@ pub(crate) fn handle_wireguard_peers<B: SystemBackend>(
 ) -> M2Message {
     match cmd {
         STD_LIST => {
-            let guard = engine.lock().expect("engine mutex poisoned");
-            let ifaces = guard.backend().list_interfaces();
-            let rows = guard.backend().list_generic("interface/wireguard/peers");
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                o.add_u32(STD_ID, id);
-                if let Some(name) = r.get("name") {
-                    o.add_string(STD_NAME, name);
-                }
-                if let Some(iface_name) = r.get("interface")
-                    && let Some(pos) = ifaces.iter().position(|i| i.name == *iface_name)
-                {
-                    o.add_u32(0x3EF, (pos + 1) as u32);
-                }
-                if let Some(pk) = r.get("public-key") {
-                    o.add_string(0x3ED, pk);
-                }
-                if let Some(ep_port) = r
-                    .get("endpoint-port")
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    o.add_u32(0x3F6, ep_port);
-                }
-                if let Some(ka) = r
-                    .get("persistent-keepalive")
-                    .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
-                {
-                    o.add_u32(0x3F2, ka);
-                }
-                if let Some(allowed) = r.get("allowed-address") {
-                    let cidrs: Vec<M2Message> = allowed
-                        .split(',')
-                        .map(str::trim)
-                        .filter_map(|c| {
-                            let (std::net::IpAddr::V4(ip), pfx) =
-                                openros_model::Value::parse_cidr(c)?
-                            else {
-                                return None;
-                            };
-                            let mut sub = M2Message::new();
-                            sub.add_u32(0x01, ipv4_to_le_u32(ip));
-                            sub.add_u32(0x02, prefix_to_mask_le(pfx));
-                            Some(sub)
-                        })
-                        .collect();
-                    if !cidrs.is_empty() {
-                        o.add_msg_array(0x3F0, cidrs);
-                    }
-                }
-                o.add_bool(
-                    STD_DISABLED,
-                    r.get("disabled").map(String::as_str) == Some("yes"),
-                );
-                if let Some(c) = r.get("comment")
-                    && !c.is_empty()
-                {
-                    o.add_string(STD_COMMENT, c);
-                }
-                objs.push(o);
-            }
+            let (ifaces, wg_ifaces, rows) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let b = guard.backend();
+                (
+                    b.list_interfaces(),
+                    b.list_generic("interface/wireguard"),
+                    b.list_generic("interface/wireguard/peers"),
+                )
+            };
+            let live = read_live_wg_peer_stats();
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| encode_wg_peer_obj(r, idx, &ifaces, &wg_ifaces, &live))
+                .collect();
             list_reply(msg, objs)
+        }
+        STD_GET => {
+            let Some(id) = msg.get_u32(STD_ID) else {
+                return base_reply(msg);
+            };
+            let (ifaces, wg_ifaces, rows) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let b = guard.backend();
+                (
+                    b.list_interfaces(),
+                    b.list_generic("interface/wireguard"),
+                    b.list_generic("interface/wireguard/peers"),
+                )
+            };
+            let Some((idx, row)) = rows.iter().enumerate().find(|(idx, r)| {
+                r.get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((*idx + 1) as u32)
+                    == id
+            }) else {
+                return error_reply(msg, ERR_NO_ITEM, "Peer not found");
+            };
+            let live = read_live_wg_peer_stats();
+            let obj = encode_wg_peer_obj(row, idx, &ifaces, &wg_ifaces, &live);
+            let mut rep = base_reply(msg);
+            rep.fields.extend(obj.fields);
+            rep
         }
         STD_ADD => {
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
-            let iface_id = msg.get_u32(0x3EF).unwrap_or(1);
-            let iface_name = ifaces
-                .get(iface_id.saturating_sub(1) as usize)
-                .map(|i| i.name.clone())
-                .unwrap_or_else(|| "wg0".into());
-            let Some(pubkey) = msg.get_text(0x3ED) else {
-                return error_reply(msg, ERR_FAILED, "Missing public-key");
-            };
-            let mut allowed_parts = Vec::new();
-            for (k, v) in &msg.fields {
-                if *k == 0x3F0
-                    && let crate::m2::M2Value::MsgArray(arr) = v
-                {
-                    for sub in arr {
-                        if let Some(ip_u32) = sub.get_u32(0x01) {
-                            let mask = sub.get_u32(0x02).unwrap_or(0xFFFF_FFFF);
-                            let pfx = u32::from(le_u32_to_ipv4(mask)).leading_ones();
-                            allowed_parts.push(format!("{}/{pfx}", le_u32_to_ipv4(ip_u32)));
-                        }
-                    }
-                }
+            let mut parts = collect_wg_peer_cli_args(msg, &ifaces, false);
+            if !parts.iter().any(|p| p.starts_with("interface=")) {
+                let default_wg = ifaces
+                    .iter()
+                    .find(|i| i.kind == "wireguard")
+                    .or_else(|| ifaces.first())
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| "wg1".into());
+                parts.insert(0, format!("interface={default_wg}"));
             }
-            let allowed = if allowed_parts.is_empty() {
-                "0.0.0.0/0".to_string()
-            } else {
-                allowed_parts.join(",")
-            };
-            let mut parts = vec![format!(
-                "/interface wireguard peers add interface={iface_name} public-key=\"{}\" allowed-address={allowed}",
-                escape_q(&pubkey)
-            )];
-            if let Some(name) = msg.get_text(STD_NAME)
-                && !name.is_empty()
-            {
-                parts.push(format!("name=\"{}\"", escape_q(&name)));
-            }
-            if let Some(port) = msg.get_u32(0x3F6)
-                && port > 0
-            {
-                parts.push(format!("endpoint-port={port}"));
-            }
-            if let Some(ka) = msg.get_u32(0x3F2)
-                && ka > 0
-            {
-                parts.push(format!("persistent-keepalive={ka}s"));
-            }
-            match guard.execute(&parts.join(" "), &session.username) {
+            let cmd_str = format!("/interface wireguard peers add {}", parts.join(" "));
+            match guard.execute(&cmd_str, &session.username) {
                 Ok(out) => {
                     let id = out
                         .rows
@@ -2687,29 +3095,68 @@ pub(crate) fn handle_wireguard_peers<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
                 return error_reply(msg, ERR_NO_ITEM, "Missing peer id");
-            };
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let ifaces = guard.backend().list_interfaces();
+            let rows = guard.backend().list_generic("interface/wireguard/peers");
+            let parts = collect_wg_peer_cli_args(msg, &ifaces, true);
+            if parts.is_empty() {
+                return base_reply(msg);
+            }
+            for &id in &ids {
+                let Some(row) = rows.iter().enumerate().find_map(|(idx, r)| {
+                    let rid = r
+                        .get(".id")
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or((idx + 1) as u32);
+                    (rid == id).then_some(r)
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Peer not found");
+                };
+                let raw_id = row.get(".id").cloned().unwrap_or_default();
+                let cmd_str = format!("/interface wireguard peers set {raw_id} {}", parts.join(" "));
+                if let Err(e) = guard.execute(&cmd_str, &session.username) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing peer id");
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let rows = guard.backend().list_generic("interface/wireguard/peers");
-            let Some(row) = rows.iter().find(|r| {
-                r.get(".id")
-                    .map(|s| stable_obj_id(s) == id)
-                    .unwrap_or(false)
-            }) else {
-                return error_reply(msg, ERR_NO_ITEM, "Peer not found");
-            };
-            let raw_id = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) = guard.execute(
-                &format!("/interface wireguard peers remove {raw_id}"),
-                &session.username,
-            ) {
-                return error_reply(msg, ERR_FAILED, &e);
+            for &id in &ids {
+                let Some(row) = rows.iter().enumerate().find_map(|(idx, r)| {
+                    let rid = r
+                        .get(".id")
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or((idx + 1) as u32);
+                    (rid == id).then_some(r)
+                }) else {
+                    continue;
+                };
+                let raw_id = row.get(".id").cloned().unwrap_or_default();
+                if let Err(e) = guard.execute(
+                    &format!("/interface wireguard peers remove {raw_id}"),
+                    &session.username,
+                ) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
             }
-            base_reply(msg)
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
         }
-        STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
         _ => base_reply(msg),
     }
 }
@@ -3801,42 +4248,286 @@ pub(crate) fn handle_ipsec_peers<B: SystemBackend>(
 }
 
 
+pub(crate) fn encode_torch_snapshot(
+    snap: &openros_daemons::torch::TorchSnapshot,
+) -> Vec<M2Message> {
+    let mut objs = Vec::with_capacity(snap.rows.len());
+    for row in &snap.rows {
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, row.id);
+        if let Some(ep) = row.eth_proto {
+            o.add_u32(0x08, u32::from(ep));
+        }
+        if let Some(ip_proto) = row.ip_proto {
+            o.add_u32(0x09, u32::from(ip_proto));
+        }
+        match row.src_ip {
+            Some(std::net::IpAddr::V4(v4)) => {
+                o.add_u32(0x02, ipv4_to_le_u32(v4));
+            }
+            Some(std::net::IpAddr::V6(v6)) => {
+                o.add_ip6(0x12, v6.octets());
+            }
+            None => {}
+        }
+        if let Some(sp) = row.src_port {
+            o.add_u32(0x0A, u32::from(sp));
+        }
+        match row.dst_ip {
+            Some(std::net::IpAddr::V4(v4)) => {
+                o.add_u32(0x05, ipv4_to_le_u32(v4));
+            }
+            Some(std::net::IpAddr::V6(v6)) => {
+                o.add_ip6(0x14, v6.octets());
+            }
+            None => {}
+        }
+        if let Some(dp) = row.dst_port {
+            o.add_u32(0x0B, u32::from(dp));
+        }
+        if let Some(vlan) = row.vlan_id {
+            o.add_u32(0x0C, u32::from(vlan));
+        }
+        if let Some(dscp) = row.dscp {
+            o.add_u32(0x16, u32::from(dscp));
+        }
+        o.add_u32(0x0E, row.tx_bps.min(u32::MAX as u64) as u32);
+        o.add_u32(0x0F, row.rx_bps.min(u32::MAX as u64) as u32);
+        o.add_u32(0x10, row.tx_pps);
+        o.add_u32(0x11, row.rx_pps);
+        objs.push(o);
+    }
+    // WinBox 4 Torch statusbar reads Total Tx/Rx bps & packet rates from the last row object
+    if let Some(last) = objs.last_mut() {
+        last.add_u32(0x18, snap.total_tx_bps.min(u32::MAX as u64) as u32);
+        last.add_u32(0x19, snap.total_rx_bps.min(u32::MAX as u64) as u32);
+        last.add_u32(0x1A, snap.total_tx_pps);
+        last.add_u32(0x1B, snap.total_rx_pps);
+    }
+    objs
+}
+
+fn parse_torch_filter(msg: &M2Message) -> openros_daemons::torch::TorchFilter {
+    let show_src_ip = msg.get_bool(0x64).unwrap_or(true);
+    let src_ipv4 = if show_src_ip {
+        let net = msg.get_u32(0x02).map(le_u32_to_ipv4).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let mask = msg
+            .get_u32(0x03)
+            .map(|raw| u32::from(le_u32_to_ipv4(raw)))
+            .unwrap_or(0);
+        let invert = msg.get_bool(0xC8).unwrap_or(false);
+        if mask != 0 || invert {
+            Some((net, mask, invert))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let show_dst_ip = msg.get_bool(0x65).unwrap_or(true);
+    let dst_ipv4 = if show_dst_ip {
+        let net = msg.get_u32(0x05).map(le_u32_to_ipv4).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let mask = msg
+            .get_u32(0x06)
+            .map(|raw| u32::from(le_u32_to_ipv4(raw)))
+            .unwrap_or(0);
+        let invert = msg.get_bool(0xC9).unwrap_or(false);
+        if mask != 0 || invert {
+            Some((net, mask, invert))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let show_src_ip6 = msg.get_bool(0x69).unwrap_or(true);
+    let src_ipv6 = if show_src_ip6 {
+        let net = msg
+            .get_ip6(0x12)
+            .map(std::net::Ipv6Addr::from)
+            .unwrap_or(std::net::Ipv6Addr::UNSPECIFIED);
+        let pfx = msg.get_u32(0x13).unwrap_or(0).min(128) as u8;
+        let invert = msg.get_bool(0xCA).unwrap_or(false);
+        if pfx != 0 || invert {
+            Some((net, pfx, invert))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let show_dst_ip6 = msg.get_bool(0x6A).unwrap_or(true);
+    let dst_ipv6 = if show_dst_ip6 {
+        let net = msg
+            .get_ip6(0x14)
+            .map(std::net::Ipv6Addr::from)
+            .unwrap_or(std::net::Ipv6Addr::UNSPECIFIED);
+        let pfx = msg.get_u32(0x15).unwrap_or(0).min(128) as u8;
+        let invert = msg.get_bool(0xCB).unwrap_or(false);
+        if pfx != 0 || invert {
+            Some((net, pfx, invert))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let show_mac_proto = msg.get_bool(0x6B).unwrap_or(true);
+    let mac_proto = if show_mac_proto {
+        msg.get_u32(0x08)
+            .filter(|&v| v != 3 && v <= 0xFFFF)
+            .map(|v| v as u16)
+    } else {
+        None
+    };
+
+    let show_ip_proto = msg.get_bool(0x66).unwrap_or(true);
+    let ip_proto = if show_ip_proto {
+        msg.get_u32(0x09)
+            .filter(|&v| v != 256 && v <= 255)
+            .map(|v| v as u8)
+    } else {
+        None
+    };
+
+    let show_port = msg.get_bool(0x67).unwrap_or(true);
+    let port = if show_port {
+        msg.get_u32(0x0A)
+            .filter(|&v| v != 0 && v <= 65535)
+            .map(|v| v as u16)
+    } else {
+        None
+    };
+
+    let show_vlan = msg.get_bool(0x68).unwrap_or(true);
+    let vlan = if show_vlan {
+        msg.get_u32(0x0C)
+            .filter(|&v| v != 65535 && v <= 4095)
+            .map(|v| v as u16)
+    } else {
+        None
+    };
+
+    let show_dscp = msg.get_bool(0x6C).unwrap_or(true);
+    let dscp = if show_dscp {
+        msg.get_u32(0x16)
+            .filter(|&v| v != 255 && v <= 63)
+            .map(|v| v as u8)
+    } else {
+        None
+    };
+
+    openros_daemons::torch::TorchFilter {
+        show_src_ip,
+        src_ipv4,
+        show_dst_ip,
+        dst_ipv4,
+        show_src_ip6,
+        src_ipv6,
+        show_dst_ip6,
+        dst_ipv6,
+        show_mac_proto,
+        mac_proto,
+        show_ip_proto,
+        ip_proto,
+        show_port,
+        port,
+        show_vlan,
+        vlan,
+        show_dscp,
+        dscp,
+    }
+}
+
 pub(crate) fn handle_torch<B: SystemBackend>(
-    session: &SessionState,
+    session: &mut SessionState,
     msg: &M2Message,
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
-    if cmd != STD_LIST {
-        return base_reply(msg);
+    match cmd {
+        1 | STD_START => {
+            let iface_id = msg.get_u32(0x01).unwrap_or(1);
+            let iface_name = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let ifaces = guard.backend().list_interfaces();
+                ifaces
+                    .get(iface_id.saturating_sub(1) as usize)
+                    .or_else(|| ifaces.first())
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| "ether1".to_string())
+            };
+            let timeout_ms = msg.get_u32(0x00FE_0011).unwrap_or(3000).clamp(1000, 3_600_000);
+            let filter = parse_torch_filter(msg);
+            // Cap concurrent Torch captures per WinBox session
+            while session.torch_tasks.len() >= 4 {
+                if let Some((&oldest_id, _)) = session.torch_tasks.iter().next() {
+                    if let Some(old) = session.torch_tasks.remove(&oldest_id) {
+                        old.stop();
+                    }
+                } else {
+                    break;
+                }
+            }
+            match openros_daemons::torch::LiveTorchHandle::start(
+                iface_name,
+                filter,
+                std::time::Duration::from_millis(u64::from(timeout_ms)),
+            ) {
+                Ok(handle) => {
+                    let task_id = session.next_task;
+                    session.next_task = session.next_task.wrapping_add(1).max(1);
+                    session.torch_tasks.insert(task_id, handle);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, task_id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_LIST => {
+            let Some(task_id) = msg.get_u32(STD_ID) else {
+                let mut rep = base_reply(msg);
+                rep.add_msg_array(STD_OBJECTS, Vec::new());
+                return rep;
+            };
+            let poll_res = match session.torch_tasks.get(&task_id) {
+                Some(handle) => handle.poll(),
+                None => return error_reply(msg, ERR_NO_ITEM, "The command is not running"),
+            };
+            match poll_res {
+                Ok(snap) => {
+                    let objs = encode_torch_snapshot(&snap);
+                    let mut rep = base_reply(msg);
+                    rep.add_msg_array(STD_OBJECTS, objs);
+                    rep
+                }
+                Err(e) => {
+                    if let Some(h) = session.torch_tasks.remove(&task_id) {
+                        h.stop();
+                    }
+                    error_reply(msg, ERR_FAILED, &e)
+                }
+            }
+        }
+        2 | STD_CANCEL => {
+            if let Some(task_id) = msg.get_u32(STD_ID) {
+                if let Some(h) = session.torch_tasks.remove(&task_id) {
+                    h.stop();
+                }
+            } else {
+                for (_, h) in std::mem::take(&mut session.torch_tasks) {
+                    h.stop();
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
     }
-    let rows = {
-        let mut g = engine.lock().expect("engine mutex poisoned");
-        g.execute("/tool torch print", &session.username)
-            .map(|o| o.rows)
-            .unwrap_or_default()
-    };
-    let mut objs = Vec::new();
-    for (idx, r) in rows.iter().enumerate() {
-        let mut o = M2Message::new();
-        o.add_u32(STD_ID, (idx + 1) as u32);
-        let proto_num = match r.get("protocol").map(String::as_str) {
-            Some("tcp") => 6,
-            Some("udp") => 17,
-            _ => 1,
-        };
-        o.add_u32(0x09, proto_num);
-        o.add_u32(
-            0x0E,
-            r.get("tx").and_then(|s| s.parse().ok()).unwrap_or(0),
-        );
-        o.add_u32(
-            0x0F,
-            r.get("rx").and_then(|s| s.parse().ok()).unwrap_or(0),
-        );
-        objs.push(o);
-    }
-    list_reply(msg, objs)
 }
 
 // ---- Tier 5: Firewall Connections ([20, 32] / [20, 59]), Routing Rules ([44, 18]), IPsec Active Peers ([85, 9]) ----

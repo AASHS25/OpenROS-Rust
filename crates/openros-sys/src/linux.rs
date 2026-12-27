@@ -2976,6 +2976,61 @@ pub mod native {
             }
         }
 
+        fn apply_wg_peer(wg: &str, r: &BTreeMap<String, String>) -> Result<(), String> {
+            let (Some(iface), Some(pk)) = (r.get("interface"), r.get("public-key")) else {
+                return Ok(());
+            };
+            let mut args: Vec<String> = vec![
+                "set".into(),
+                iface.clone(),
+                "peer".into(),
+                pk.clone(),
+            ];
+            let psk_path = if let Some(psk) = r.get("preshared-key").filter(|s| !s.is_empty()) {
+                let p = format!("/run/openros-wg-psk-{}.key", std::process::id());
+                let _ = fs::create_dir_all("/run");
+                let _ = fs::write(&p, format!("{psk}\n"));
+                args.push("preshared-key".into());
+                args.push(p.clone());
+                Some(p)
+            } else {
+                args.push("preshared-key".into());
+                args.push("/dev/null".into());
+                None
+            };
+            let allowed = r.get("allowed-address").map(String::as_str).unwrap_or("");
+            args.push("allowed-ips".into());
+            args.push(allowed.to_string());
+            if let Some(ep) = r.get("endpoint-address").filter(|s| !s.is_empty()) {
+                let port = r
+                    .get("endpoint-port")
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty() && *s != "0")
+                    .unwrap_or("13231");
+                let ep_fmt = if ep.contains(':') && !ep.starts_with('[') {
+                    format!("[{ep}]:{port}")
+                } else {
+                    format!("{ep}:{port}")
+                };
+                args.push("endpoint".into());
+                args.push(ep_fmt);
+            }
+            let ka = r
+                .get("persistent-keepalive")
+                .map(|s| s.trim_end_matches('s'))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("0");
+            args.push("persistent-keepalive".into());
+            args.push(ka.to_string());
+
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let res = Self::run_cmd_checked(wg, &refs);
+            if let Some(p) = psk_path {
+                let _ = fs::remove_file(p);
+            }
+            res
+        }
+
         fn tc_bin() -> &'static str {
             if Path::new("/sbin/tc").exists() {
                 "/sbin/tc"
@@ -3021,14 +3076,21 @@ pub mod native {
                         let Some(name) = r.get("name") else {
                             continue;
                         };
-                        if self.find_ifindex(name).is_err() {
+                        let created = if self.find_ifindex(name).is_err() {
                             Self::run_cmd_checked(ip, &["link", "add", "dev", name, "type", "wireguard"])?;
-                        }
+                            true
+                        } else {
+                            false
+                        };
                         if let Some(priv_k) = r.get("private-key").filter(|s| !s.is_empty()) {
                             let key_path = format!("/run/openros-wg-{name}.key");
                             let _ = fs::create_dir_all("/run");
                             let _ = fs::write(&key_path, format!("{priv_k}\n"));
-                            let port = r.get("listen-port").map(String::as_str).unwrap_or("13231");
+                            let port = r
+                                .get("listen-port")
+                                .map(String::as_str)
+                                .filter(|s| !s.is_empty() && *s != "0")
+                                .unwrap_or("13231");
                             let wg_res = Self::run_cmd_checked(
                                 wg,
                                 &["set", name, "listen-port", port, "private-key", &key_path],
@@ -3045,6 +3107,17 @@ pub mod native {
                             "up"
                         };
                         Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                        // If newly created, re-apply any stored peers targeting this interface
+                        if created {
+                            let peers = self.list_generic("interface/wireguard/peers");
+                            for p in &peers {
+                                if p.get("interface").map(String::as_str) == Some(name.as_str())
+                                    && p.get("disabled").map(String::as_str) != Some("yes")
+                                {
+                                    let _ = Self::apply_wg_peer(wg, p);
+                                }
+                            }
+                        }
                     }
                 }
                 "interface/wireguard/peers" => {
@@ -3067,27 +3140,7 @@ pub mod native {
                             Self::run_cmd_best_effort(wg, &["set", iface, "peer", pk, "remove"]);
                             continue;
                         }
-                        let mut args: Vec<String> = vec![
-                            "set".into(),
-                            iface.clone(),
-                            "peer".into(),
-                            pk.clone(),
-                        ];
-                        if let Some(allowed) = r.get("allowed-address").filter(|s| !s.is_empty()) {
-                            args.push("allowed-ips".into());
-                            args.push(allowed.clone());
-                        }
-                        if let Some(ep) = r.get("endpoint-address").filter(|s| !s.is_empty()) {
-                            let port = r.get("endpoint-port").map(String::as_str).unwrap_or("13231");
-                            args.push("endpoint".into());
-                            args.push(format!("{ep}:{port}"));
-                        }
-                        if let Some(ka) = r.get("persistent-keepalive").filter(|s| !s.is_empty() && *s != "0") {
-                            args.push("persistent-keepalive".into());
-                            args.push(ka.trim_end_matches('s').to_string());
-                        }
-                        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                        Self::run_cmd_checked(wg, &refs)?;
+                        Self::apply_wg_peer(wg, r)?;
                     }
                 }
                 "interface/vxlan" => {

@@ -72,8 +72,15 @@ fn x25519_scalar_base_mult(priv_key: &[u8; 32]) -> [u8; 32] {
     out
 }
 
-/// Generate a WireGuard `(private_key_b64, public_key_b64)` pair.
-pub fn generate_wireguard_keypair(seed_label: &str) -> (String, String) {
+/// Fill 32 cryptographically strong random bytes from `/dev/urandom` (with SHA-256 fallback).
+fn random_32_bytes(seed_label: &str) -> [u8; 32] {
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
     let mut h = Sha256::new();
     h.update(seed_label.as_bytes());
     let nanos = SystemTime::now()
@@ -82,7 +89,12 @@ pub fn generate_wireguard_keypair(seed_label: &str) -> (String, String) {
         .unwrap_or(0);
     h.update(nanos.to_le_bytes());
     h.update(std::process::id().to_le_bytes());
-    let mut priv_bytes: [u8; 32] = h.finalize().into();
+    h.finalize().into()
+}
+
+/// Generate a WireGuard `(private_key_b64, public_key_b64)` pair.
+pub fn generate_wireguard_keypair(seed_label: &str) -> (String, String) {
+    let mut priv_bytes = random_32_bytes(seed_label);
     priv_bytes[0] &= 248;
     priv_bytes[31] &= 127;
     priv_bytes[31] |= 64;
@@ -92,6 +104,23 @@ pub fn generate_wireguard_keypair(seed_label: &str) -> (String, String) {
         base64::engine::general_purpose::STANDARD.encode(priv_bytes),
         base64::engine::general_purpose::STANDARD.encode(pub_bytes),
     )
+}
+
+/// Generate a random 32-byte base64 WireGuard preshared key.
+pub fn generate_wireguard_preshared_key() -> String {
+    let bytes = random_32_bytes("wg-psk");
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Validate a base64-encoded 32-byte WireGuard key (public or preshared).
+pub fn validate_wireguard_key(key_b64: &str) -> Result<(), String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(key_b64.trim())
+        .map_err(|_| "invalid base64 WireGuard key".to_string())?;
+    if raw.len() != 32 {
+        return Err("WireGuard key must decode to 32 bytes".to_string());
+    }
+    Ok(())
 }
 
 /// Derive the Curve25519 WireGuard base64 public key from an existing base64 private key.

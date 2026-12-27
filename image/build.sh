@@ -15,7 +15,7 @@ CACHE="${OPENROS_RUST_CACHE:-$HOME/.cache/openros-rust}"
 OUT="${ROOT}/build"
 NPROC="${NPROC:-$(nproc 2>/dev/null || echo 4)}"
 RUST_TARGET="${RUST_TARGET:-x86_64-unknown-linux-musl}"
-ISO_NAME="${ISO_NAME:-openros-rust-0.1-x86_64.iso}"
+ISO_NAME="${ISO_NAME:-openros-rust-0.2-x86_64.iso}"
 
 log() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -93,7 +93,7 @@ mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tm
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
-for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk sed tr chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk; do
+for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk sed tr chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk syslogd; do
     ln -sf busybox "$ROOTFS_DIR/bin/$cmd"
 done
 
@@ -427,7 +427,7 @@ EOF
 
 cat > "$ROOTFS_DIR/bin/openrosd-ssh-shell" <<'EOF'
 #!/bin/sh
-export PATH=/bin:/sbin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export HOME=/root
 export TERM="${TERM:-xterm-256color}"
 export OPENROS_CONFIG=/rw/etc/openros/config.json
@@ -479,7 +479,7 @@ chmod +x "$ROOTFS_DIR/sbin/openros-dhcp-hook"
 
 cat > "$ROOTFS_DIR/sbin/init" <<'EOF'
 #!/bin/sh
-export PATH=/bin:/sbin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export HOME=/root
 export OPENROS_CONFIG=/rw/etc/openros/config.json
 export OPENROS_IPC_SOCKET=/run/openrosd.sock

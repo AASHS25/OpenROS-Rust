@@ -203,6 +203,94 @@ fn build_dhcp_configs(snap: &openros_sys::StateSnapshot) -> Vec<DhcpServerConfig
     out
 }
 
+fn build_snmp_ifaces_and_ips(
+    interfaces: &[openros_sys::InterfaceRecord],
+    addresses: &[openros_sys::IpAddressRecord],
+    aliases: &BTreeMap<String, String>,
+) -> (
+    Vec<openros_daemons::snmp::SnmpIfaceEntry>,
+    Vec<openros_daemons::snmp::SnmpIpAddrEntry>,
+) {
+    let mut ifaces = Vec::with_capacity(interfaces.len());
+    let mut name_to_idx: BTreeMap<String, u32> = BTreeMap::new();
+    let mut used_indices: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    for (i, iface) in interfaces.iter().enumerate() {
+        let mut entry = openros_daemons::snmp::SnmpIfaceEntry {
+            index: (i + 1) as u32,
+            name: iface.name.clone(),
+            alias: aliases.get(&iface.name).cloned().unwrap_or_default(),
+            kind: iface.kind.clone(),
+            mtu: iface.mtu,
+            mac: openros_daemons::snmp::parse_mac_bytes(&iface.mac),
+            admin_up: !iface.disabled,
+            oper_up: iface.running && !iface.disabled,
+            speed_mbps: 1000,
+            ..Default::default()
+        };
+        openros_daemons::snmp::refresh_iface_from_sysfs(&mut entry);
+        while !used_indices.insert(entry.index) {
+            entry.index = entry.index.saturating_add(1);
+        }
+        name_to_idx.insert(entry.name.clone(), entry.index);
+        ifaces.push(entry);
+    }
+    ifaces.sort_by_key(|e| e.index);
+
+    let mut ip_addrs = Vec::new();
+    let mut seen_ips: std::collections::BTreeSet<Ipv4Addr> = std::collections::BTreeSet::new();
+    for a in addresses {
+        if a.disabled {
+            continue;
+        }
+        if let Some((IpAddr::V4(ip), pfx)) = openros_model::Value::parse_cidr(&a.address)
+            && seen_ips.insert(ip)
+        {
+            let if_index = name_to_idx.get(&a.interface).copied().unwrap_or(1);
+            ip_addrs.push(openros_daemons::snmp::SnmpIpAddrEntry {
+                addr: ip,
+                if_index,
+                netmask: prefix_to_mask(pfx),
+            });
+        }
+    }
+    (ifaces, ip_addrs)
+}
+
+fn collect_iface_aliases(snap: &openros_sys::StateSnapshot) -> BTreeMap<String, String> {
+    let mut aliases = BTreeMap::new();
+    for br in &snap.bridges {
+        if !br.comment.is_empty() {
+            aliases.insert(br.name.clone(), br.comment.clone());
+        }
+    }
+    for vl in &snap.vlans {
+        if !vl.comment.is_empty() {
+            aliases.insert(vl.name.clone(), vl.comment.clone());
+        }
+    }
+    for tbl in [
+        "interface/ethernet",
+        "interface/wireguard",
+        "interface/vxlan",
+        "interface/bonding",
+        "interface/gre",
+        "interface/ipip",
+        "interface/eoip",
+        "interface/vrrp",
+    ] {
+        if let Some(rows) = snap.generic_tables.get(tbl) {
+            for r in rows {
+                if let (Some(n), Some(c)) = (r.get("name"), r.get("comment"))
+                    && !c.is_empty()
+                {
+                    aliases.insert(n.clone(), c.clone());
+                }
+            }
+        }
+    }
+    aliases
+}
+
 fn sync_runtime_services(rt: &SharedRuntime) {
     let (snap, users, groups) = {
         let eng = rt.engine.lock().expect("engine mutex poisoned");
@@ -308,6 +396,13 @@ fn sync_runtime_services(rt: &SharedRuntime) {
             .and_then(|r| r.get("location"))
             .cloned()
             .unwrap_or_default();
+        let sys_note = snap
+            .generic_tables
+            .get("system/note")
+            .and_then(|v| v.first())
+            .and_then(|r| r.get("note"))
+            .cloned()
+            .unwrap_or_default();
         let mut communities: Vec<String> = snap
             .generic_tables
             .get("snmp/community")
@@ -322,43 +417,29 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         if communities.is_empty() {
             communities.push("public".into());
         }
-        let ifaces: Vec<openros_daemons::snmp::SnmpIfaceEntry> = snap
-            .interfaces
-            .iter()
-            .enumerate()
-            .map(|(i, iface)| {
-                let read_stat = |field: &str| -> u32 {
-                    std::fs::read_to_string(format!(
-                        "/sys/class/net/{}/statistics/{field}",
-                        iface.name
-                    ))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .unwrap_or(0) as u32
-                };
-                openros_daemons::snmp::SnmpIfaceEntry {
-                    index: (i + 1) as u32,
-                    name: iface.name.clone(),
-                    oper_up: iface.running && !iface.disabled,
-                    speed_bps: 1_000_000_000,
-                    rx_bytes: read_stat("rx_bytes"),
-                    tx_bytes: read_stat("tx_bytes"),
-                }
-            })
-            .collect();
-        let uptime_ticks = std::fs::read_to_string("/proc/uptime")
-            .ok()
-            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
-            .map(|secs| (secs * 100.0) as u32)
-            .unwrap_or(0);
+        let aliases = collect_iface_aliases(&snap);
+        let (ifaces, ip_addrs) =
+            build_snmp_ifaces_and_ips(&snap.interfaces, &snap.addresses, &aliases);
+        let (disk_total_kib, disk_used_kib) = openros_sys::df_kib("/rw")
+            .filter(|(t, _, _)| *t > 0)
+            .or_else(|| openros_sys::df_kib("/").filter(|(t, _, _)| *t > 0))
+            .map(|(t, a, _)| (t, t.saturating_sub(a)))
+            .unwrap_or((128 * 1024, 32 * 1024));
+
         let mut st = rt.snmp_state.lock().expect("snmp mutex poisoned");
         st.enabled = enabled;
+        st.live_linux_metrics = true;
         st.communities = communities;
         st.sys_name = snap.identity.clone();
         st.sys_contact = contact;
         st.sys_location = location;
-        st.uptime_ticks = uptime_ticks;
+        st.sys_note = sys_note;
+        st.disk_total_kib = disk_total_kib;
+        st.disk_used_kib = disk_used_kib;
         st.ifaces = ifaces;
+        st.ip_addrs = ip_addrs;
+        let mut boot_cpu = openros_daemons::snmp::CpuSampleTracker::default();
+        openros_daemons::snmp::refresh_linux_fast_metrics(&mut st, &mut boot_cpu);
     }
 
     // 3c. Sync live NTP Server flag
@@ -684,7 +765,7 @@ pub fn run_unified_daemon(
                 seq: 0,
                 mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
                 identity,
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: format!("7.3 (OpenROS-Rust {})", env!("CARGO_PKG_VERSION")),
                 platform: "OpenROS-Rust".into(),
                 uptime_secs,
                 software_id: "OROS-RUST".into(),
@@ -740,13 +821,49 @@ pub fn run_unified_daemon(
             });
         }
 
-        // 7a-1. Live Native SNMPv2c Agent (UDP 161)
+        // 7a-1. Live Native SNMPv2c Agent (UDP 161) + Periodic Dynamic Telemetry Sync
         {
             let snmp = Arc::clone(&shared.snmp_state);
             tokio::spawn(async move {
                 let bind: SocketAddr = "0.0.0.0:161".parse().unwrap();
                 if let Err(e) = openros_daemons::snmp::serve_udp(bind, snmp, None).await {
                     eprintln!("warning: snmp-agent on {bind} unavailable: {e}");
+                }
+            });
+        }
+        {
+            let eng = Arc::clone(&shared.engine);
+            let snmp = Arc::clone(&shared.snmp_state);
+            tokio::spawn(async move {
+                let mut cpu_tracker = openros_daemons::snmp::CpuSampleTracker::default();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let is_enabled = {
+                        let st = snmp.lock().expect("snmp mutex poisoned");
+                        st.enabled
+                    };
+                    if !is_enabled {
+                        continue;
+                    }
+                    let (interfaces, addresses, aliases) = {
+                        let g = eng.lock().expect("engine mutex poisoned");
+                        let snap = g.backend().snapshot();
+                        let aliases = collect_iface_aliases(&snap);
+                        (snap.interfaces, snap.addresses, aliases)
+                    };
+                    let (ifaces, ip_addrs) =
+                        build_snmp_ifaces_and_ips(&interfaces, &addresses, &aliases);
+                    let (disk_total_kib, disk_used_kib) = openros_sys::df_kib("/rw")
+                        .filter(|(t, _, _)| *t > 0)
+                        .or_else(|| openros_sys::df_kib("/").filter(|(t, _, _)| *t > 0))
+                        .map(|(t, a, _)| (t, t.saturating_sub(a)))
+                        .unwrap_or((128 * 1024, 32 * 1024));
+                    let mut st = snmp.lock().expect("snmp mutex poisoned");
+                    st.ifaces = ifaces;
+                    st.ip_addrs = ip_addrs;
+                    st.disk_total_kib = disk_total_kib;
+                    st.disk_used_kib = disk_used_kib;
+                    openros_daemons::snmp::refresh_linux_fast_metrics(&mut st, &mut cpu_tracker);
                 }
             });
         }

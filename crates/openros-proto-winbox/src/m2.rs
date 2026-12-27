@@ -551,7 +551,7 @@ mod tests {
             .add_u32(SYS_REQID, 42)
             .add_u32(SYS_CMD, 0x00FE_0001)
             .add_u32_array(SYS_TO, vec![13, 4])
-            .add_string_array(SYS_BANNER, vec!["msg-proxy-7.24.8".into()])
+            .add_string_array(SYS_BANNER, vec!["msg-proxy-7.3".into()])
             .add_u64(0x0002, 0x1122_3344_5566_7788)
             .add_raw(MEPTY_DATA, b"/system identity print\n".to_vec())
             .add_msg(0x0003, inner.clone())

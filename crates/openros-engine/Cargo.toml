@@ -8,7 +8,6 @@ license.workspace = true
 openros-auth = { path = "../openros-auth" }
 openros-backup = { path = "../openros-backup" }
 openros-daemons = { path = "../openros-daemons" }
-openros-ebpf = { path = "../openros-ebpf" }
 openros-firewall = { path = "../openros-firewall" }
 openros-model = { path = "../openros-model" }
 openros-qos = { path = "../openros-qos" }

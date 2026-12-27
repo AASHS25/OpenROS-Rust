@@ -35,7 +35,7 @@ use crate::m2::{
 use crate::transport::{decrypt_frame, encrypt_wire};
 
 pub const WINBOX_PORT: u16 = 8291;
-pub const VERSION_BANNER: &str = "msg-proxy-7.24.8";
+pub const VERSION_BANNER: &str = "msg-proxy-7.3";
 const CLIENT_VERSION: &str = "3.42rc1";
 
 /// Pre-computed WinBox EC-SRP5 account store (username -> (salt, 33-byte x_gamma)).
@@ -229,6 +229,8 @@ pub(crate) struct SessionState {
     pub(crate) fw_counter_offsets: BTreeMap<String, (u64, u64)>,
     /// Live background tool tasks (`Tools -> Ping` [22], `Tools -> Traceroute` [26]).
     pub(crate) live_tasks: BTreeMap<u32, windows::LiveTask>,
+    /// Live packet-capture Torch sessions (`Tools -> Torch` [45, 5]).
+    pub(crate) torch_tasks: BTreeMap<u32, openros_daemons::torch::LiveTorchHandle>,
     pub(crate) next_task: u32,
 }
 
@@ -246,6 +248,7 @@ impl SessionState {
             iface_autoneg: BTreeMap::new(),
             fw_counter_offsets: BTreeMap::new(),
             live_tasks: BTreeMap::new(),
+            torch_tasks: BTreeMap::new(),
             next_task: 1,
         }
     }
@@ -522,6 +525,7 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         [20, 3] | [20, 5] | [20, 7] | [20, 87] | [20, 42] | [20, 111] | [20, 44] | [20, 89]
     );
     let is_live_tool = matches!(to, [22] | [26]);
+    let is_torch = to == [45, 5];
     let is_readonly = matches!(
         to,
         [3, 3] | [3, 4] | [3, 5] | [10, 1] | [20, 38] | [16, 3] | [24, 7] | [24, 29] | [84, 1]
@@ -536,6 +540,9 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
     if is_live_tool {
         cmds.push((STD_START, false));
         cmds.push((STD_CANCEL, false));
+    } else if is_torch {
+        cmds.push((1, false)); // Torch Start (startcmd=1)
+        cmds.push((2, false)); // Torch Stop/Cancel (cancelcmd=2)
     } else if is_singleton {
         cmds.push((STD_ITEM_GET, false));
         cmds.push((STD_ITEM_SET, true));
@@ -717,7 +724,7 @@ fn dispatch_message<B: SystemBackend>(
     }
 
     // Universal live subscription management (STD_SUBSCRIBE / STD_UNSUBSCRIBE)
-    if cmd == STD_SUBSCRIBE && !matches!(to, [2, 2] | [76] | [17]) {
+    if cmd == STD_SUBSCRIBE && !matches!(to, [2, 2] | [76] | [17] | [45, 5]) {
         if let Some(target) = msg.get_u32_array(SYS_FROM) {
             let path = to.to_vec();
             let tgt = target.to_vec();
@@ -773,7 +780,7 @@ fn dispatch_message<B: SystemBackend>(
             rep.add_string(0x0C, guard.identity());
             rep.add_string(
                 0x0D,
-                format!("7.24.8 (OpenROS-Rust {})", env!("CARGO_PKG_VERSION")),
+                format!("7.3 (OpenROS-Rust {})", env!("CARGO_PKG_VERSION")),
             );
             vec![rep]
         }
@@ -1560,7 +1567,7 @@ fn handle_resources<B: SystemBackend>(
     rep.add_u32(0x0A, (total_disk / 1024) as u32);
     rep.add_u32(0x0B, (free_disk / 1024) as u32);
     rep.add_u32(0x0C, now_secs.min(u32::MAX as u64) as u32);
-    rep.add_string(0x16, format!("7.24.8 ({})", res.version));
+    rep.add_string(0x16, format!("7.3 ({})", res.version));
     rep.add_string(0x1B, "OpenROS");
     rep.add_string(0x19, &identity);
     rep.add_string(0x1A, &res.architecture);
@@ -1993,7 +2000,9 @@ fn handle_interfaces<B: SystemBackend>(
                 o.add_u32(0x10069, iface.mtu);
                 o.add_u32(0x10065, iface.mtu);
                 o.add_u32(0x10066, 1); // VRF = main (id=1)
-                o.add_u32(0x03EA, 1); // ARP = enabled
+                if iface.kind != "wireguard" {
+                    o.add_u32(0x03EA, 1); // ARP = enabled (WireGuard uses s3ea for Public Key)
+                }
                 o.add_bool(0x1000E, iface.running);
                 o.add_bool(STD_DISABLED, iface.disabled);
 
@@ -2001,13 +2010,15 @@ fn handle_interfaces<B: SystemBackend>(
                 append_ethernet_link_fields(session, &mut o, iface);
                 append_bridge_vlan_fields(&mut o, iface, &ifaces, &bridges, &vlans);
                 append_vpn_ppp_iface_fields(&mut o, iface);
-                let mac_bytes: Vec<u8> = iface
-                    .mac
-                    .split(':')
-                    .filter_map(|p| u8::from_str_radix(p, 16).ok())
-                    .collect();
-                if mac_bytes.len() == 6 {
-                    o.add_raw(0x03E9, mac_bytes);
+                if iface.kind != "wireguard" {
+                    let mac_bytes: Vec<u8> = iface
+                        .mac
+                        .split(':')
+                        .filter_map(|p| u8::from_str_radix(p, 16).ok())
+                        .collect();
+                    if mac_bytes.len() == 6 {
+                        o.add_raw(0x03E9, mac_bytes);
+                    }
                 }
                 if let Some(wg) = wg_rows
                     .iter()
@@ -2021,6 +2032,11 @@ fn handle_interfaces<B: SystemBackend>(
                     }
                     if let Some(pubk) = wg.get("public-key") {
                         o.add_string(0x03EA, pubk);
+                    }
+                    if let Some(c) = wg.get("comment")
+                        && !c.is_empty()
+                    {
+                        o.add_string(STD_COMMENT, c);
                     }
                 }
                 if let Some(vx) = vxlan_rows
@@ -2059,13 +2075,14 @@ fn handle_interfaces<B: SystemBackend>(
             let Some(id) = msg.get_u32(STD_ID) else {
                 return base_reply(msg);
             };
-            let (ifaces, bridges, vlans, uptime_secs) = {
+            let (ifaces, bridges, vlans, wg_rows, uptime_secs) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let b = guard.backend();
                 (
                     b.list_interfaces(),
                     b.list_bridges(),
                     b.list_vlans(),
+                    b.list_generic("interface/wireguard"),
                     b.resources().uptime_secs.min(u32::MAX as u64) as u32,
                 )
             };
@@ -2085,16 +2102,39 @@ fn handle_interfaces<B: SystemBackend>(
             rep.add_u32(0x10069, iface.mtu);
             rep.add_u32(0x10065, iface.mtu);
             rep.add_u32(0x10066, 1); // VRF = main (id=1)
-            rep.add_u32(0x03EA, 1); // ARP = enabled
+            if iface.kind != "wireguard" {
+                rep.add_u32(0x03EA, 1); // ARP = enabled
+            }
             rep.add_bool(0x1000E, iface.running);
             rep.add_bool(STD_DISABLED, iface.disabled);
-            let mac_bytes: Vec<u8> = iface
-                .mac
-                .split(':')
-                .filter_map(|p| u8::from_str_radix(p, 16).ok())
-                .collect();
-            if mac_bytes.len() == 6 {
-                rep.add_raw(0x03E9, mac_bytes);
+            if iface.kind != "wireguard" {
+                let mac_bytes: Vec<u8> = iface
+                    .mac
+                    .split(':')
+                    .filter_map(|p| u8::from_str_radix(p, 16).ok())
+                    .collect();
+                if mac_bytes.len() == 6 {
+                    rep.add_raw(0x03E9, mac_bytes);
+                }
+            }
+            if let Some(wg) = wg_rows
+                .iter()
+                .find(|r| r.get("name").map(String::as_str) == Some(iface.name.as_str()))
+            {
+                if let Some(lp) = wg.get("listen-port").and_then(|s| s.parse::<u32>().ok()) {
+                    rep.add_u32(0x03EB, lp);
+                }
+                if let Some(pk) = wg.get("private-key") {
+                    rep.add_string(0x03E9, pk);
+                }
+                if let Some(pubk) = wg.get("public-key") {
+                    rep.add_string(0x03EA, pubk);
+                }
+                if let Some(c) = wg.get("comment")
+                    && !c.is_empty()
+                {
+                    rep.add_string(STD_COMMENT, c);
+                }
             }
             append_iface_traffic_stats(session, &mut rep, &iface.name, uptime_secs, Instant::now());
             append_ethernet_link_fields(session, &mut rep, iface);
@@ -2171,9 +2211,21 @@ fn handle_interfaces<B: SystemBackend>(
                     format!("/interface vlan add {}", parts.join(" "))
                 }
                 70 => {
-                    let lp = msg.get_u32(0x03EB).unwrap_or(13231);
-                    let mtu = msg.get_u32(0x10064).unwrap_or(1420);
-                    format!("/interface wireguard add name=\"{name}\" listen-port={lp} mtu={mtu}")
+                    let mtu = msg.get_u32(0x10064).filter(|&m| m >= 64).unwrap_or(1420);
+                    let mut parts = vec![format!("name=\"{name}\""), format!("mtu={mtu}")];
+                    if let Some(lp) = msg.get_u32(0x03EB).filter(|&p| p > 0 && p <= 65535) {
+                        parts.push(format!("listen-port={lp}"));
+                    }
+                    if let Some(pk) = msg.get_text(0x03E9).filter(|s| !s.trim().is_empty()) {
+                        parts.push(format!("private-key=\"{}\"", pk.replace('"', "\\\"")));
+                    }
+                    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT).filter(|s| !s.is_empty()) {
+                        parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                    }
+                    format!("/interface wireguard add {}", parts.join(" "))
                 }
                 66 => {
                     let vni = msg.get_u32(0x01).unwrap_or(100);
@@ -2336,6 +2388,39 @@ fn handle_interfaces<B: SystemBackend>(
                     }
                     if !parts.is_empty() {
                         let cmd_str = format!("/interface vlan set {name} {}", parts.join(" "));
+                        if let Err(e) = guard.execute(&cmd_str, &session.username) {
+                            return error_reply(msg, ERR_FAILED, &e);
+                        }
+                    }
+                    continue;
+                }
+                if iface.kind == "wireguard" {
+                    let mut parts = Vec::new();
+                    if let Some(new_name) = msg
+                        .get_text(0x10006)
+                        .or_else(|| msg.get_text(STD_NAME))
+                        .filter(|s| !s.is_empty() && s != &name)
+                    {
+                        parts.push(format!("name=\"{new_name}\""));
+                    }
+                    if let Some(lp) = msg.get_u32(0x03EB).filter(|&p| p <= 65535) {
+                        parts.push(format!("listen-port={lp}"));
+                    }
+                    if let Some(pk) = msg.get_text(0x03E9).filter(|s| !s.trim().is_empty()) {
+                        parts.push(format!("private-key=\"{}\"", pk.replace('"', "\\\"")));
+                    }
+                    if let Some(mtu) = msg.get_u32(0x10064).filter(|&m| m >= 64) {
+                        parts.push(format!("mtu={mtu}"));
+                    }
+                    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT) {
+                        parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                    }
+                    if !parts.is_empty() {
+                        let cmd_str =
+                            format!("/interface wireguard set {name} {}", parts.join(" "));
                         if let Err(e) = guard.execute(&cmd_str, &session.username) {
                             return error_reply(msg, ERR_FAILED, &e);
                         }
@@ -3314,7 +3399,7 @@ fn gui_files() -> &'static BTreeMap<String, Vec<u8>> {
             let name = format!("{module}.jg");
             let unique = format!("{module}-{token}.jg");
             listing.push_str(&format!(
-                "{{ crc: {}, size: {}, name: \"{name}\", unique: \"{unique}\", version: \"7.24.8\" }},\n",
+                "{{ crc: {}, size: {}, name: \"{name}\", unique: \"{unique}\", version: \"7.3\" }},\n",
                 crc32(gz),
                 gz.len()
             ));
@@ -4529,5 +4614,539 @@ mod tests {
         pppoe_add.add_u32(0x0D, 0); // default
         let pa = dispatch_message(&mut session, &pppoe_add, &engine);
         assert!(pa[0].get_u32(STD_ID).is_some());
+    }
+
+    #[test]
+    fn winbox_torch_capabilities_and_snapshot_encoding() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Capabilities on [45, 5] must advertise startcmd=1, cancelcmd=2, STD_LIST (not ADD/SET/REMOVE)
+        let mut cap_req = M2Message::new();
+        cap_req.add_u32_array(SYS_TO, vec![45, 5]);
+        cap_req.add_u32(SYS_CMD, STD_CAPABILITIES);
+        let cap_rep = dispatch_message(&mut session, &cap_req, &engine);
+        let cap_ids: Vec<u32> = cap_rep[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                crate::m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(
+                    arr.iter()
+                        .filter_map(|m| m.get_u32(STD_ID))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        assert!(cap_ids.contains(&1), "Torch must advertise startcmd=1");
+        assert!(cap_ids.contains(&2), "Torch must advertise cancelcmd=2");
+        assert!(cap_ids.contains(&STD_LIST), "Torch must advertise STD_LIST");
+        assert!(!cap_ids.contains(&STD_ADD));
+
+        // 2. Empty STD_LIST without STD_ID succeeds cleanly; unknown STD_ID returns ERR_NO_ITEM
+        let mut list_empty = M2Message::new();
+        list_empty.add_u32_array(SYS_TO, vec![45, 5]);
+        list_empty.add_u32(SYS_CMD, STD_LIST);
+        let r0 = dispatch_message(&mut session, &list_empty, &engine);
+        assert!(r0[0].get_u32(SYS_ERRNO).is_none());
+
+        let mut list_missing = M2Message::new();
+        list_missing.add_u32_array(SYS_TO, vec![45, 5]);
+        list_missing.add_u32(SYS_CMD, STD_LIST);
+        list_missing.add_u32(STD_ID, 999);
+        let r1 = dispatch_message(&mut session, &list_missing, &engine);
+        assert_eq!(r1[0].get_u32(SYS_ERRNO), Some(ERR_NO_ITEM));
+
+        // 3. Verify M2 encoding of Torch rows + statusbar totals attached to last row
+        let snap = openros_daemons::torch::TorchSnapshot {
+            rows: vec![
+                openros_daemons::torch::TorchFlowRow {
+                    id: 1,
+                    eth_proto: Some(0x0800),
+                    ip_proto: Some(6),
+                    src_ip: Some(std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 200, 5))),
+                    src_port: Some(8291),
+                    dst_ip: Some(std::net::IpAddr::V4(Ipv4Addr::new(172, 16, 27, 1))),
+                    dst_port: Some(51602),
+                    vlan_id: Some(202),
+                    dscp: Some(46),
+                    tx_bps: 120_000,
+                    rx_bps: 64_000,
+                    tx_pps: 42,
+                    rx_pps: 31,
+                },
+                openros_daemons::torch::TorchFlowRow {
+                    id: 2,
+                    eth_proto: Some(0x0800),
+                    ip_proto: Some(17),
+                    src_ip: Some(std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 200, 5))),
+                    src_port: Some(53),
+                    dst_ip: Some(std::net::IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+                    dst_port: Some(53),
+                    vlan_id: None,
+                    dscp: Some(0),
+                    tx_bps: 8_000,
+                    rx_bps: 16_000,
+                    tx_pps: 5,
+                    rx_pps: 5,
+                },
+            ],
+            total_tx_bps: 128_000,
+            total_rx_bps: 80_000,
+            total_tx_pps: 47,
+            total_rx_pps: 36,
+        };
+        let encoded = windows::encode_torch_snapshot(&snap);
+        assert_eq!(encoded.len(), 2);
+        assert_eq!(encoded[0].get_u32(0x08), Some(0x0800));
+        assert_eq!(encoded[0].get_u32(0x09), Some(6));
+        assert_eq!(
+            encoded[0].get_u32(0x02),
+            Some(ipv4_to_le_u32(Ipv4Addr::new(192, 168, 200, 5)))
+        );
+        assert_eq!(encoded[0].get_u32(0x0A), Some(8291));
+        assert_eq!(
+            encoded[0].get_u32(0x05),
+            Some(ipv4_to_le_u32(Ipv4Addr::new(172, 16, 27, 1)))
+        );
+        assert_eq!(encoded[0].get_u32(0x0B), Some(51602));
+        assert_eq!(encoded[0].get_u32(0x0C), Some(202));
+        assert_eq!(encoded[0].get_u32(0x16), Some(46));
+        assert_eq!(encoded[0].get_u32(0x0E), Some(120_000));
+        assert_eq!(encoded[0].get_u32(0x0F), Some(64_000));
+        assert_eq!(encoded[0].get_u32(0x10), Some(42));
+        assert_eq!(encoded[0].get_u32(0x11), Some(31));
+        assert!(encoded[0].get_u32(0x18).is_none());
+        // Totals live on the last row object
+        assert_eq!(encoded[1].get_u32(0x18), Some(128_000));
+        assert_eq!(encoded[1].get_u32(0x19), Some(80_000));
+        assert_eq!(encoded[1].get_u32(0x1A), Some(47));
+        assert_eq!(encoded[1].get_u32(0x1B), Some(36));
+    }
+
+    #[test]
+    #[ignore]
+    fn winbox_live_torch_qemu_probe() {
+        let addr = std::env::var("WINBOX_ADDR").unwrap_or_else(|_| "127.0.0.1:18298".into());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let mut stream = TcpStream::connect(&addr).await.expect("connect to QEMU WinBox");
+            let a_int = BigUint::from_bytes_be(&[0x29u8; 32]);
+            let (x_w_a, x_w_a_par) = to_montgomery(&ec_mul(&a_int, &generator_g()).unwrap());
+            let mut s0_body = b"admin\0".to_vec();
+            s0_body.extend_from_slice(&x_w_a);
+            s0_body.push(x_w_a_par);
+            send_handshake_packet(&mut stream, &s0_body).await.unwrap();
+            let s0_rep = read_handshake_packet(&mut stream).await.unwrap();
+            let i_int = BigUint::from_bytes_be(&password_validator_priv("admin", "", &s0_rep[33..49]));
+            let (xg_cli, _) = to_montgomery(&ec_mul(&i_int, &generator_g()).unwrap());
+            let w_b_pt = lift_x(&BigUint::from_bytes_be(&s0_rep[..32]), s0_rep[32]).unwrap();
+            let pub_b = ec_add(Some(&w_b_pt), Some(&ec_neg(&redp1(&xg_cli, 0)))).unwrap();
+            let mut j_h = Sha256::new();
+            j_h.update(x_w_a);
+            j_h.update(&s0_rep[..32]);
+            let j: [u8; 32] = j_h.finalize().into();
+            let (z_cli, _) = to_montgomery(
+                &ec_mul(&(&a_int + BigUint::from_bytes_be(&j) * &i_int), &pub_b).unwrap(),
+            );
+            let mut cc_h = Sha256::new();
+            cc_h.update(j);
+            cc_h.update(z_cli);
+            let client_cc: [u8; 32] = cc_h.finalize().into();
+            send_handshake_packet(&mut stream, &client_cc).await.unwrap();
+            let _ = read_handshake_packet(&mut stream).await.unwrap();
+            let cli_secret: [u8; 32] = Sha256::digest(z_cli).into();
+            let cli_keys = gen_stream_keys(false, &cli_secret);
+
+            async fn send_m2(stream: &mut TcpStream, keys: &StreamKeys, msg: &M2Message) {
+                let wire = encrypt_wire(&keys.tx_aes, &keys.tx_hmac, &[0x77u8; 16], &msg.encode());
+                stream.write_all(&wire).await.unwrap();
+            }
+            async fn recv_req(stream: &mut TcpStream, keys: &StreamKeys, req_id: u32) -> M2Message {
+                loop {
+                    let payload = read_encrypted_frame(stream).await.unwrap();
+                    let plain = decrypt_frame(&keys.rx_aes, &keys.rx_hmac, &payload).unwrap();
+                    let m = M2Message::parse(&plain).unwrap();
+                    if m.get_u32(SYS_REQID) == Some(req_id) {
+                        return m;
+                    }
+                }
+            }
+
+            // 1. Check [45, 5] capabilities
+            let mut caps = M2Message::new();
+            caps.add_u32_array(SYS_TO, vec![45, 5]);
+            caps.add_u32_array(SYS_FROM, vec![0, 60]);
+            caps.add_u32(SYS_CMD, STD_CAPABILITIES);
+            caps.add_u32(SYS_REQID, 1);
+            send_m2(&mut stream, &cli_keys, &caps).await;
+            let cap_rep = recv_req(&mut stream, &cli_keys, 1).await;
+            let cap_ids: Vec<u32> = cap_rep
+                .fields
+                .iter()
+                .find_map(|(k, v)| match v {
+                    m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => {
+                        Some(arr.iter().filter_map(|m| m.get_u32(STD_ID)).collect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            assert!(cap_ids.contains(&1) && cap_ids.contains(&2), "Torch caps missing 1/2: {cap_ids:?}");
+
+            // 2. Start Torch (cmd=1) on ether1 (u1=1) with default all-checked filters
+            let mut start = M2Message::new();
+            start.add_u32_array(SYS_TO, vec![45, 5]);
+            start.add_u32_array(SYS_FROM, vec![0, 60]);
+            start.add_u32(SYS_CMD, 1);
+            start.add_u32(SYS_REQID, 2);
+            start.add_u32(0x01, 1); // ether1
+            start.add_u32(0x00FE_0011, 3000); // 3s entry timeout
+            start.add_bool(0x64, true);
+            start.add_bool(0x65, true);
+            start.add_bool(0x6B, true);
+            start.add_bool(0x66, true);
+            start.add_bool(0x67, true);
+            start.add_bool(0x68, true);
+            start.add_bool(0x6C, true);
+            send_m2(&mut stream, &cli_keys, &start).await;
+            let start_rep = recv_req(&mut stream, &cli_keys, 2).await;
+            assert!(start_rep.get_u32(SYS_ERRNO).is_none(), "Torch start error: {:?}", start_rep.get_text(SYS_ERRSTR));
+            let task_id = start_rep.get_u32(STD_ID).expect("Torch task_id");
+
+            // 3. Wait ~1.5s while live WinBox + HTTP traffic flows, then poll STD_LIST
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let mut poll = M2Message::new();
+            poll.add_u32_array(SYS_TO, vec![45, 5]);
+            poll.add_u32_array(SYS_FROM, vec![0, 60]);
+            poll.add_u32(SYS_CMD, STD_LIST);
+            poll.add_u32(SYS_REQID, 3);
+            poll.add_u32(STD_ID, task_id);
+            send_m2(&mut stream, &cli_keys, &poll).await;
+            let poll_rep = recv_req(&mut stream, &cli_keys, 3).await;
+            assert!(poll_rep.get_bool(STD_FINISHED).is_none(), "Torch must stay streaming (no STD_FINISHED)");
+            let rows = poll_rep
+                .fields
+                .iter()
+                .find_map(|(k, v)| match v {
+                    m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(arr.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            assert!(!rows.is_empty(), "Expected live Torch flow rows on ether1");
+            println!("WinBox 4 Torch live poll returned {} flows:", rows.len());
+            let mut saw_real_tcp = false;
+            for r in &rows {
+                let ep = r.get_u32(0x08).unwrap_or(0);
+                let pr = r.get_u32(0x09).unwrap_or(0);
+                let src = r.get_u32(0x02).map(le_u32_to_ipv4);
+                let sp = r.get_u32(0x0A);
+                let dst = r.get_u32(0x05).map(le_u32_to_ipv4);
+                let dp = r.get_u32(0x0B);
+                let tx = r.get_u32(0x0E).unwrap_or(0);
+                let rx = r.get_u32(0x0F).unwrap_or(0);
+                let tp = r.get_u32(0x10).unwrap_or(0);
+                let rp = r.get_u32(0x11).unwrap_or(0);
+                println!("  eth=0x{ep:04x} proto={pr} src={src:?}:{sp:?} dst={dst:?}:{dp:?} tx={tx}bps rx={rx}bps txp={tp} rxp={rp}");
+                if ep == 0x0800 && pr == 6 && src.is_some() && dst.is_some() && (tx > 0 || rx > 0) && (tp > 0 || rp > 0) {
+                    saw_real_tcp = true;
+                }
+            }
+            assert!(saw_real_tcp, "Expected at least one real IPv4 TCP flow with IPs, ports, bps & pps");
+            let last = rows.last().unwrap();
+            let tot_tx = last.get_u32(0x18).unwrap_or(0);
+            let tot_rx = last.get_u32(0x19).unwrap_or(0);
+            let tot_tp = last.get_u32(0x1A).unwrap_or(0);
+            let tot_rp = last.get_u32(0x1B).unwrap_or(0);
+            println!("  Statusbar Totals: TotalTx={tot_tx}bps TotalRx={tot_rx}bps TotalTxP={tot_tp} TotalRxP={tot_rp}");
+            assert!(tot_tx > 0 || tot_rx > 0, "Statusbar Total Tx/Rx bps must be non-zero");
+            assert!(tot_tp > 0 || tot_rp > 0, "Statusbar Total Tx/Rx pps must be non-zero");
+
+            // 4. Cancel Torch (cmd=2) and verify subsequent poll returns ERR_NO_ITEM
+            let mut cancel = M2Message::new();
+            cancel.add_u32_array(SYS_TO, vec![45, 5]);
+            cancel.add_u32_array(SYS_FROM, vec![0, 60]);
+            cancel.add_u32(SYS_CMD, 2);
+            cancel.add_u32(SYS_REQID, 4);
+            cancel.add_u32(STD_ID, task_id);
+            send_m2(&mut stream, &cli_keys, &cancel).await;
+            let _ = recv_req(&mut stream, &cli_keys, 4).await;
+
+            let mut poll_after = M2Message::new();
+            poll_after.add_u32_array(SYS_TO, vec![45, 5]);
+            poll_after.add_u32_array(SYS_FROM, vec![0, 60]);
+            poll_after.add_u32(SYS_CMD, STD_LIST);
+            poll_after.add_u32(SYS_REQID, 5);
+            poll_after.add_u32(STD_ID, task_id);
+            send_m2(&mut stream, &cli_keys, &poll_after).await;
+            let after_rep = recv_req(&mut stream, &cli_keys, 5).await;
+            assert_eq!(after_rep.get_u32(SYS_ERRNO), Some(ERR_NO_ITEM));
+        });
+    }
+
+    #[test]
+    fn winbox_wireguard_interface_and_peers_roundtrip() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Add WireGuard interface via [20, 0] with listen-port=0 -> must auto-assign 13231
+        let mut wg_add = M2Message::new();
+        wg_add.add_u32_array(SYS_TO, vec![20, 0]);
+        wg_add.add_u32(SYS_CMD, STD_ADD);
+        wg_add.add_u32(0x10001, 70);
+        wg_add.add_string(0x10006, "wg1");
+        wg_add.add_u32(0x03EB, 0);
+        wg_add.add_u32(0x10064, 1420);
+        let add_rep = dispatch_message(&mut session, &wg_add, &engine);
+        assert!(add_rep[0].get_u32(SYS_ERRNO).is_none());
+        let wgs = engine.lock().unwrap().backend().list_generic("interface/wireguard");
+        assert_eq!(wgs.len(), 1);
+        assert_eq!(wgs[0].get("listen-port").map(String::as_str), Some("13231"));
+        assert!(!wgs[0].get("public-key").unwrap().is_empty());
+
+        // 2. Add WireGuard peer via [20, 110] using WinBox 4 M3f0 addr format + private-key=auto + preshared-key=auto
+        let mut allowed_v4 = M2Message::new();
+        allowed_v4.add_u32(0xFEFF1F, 1);
+        allowed_v4.add_u32(0xFEFF20, ipv4_to_le_u32(Ipv4Addr::new(10, 88, 0, 2)));
+        allowed_v4.add_u32(0xFEFF25, 32);
+        let mut allowed_v6 = M2Message::new();
+        allowed_v6.add_u32(0xFEFF1F, 2);
+        allowed_v6.add_ip6(0xFEFF21, "fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        allowed_v6.add_u32(0xFEFF25, 128);
+        let mut client_ep = M2Message::new();
+        client_ep.add_u32(0xFEFF1F, 1);
+        client_ep.add_u32(0xFEFF20, ipv4_to_le_u32(Ipv4Addr::new(203, 0, 113, 1)));
+
+        let mut peer_add = M2Message::new();
+        peer_add.add_u32_array(SYS_TO, vec![20, 110]);
+        peer_add.add_u32(SYS_CMD, STD_ADD);
+        peer_add.add_string(STD_NAME, "laptop");
+        peer_add.add_u32(0x401, 1); // private-key=auto
+        peer_add.add_u32(0x402, 1); // preshared-key=auto
+        peer_add.add_msg_array(0x3F0, vec![allowed_v4, allowed_v6]);
+        peer_add.add_u32(0x3F2, 25); // keepalive 25s
+        peer_add.add_u32(0x404, 25); // client-keepalive 25s
+        peer_add.add_u32(0x405, 51820); // client-listen-port
+        peer_add.add_bool(0x406, true); // responder
+        peer_add.add_msg(0x3FD, client_ep);
+        let p_rep = dispatch_message(&mut session, &peer_add, &engine);
+        assert!(p_rep[0].get_u32(SYS_ERRNO).is_none(), "peer add err: {:?}", p_rep[0].get_text(SYS_ERRSTR));
+        let pid = p_rep[0].get_u32(STD_ID).expect("peer id");
+
+        // 3. STD_GET on [20, 110] must return M3f0 with 0xFEFF1F/0xFEFF20/0xFEFF25 + Client Config s403
+        let mut peer_get = M2Message::new();
+        peer_get.add_u32_array(SYS_TO, vec![20, 110]);
+        peer_get.add_u32(SYS_CMD, STD_GET);
+        peer_get.add_u32(STD_ID, pid);
+        let g_rep = dispatch_message(&mut session, &peer_get, &engine);
+        assert_eq!(g_rep[0].get_text(STD_NAME).as_deref(), Some("laptop"));
+        assert!(g_rep[0].get_text(0x3ED).unwrap().len() >= 40); // auto-derived public-key
+        assert!(g_rep[0].get_text(0x3F1).unwrap().len() >= 40); // auto preshared-key
+        let m3f0 = g_rep[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                m2::M2Value::MsgArray(arr) if *k == 0x3F0 => Some(arr.clone()),
+                _ => None,
+            })
+            .expect("M3f0 allowed-address");
+        assert_eq!(m3f0.len(), 2);
+        assert_eq!(m3f0[0].get_u32(0xFEFF1F), Some(1));
+        assert_eq!(m3f0[0].get_u32(0xFEFF20), Some(ipv4_to_le_u32(Ipv4Addr::new(10, 88, 0, 2))));
+        assert_eq!(m3f0[0].get_u32(0xFEFF25), Some(32));
+        assert_eq!(m3f0[1].get_u32(0xFEFF1F), Some(2));
+        assert_eq!(m3f0[1].get_u32(0xFEFF25), Some(128));
+        let cfg = g_rep[0].get_text(0x403).expect("Client Config s403");
+        assert!(cfg.contains("[Interface]") && cfg.contains("[Peer]") && cfg.contains("Endpoint = 203.0.113.1:13231"));
+
+        // 4. STD_SET on [20, 110] updates allowed-address to 0.0.0.0/0 & comment
+        let mut all0 = M2Message::new();
+        all0.add_u32(0xFEFF1F, 1);
+        all0.add_u32(0xFEFF20, 0);
+        all0.add_u32(0xFEFF25, 0);
+        let mut peer_set = M2Message::new();
+        peer_set.add_u32_array(SYS_TO, vec![20, 110]);
+        peer_set.add_u32(SYS_CMD, STD_SET);
+        peer_set.add_u32(STD_ID, pid);
+        peer_set.add_msg_array(0x3F0, vec![all0]);
+        peer_set.add_string(STD_COMMENT, "updated peer");
+        let s_rep = dispatch_message(&mut session, &peer_set, &engine);
+        assert!(s_rep[0].get_u32(SYS_ERRNO).is_none());
+
+        let g2 = dispatch_message(&mut session, &peer_get, &engine);
+        assert_eq!(g2[0].get_text(STD_COMMENT).as_deref(), Some("updated peer"));
+        let m3f0_2 = g2[0]
+            .fields
+            .iter()
+            .find_map(|(k, v)| match v {
+                m2::M2Value::MsgArray(arr) if *k == 0x3F0 => Some(arr.clone()),
+                _ => None,
+            })
+            .expect("updated M3f0");
+        assert_eq!(m3f0_2.len(), 1);
+        assert_eq!(m3f0_2[0].get_u32(0xFEFF20), Some(0));
+        assert_eq!(m3f0_2[0].get_u32(0xFEFF25), Some(0));
+    }
+
+    #[test]
+    #[ignore]
+    fn winbox_live_wireguard_qemu_probe() {
+        let addr = std::env::var("WINBOX_ADDR").unwrap_or_else(|_| "127.0.0.1:18297".into());
+        let expected_pubkey = std::env::var("WG_PEER_PUBKEY").expect("WG_PEER_PUBKEY");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let mut stream = TcpStream::connect(&addr).await.expect("connect to QEMU WinBox");
+            let a_int = BigUint::from_bytes_be(&[0x29u8; 32]);
+            let (x_w_a, x_w_a_par) = to_montgomery(&ec_mul(&a_int, &generator_g()).unwrap());
+            let mut s0_body = b"admin\0".to_vec();
+            s0_body.extend_from_slice(&x_w_a);
+            s0_body.push(x_w_a_par);
+            send_handshake_packet(&mut stream, &s0_body).await.unwrap();
+            let s0_rep = read_handshake_packet(&mut stream).await.unwrap();
+            let i_int = BigUint::from_bytes_be(&password_validator_priv("admin", "", &s0_rep[33..49]));
+            let (xg_cli, _) = to_montgomery(&ec_mul(&i_int, &generator_g()).unwrap());
+            let w_b_pt = lift_x(&BigUint::from_bytes_be(&s0_rep[..32]), s0_rep[32]).unwrap();
+            let pub_b = ec_add(Some(&w_b_pt), Some(&ec_neg(&redp1(&xg_cli, 0)))).unwrap();
+            let mut j_h = Sha256::new();
+            j_h.update(x_w_a);
+            j_h.update(&s0_rep[..32]);
+            let j: [u8; 32] = j_h.finalize().into();
+            let (z_cli, _) = to_montgomery(
+                &ec_mul(&(&a_int + BigUint::from_bytes_be(&j) * &i_int), &pub_b).unwrap(),
+            );
+            let mut cc_h = Sha256::new();
+            cc_h.update(j);
+            cc_h.update(z_cli);
+            let client_cc: [u8; 32] = cc_h.finalize().into();
+            send_handshake_packet(&mut stream, &client_cc).await.unwrap();
+            let _ = read_handshake_packet(&mut stream).await.unwrap();
+            let cli_secret: [u8; 32] = Sha256::digest(z_cli).into();
+            let cli_keys = gen_stream_keys(false, &cli_secret);
+
+            async fn send_m2(stream: &mut TcpStream, keys: &StreamKeys, msg: &M2Message) {
+                let wire = encrypt_wire(&keys.tx_aes, &keys.tx_hmac, &[0x88u8; 16], &msg.encode());
+                stream.write_all(&wire).await.unwrap();
+            }
+            async fn recv_req(stream: &mut TcpStream, keys: &StreamKeys, req_id: u32) -> M2Message {
+                loop {
+                    let payload = read_encrypted_frame(stream).await.unwrap();
+                    let plain = decrypt_frame(&keys.rx_aes, &keys.rx_hmac, &payload).unwrap();
+                    let m = M2Message::parse(&plain).unwrap();
+                    if m.get_u32(SYS_REQID) == Some(req_id) {
+                        return m;
+                    }
+                }
+            }
+
+            // 1. Verify [20, 0] STD_LIST & STD_GET on wg1: type=70, listen-port=13231, public-key present, NO ARP u32 collision
+            let mut if_list = M2Message::new();
+            if_list.add_u32_array(SYS_TO, vec![20, 0]);
+            if_list.add_u32_array(SYS_FROM, vec![0, 70]);
+            if_list.add_u32(SYS_CMD, STD_LIST);
+            if_list.add_u32(SYS_REQID, 1);
+            send_m2(&mut stream, &cli_keys, &if_list).await;
+            let if_rep = recv_req(&mut stream, &cli_keys, 1).await;
+            let ifaces = if_rep
+                .fields
+                .iter()
+                .find_map(|(k, v)| match v {
+                    m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(arr.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let wg1 = ifaces
+                .iter()
+                .find(|o| o.get_text(STD_NAME).as_deref() == Some("wg1"))
+                .expect("wg1 missing in [20, 0]");
+            let wg1_id = wg1.get_u32(STD_ID).expect("wg1 id");
+            assert_eq!(wg1.get_u32(0x10001), Some(70), "wg1 kind must be 70");
+            assert_eq!(wg1.get_u32(0x03EB), Some(13231), "wg1 listen-port must be 13231");
+            assert!(wg1.get_u32(0x03EA).is_none(), "wg1 must not emit ARP u32 on 0x03EA");
+            assert!(wg1.get_text(0x03EA).unwrap().len() >= 40, "wg1 public-key s3ea missing");
+
+            let mut wg_get = M2Message::new();
+            wg_get.add_u32_array(SYS_TO, vec![20, 0]);
+            wg_get.add_u32_array(SYS_FROM, vec![0, 70]);
+            wg_get.add_u32(SYS_CMD, STD_GET);
+            wg_get.add_u32(SYS_REQID, 2);
+            wg_get.add_u32(STD_ID, wg1_id);
+            send_m2(&mut stream, &cli_keys, &wg_get).await;
+            let wg_get_rep = recv_req(&mut stream, &cli_keys, 2).await;
+            assert_eq!(wg_get_rep.get_u32(0x03EB), Some(13231));
+            assert!(wg_get_rep.get_text(0x03EA).unwrap().len() >= 40);
+
+            // 2. Verify [20, 110] STD_LIST & STD_GET show proper M3f0 Allowed Address + live Rx/Tx/Endpoint/Handshake!
+            let mut p_list = M2Message::new();
+            p_list.add_u32_array(SYS_TO, vec![20, 110]);
+            p_list.add_u32_array(SYS_FROM, vec![0, 71]);
+            p_list.add_u32(SYS_CMD, STD_LIST);
+            p_list.add_u32(SYS_REQID, 3);
+            send_m2(&mut stream, &cli_keys, &p_list).await;
+            let p_rep = recv_req(&mut stream, &cli_keys, 3).await;
+            let peers = p_rep
+                .fields
+                .iter()
+                .find_map(|(k, v)| match v {
+                    m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(arr.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let peer = peers
+                .iter()
+                .find(|o| o.get_text(0x3ED).as_deref() == Some(expected_pubkey.as_str()))
+                .expect("WG peer missing in [20, 110]");
+            let m3f0 = peer
+                .fields
+                .iter()
+                .find_map(|(k, v)| match v {
+                    m2::M2Value::MsgArray(arr) if *k == 0x3F0 => Some(arr.clone()),
+                    _ => None,
+                })
+                .expect("M3f0 allowed-address missing on live peer");
+            assert_eq!(m3f0[0].get_u32(0xFEFF1F), Some(1), "M3f0 must use 0xFEFF1F family=1");
+            let rx = peer.fields.iter().find_map(|(k, v)| match v {
+                m2::M2Value::U64(n) if *k == 0x3F3 => Some(*n),
+                _ => None,
+            }).unwrap_or(0);
+            let tx = peer.fields.iter().find_map(|(k, v)| match v {
+                m2::M2Value::U64(n) if *k == 0x3F4 => Some(*n),
+                _ => None,
+            }).unwrap_or(0);
+            let ep_port = peer.get_u32(0x3F8).unwrap_or(0);
+            let cur_ep = peer.get_msg(0x3F7).and_then(|m| m.get_u32(0xFEFF20)).map(le_u32_to_ipv4);
+            println!("WinBox 4 WG Peer live stats: cur_ep={cur_ep:?}:{ep_port} rx={rx}B tx={tx}B hs_age={:?}s", peer.get_u32(0x3F5));
+            assert!(rx > 0 && tx > 0, "Expected non-zero encrypted WireGuard Rx/Tx bytes (rx={rx}, tx={tx})");
+            assert!(cur_ep.is_some() && ep_port > 0, "Expected live Current Endpoint Address & Port");
+
+            // 3. Verify adding a second peer via WinBox 4 [20, 110] with client-keepalive / client-listen-port succeeds (no refusal!)
+            let mut add2 = M2Message::new();
+            add2.add_u32_array(SYS_TO, vec![20, 110]);
+            add2.add_u32_array(SYS_FROM, vec![0, 71]);
+            add2.add_u32(SYS_CMD, STD_ADD);
+            add2.add_u32(SYS_REQID, 4);
+            add2.add_u32(0x3EF, wg1_id);
+            add2.add_u32(0x401, 1); // private-key=auto
+            add2.add_u32(0x404, 25); // client-keepalive
+            add2.add_u32(0x405, 51820); // client-listen-port
+            add2.add_bool(0x406, false);
+            send_m2(&mut stream, &cli_keys, &add2).await;
+            let add2_rep = recv_req(&mut stream, &cli_keys, 4).await;
+            assert!(
+                add2_rep.get_u32(SYS_ERRNO).is_none(),
+                "WinBox 4 WG peer add with client-keepalive must not be refused: {:?}",
+                add2_rep.get_text(SYS_ERRSTR)
+            );
+
+            // 4. Verify [24, 2] System Resources reports version 7.3 (not 7.24.8)
+            let mut si = M2Message::new();
+            si.add_u32_array(SYS_TO, vec![24, 2]);
+            si.add_u32_array(SYS_FROM, vec![0, 72]);
+            si.add_u32(SYS_CMD, STD_ITEM_GET);
+            si.add_u32(SYS_REQID, 5);
+            send_m2(&mut stream, &cli_keys, &si).await;
+            let si_rep = recv_req(&mut stream, &cli_keys, 5).await;
+            let ver = si_rep.get_text(0x16).unwrap_or_default();
+            println!("WinBox 4 System Resources version: {ver}");
+            assert!(ver.starts_with("7.3 "), "Expected version 7.3, got {ver}");
+        });
     }
 }

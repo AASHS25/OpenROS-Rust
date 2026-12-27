@@ -389,7 +389,7 @@ async function renderTab(){
       el.innerHTML = `<div class="card"><h2>Web Terminal</h2>
         <div class="row"><input id="cmd" style="flex:1" placeholder="/ping 127.0.0.1 count=2" onkeydown="if(event.key==='Enter')runCmd()">
         <button class="btn" onclick="runCmd()">Run</button></div>
-        <pre id="term">OpenROS-Rust 0.1.0 (Linux 7.3 LTS)\nhttps://www.dionipe.id\n\n</pre></div>`;
+        <pre id="term">OpenROS-Rust 0.2.4 (Linux 7.3 LTS)\nhttps://www.dionipe.id\n\n</pre></div>`;
     }
   }catch(e){
     el.innerHTML = `<div class="card"><h2>Error</h2><pre>${esc(e.message)}</pre></div>`;

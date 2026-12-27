@@ -269,7 +269,7 @@ pub fn df_kib(path: &str) -> Option<(u64, u64, u32)> {
         "df"
     };
     let out = std::process::Command::new(df_bin)
-        .args(["-k", path])
+        .args(["-Pk", path])
         .output()
         .ok()?;
     if !out.status.success() {

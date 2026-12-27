@@ -766,93 +766,217 @@ impl<B: SystemBackend> Engine<B> {
     }
 
     fn exec_torch(&self, args: &[String]) -> Result<CommandOutput, String> {
-        let (_pos, kv) = parse_args(args);
+        let (pos, kv) = parse_args(args);
         let iface = kv
             .get("interface")
             .cloned()
+            .or_else(|| {
+                pos.iter()
+                    .find(|p| !matches!(p.as_str(), "print" | "start" | "monitor"))
+                    .cloned()
+            })
             .unwrap_or_else(|| "ether1".to_string());
-        let mut agg = openros_ebpf::TorchAggregator::default();
+        let duration_secs: u64 = kv
+            .get("duration")
+            .map(|s| s.trim_end_matches('s'))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(2)
+            .clamp(1, 10);
 
-        // Sample live Linux socket table (/proc/net/tcp & /proc/net/udp) + interface stats
-        let read_hex_ipv4 = |hex: &str| -> Option<std::net::IpAddr> {
-            let v = u32::from_str_radix(hex, 16).ok()?;
-            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(v.to_le_bytes())))
-        };
-        let mut parse_proc_net = |path: &str, proto: u8| {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                for line in text.lines().skip(1) {
-                    let cols: Vec<&str> = line.split_whitespace().collect();
-                    if cols.len() < 4 {
-                        continue;
+        let mut filter = openros_daemons::torch::TorchFilter::show_all();
+        if let Some(raw_src) = kv.get("src-address") {
+            let (inv, body) = raw_src
+                .strip_prefix('!')
+                .map(|b| (true, b))
+                .unwrap_or((false, raw_src.as_str()));
+            if let Some((ip_s, pfx_s)) = body.split_once('/') {
+                if let (Ok(ip), Ok(pfx)) = (ip_s.parse::<std::net::Ipv4Addr>(), pfx_s.parse::<u8>()) {
+                    let mask = if pfx == 0 {
+                        0u32
+                    } else if pfx >= 32 {
+                        u32::MAX
+                    } else {
+                        !0u32 << (32 - pfx)
+                    };
+                    if mask != 0 || inv {
+                        filter.src_ipv4 = Some((ip, mask, inv));
                     }
-                    let (Some((lip, lp)), Some((rip, rp))) =
-                        (cols[1].split_once(':'), cols[2].split_once(':'))
-                    else {
-                        continue;
-                    };
-                    let (Some(src_ip), Some(dst_ip)) = (read_hex_ipv4(lip), read_hex_ipv4(rip))
-                    else {
-                        continue;
-                    };
-                    let src_port = u16::from_str_radix(lp, 16).unwrap_or(0);
-                    let dst_port = u16::from_str_radix(rp, 16).unwrap_or(0);
-                    if dst_port == 0 && cols[3] == "0A" {
-                        // Skip pure LISTEN sockets when established flows exist
-                        continue;
-                    }
-                    let key = openros_ebpf::FlowKey {
-                        src_ip,
-                        dst_ip,
-                        src_port,
-                        dst_port,
-                        proto,
-                    };
-                    agg.record(key, 128, 128);
+                } else if let (Ok(ip), Ok(pfx)) =
+                    (ip_s.parse::<std::net::Ipv6Addr>(), pfx_s.parse::<u8>())
+                    && (pfx != 0 || inv)
+                {
+                    filter.src_ipv6 = Some((ip, pfx.min(128), inv));
                 }
+            } else if let Ok(ip) = body.parse::<std::net::Ipv4Addr>() {
+                filter.src_ipv4 = Some((ip, u32::MAX, inv));
+            } else if let Ok(ip) = body.parse::<std::net::Ipv6Addr>() {
+                filter.src_ipv6 = Some((ip, 128, inv));
+            }
+        }
+        if let Some(raw_dst) = kv.get("dst-address") {
+            let (inv, body) = raw_dst
+                .strip_prefix('!')
+                .map(|b| (true, b))
+                .unwrap_or((false, raw_dst.as_str()));
+            if let Some((ip_s, pfx_s)) = body.split_once('/') {
+                if let (Ok(ip), Ok(pfx)) = (ip_s.parse::<std::net::Ipv4Addr>(), pfx_s.parse::<u8>()) {
+                    let mask = if pfx == 0 {
+                        0u32
+                    } else if pfx >= 32 {
+                        u32::MAX
+                    } else {
+                        !0u32 << (32 - pfx)
+                    };
+                    if mask != 0 || inv {
+                        filter.dst_ipv4 = Some((ip, mask, inv));
+                    }
+                } else if let (Ok(ip), Ok(pfx)) =
+                    (ip_s.parse::<std::net::Ipv6Addr>(), pfx_s.parse::<u8>())
+                    && (pfx != 0 || inv)
+                {
+                    filter.dst_ipv6 = Some((ip, pfx.min(128), inv));
+                }
+            } else if let Ok(ip) = body.parse::<std::net::Ipv4Addr>() {
+                filter.dst_ipv4 = Some((ip, u32::MAX, inv));
+            } else if let Ok(ip) = body.parse::<std::net::Ipv6Addr>() {
+                filter.dst_ipv6 = Some((ip, 128, inv));
+            }
+        }
+        if let Some(proto_s) = kv.get("protocol").or_else(|| kv.get("ip-protocol")) {
+            filter.ip_proto = match proto_s.to_ascii_lowercase().as_str() {
+                "any" | "all" => None,
+                "icmp" => Some(1),
+                "igmp" => Some(2),
+                "tcp" => Some(6),
+                "udp" => Some(17),
+                "gre" => Some(47),
+                "ipsec" | "esp" => Some(50),
+                "icmpv6" => Some(58),
+                "ospf" => Some(89),
+                other => other.parse::<u8>().ok(),
+            };
+        }
+        if let Some(port_s) = kv.get("port")
+            && !matches!(port_s.as_str(), "any" | "all")
+        {
+            filter.port = port_s.parse::<u16>().ok().filter(|&p| p > 0);
+        }
+        if let Some(vlan_s) = kv.get("vlan-id").or_else(|| kv.get("vlan"))
+            && !matches!(vlan_s.as_str(), "any" | "all")
+        {
+            filter.vlan = vlan_s.parse::<u16>().ok().filter(|&v| v <= 4095);
+        }
+        if let Some(dscp_s) = kv.get("dscp")
+            && !matches!(dscp_s.as_str(), "any" | "all")
+        {
+            filter.dscp = dscp_s.parse::<u8>().ok().filter(|&d| d <= 63);
+        }
+
+        let fmt_rate = |bps: u64| -> String {
+            if bps >= 1_000_000_000 {
+                format!("{:.1}Gbps", bps as f64 / 1_000_000_000.0)
+            } else if bps >= 1_000_000 {
+                format!("{:.1}Mbps", bps as f64 / 1_000_000.0)
+            } else if bps >= 1_000 {
+                format!("{:.1}kbps", bps as f64 / 1_000.0)
+            } else {
+                format!("{bps}bps")
             }
         };
-        parse_proc_net("/proc/net/tcp", 6);
-        parse_proc_net("/proc/net/udp", 17);
+        let fmt_eth = |ep: Option<u16>| -> String {
+            match ep {
+                Some(0x0800) => "ip".to_string(),
+                Some(0x0806) => "arp".to_string(),
+                Some(0x86DD) => "ipv6".to_string(),
+                Some(0x8863) => "pppoe-d".to_string(),
+                Some(0x8864) => "pppoe".to_string(),
+                Some(v) => format!("0x{v:04x}"),
+                None => String::new(),
+            }
+        };
+        let fmt_proto = |p: Option<u8>| -> String {
+            match p {
+                Some(1) => "icmp".to_string(),
+                Some(2) => "igmp".to_string(),
+                Some(6) => "tcp".to_string(),
+                Some(17) => "udp".to_string(),
+                Some(47) => "gre".to_string(),
+                Some(50) => "ipsec".to_string(),
+                Some(58) => "icmpv6".to_string(),
+                Some(89) => "ospf".to_string(),
+                Some(v) => v.to_string(),
+                None => String::new(),
+            }
+        };
 
-        let rx_bytes: u64 = std::fs::read_to_string(format!(
-            "/sys/class/net/{iface}/statistics/rx_bytes"
-        ))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-        let tx_bytes: u64 = std::fs::read_to_string(format!(
-            "/sys/class/net/{iface}/statistics/tx_bytes"
-        ))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
+        let snap = if std::path::Path::new(&format!("/sys/class/net/{iface}")).exists() {
+            openros_daemons::torch::sample_interface_torch(
+                &iface,
+                filter,
+                std::time::Duration::from_secs(duration_secs),
+            )?
+        } else {
+            openros_daemons::torch::TorchSnapshot::default()
+        };
 
-        let samples = agg.snapshot_and_reset(std::time::Duration::from_secs(1));
         let mut lines = vec![
-            format!("Torch live snapshot on {iface} (iface total rx={rx_bytes}B tx={tx_bytes}B)"),
-            " #  PROTO  SRC-ADDRESS:PORT        DST-ADDRESS:PORT        TX-BPS    RX-BPS".to_string(),
+            format!("Torch on {iface} ({duration_secs}s sample):"),
+            "ETH-PROTO  PROTO   SRC-ADDRESS             DST-ADDRESS             VLAN  DSCP  TX         RX         TX-P  RX-P".to_string(),
         ];
         let mut rows = Vec::new();
-        for (i, s) in samples.iter().take(20).enumerate() {
-            let proto = match s.proto {
-                6 => "tcp",
-                17 => "udp",
-                _ => "ip",
+        for r in snap.rows.iter().take(40) {
+            let eth = fmt_eth(r.eth_proto);
+            let proto = fmt_proto(r.ip_proto);
+            let src = match (r.src_ip, r.src_port) {
+                (Some(ip), Some(p)) => format!("{ip}:{p}"),
+                (Some(ip), None) => ip.to_string(),
+                _ => String::new(),
             };
-            let src = format!("{}:{}", s.src_ip, s.src_port);
-            let dst = format!("{}:{}", s.dst_ip, s.dst_port);
+            let dst = match (r.dst_ip, r.dst_port) {
+                (Some(ip), Some(p)) => format!("{ip}:{p}"),
+                (Some(ip), None) => ip.to_string(),
+                _ => String::new(),
+            };
+            let vlan = r.vlan_id.map(|v| v.to_string()).unwrap_or_default();
+            let dscp = r.dscp.map(|d| d.to_string()).unwrap_or_default();
             lines.push(format!(
-                " {:<2} {:<6} {:<23} {:<23} {:<9} {}",
-                i, proto, src, dst, s.tx_bps, s.rx_bps
+                "{:<10} {:<7} {:<23} {:<23} {:<5} {:<5} {:<10} {:<10} {:<5} {}",
+                eth,
+                proto,
+                src,
+                dst,
+                vlan,
+                dscp,
+                fmt_rate(r.tx_bps),
+                fmt_rate(r.rx_bps),
+                r.tx_pps,
+                r.rx_pps
             ));
             let mut row = BTreeMap::new();
-            row.insert("protocol".into(), proto.into());
+            row.insert("mac-protocol".into(), eth);
+            row.insert("protocol".into(), proto);
             row.insert("src-address".into(), src);
             row.insert("dst-address".into(), dst);
-            row.insert("tx".into(), s.tx_bps.to_string());
-            row.insert("rx".into(), s.rx_bps.to_string());
+            if !vlan.is_empty() {
+                row.insert("vlan".into(), vlan);
+            }
+            if !dscp.is_empty() {
+                row.insert("dscp".into(), dscp);
+            }
+            row.insert("tx".into(), r.tx_bps.to_string());
+            row.insert("rx".into(), r.rx_bps.to_string());
+            row.insert("tx-packets".into(), r.tx_pps.to_string());
+            row.insert("rx-packets".into(), r.rx_pps.to_string());
             rows.push(row);
         }
+        lines.push(format!(
+            "Total: tx={} rx={} tx-packets={}/s rx-packets={}/s ({} flows)",
+            fmt_rate(snap.total_tx_bps),
+            fmt_rate(snap.total_rx_bps),
+            snap.total_tx_pps,
+            snap.total_rx_pps,
+            snap.rows.len()
+        ));
         Ok(CommandOutput {
             text: format!("{}\n", lines.join("\n")),
             rows,
@@ -2091,8 +2215,11 @@ impl<B: SystemBackend> Engine<B> {
                     "tcpdump"
                 };
                 let mut args = vec![
+                    "-Z".to_string(),
+                    "root".to_string(),
                     "-i".to_string(),
                     iface.clone(),
+                    "-U".to_string(),
                     "-w".to_string(),
                     dst.to_string_lossy().to_string(),
                 ];
@@ -4729,25 +4856,39 @@ impl<B: SystemBackend> Engine<B> {
             }
             ("interface/wireguard", "add") => {
                 let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
-                if self
-                    .backend
-                    .list_generic("interface/wireguard")
+                let existing = self.backend.list_generic("interface/wireguard");
+                if existing
                     .iter()
                     .any(|r| r.get("name").map(String::as_str) == Some(name.as_str()))
                 {
                     return Err(format!("wireguard interface '{name}' already exists"));
                 }
-                let listen_port: u16 = kv
+                let raw_port: u16 = kv
                     .get("listen-port")
                     .map(|s| s.parse().map_err(|_| format!("invalid listen-port '{s}'")))
                     .transpose()?
-                    .unwrap_or(13231);
+                    .unwrap_or(0);
+                // RouterOS default WireGuard listen-port starts at 13231 when omitted or 0
+                let listen_port: u16 = if raw_port == 0 {
+                    let used: std::collections::BTreeSet<u16> = existing
+                        .iter()
+                        .filter_map(|r| r.get("listen-port").and_then(|s| s.parse::<u16>().ok()))
+                        .collect();
+                    (13231u16..=65535u16)
+                        .find(|p| !used.contains(p))
+                        .unwrap_or(13231)
+                } else {
+                    raw_port
+                };
                 let mtu: u16 = kv
                     .get("mtu")
                     .map(|s| s.parse().map_err(|_| format!("invalid mtu '{s}'")))
                     .transpose()?
                     .unwrap_or(1420);
-                let (priv_k, pub_k) = if let Some(pk) = kv.get("private-key").filter(|s| !s.is_empty()) {
+                let (priv_k, pub_k) = if let Some(pk) = kv
+                    .get("private-key")
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+                {
                     let derived = openros_vpn::derive_wireguard_public_key(pk)?;
                     (pk.clone(), derived)
                 } else {
@@ -4774,31 +4915,162 @@ impl<B: SystemBackend> Engine<B> {
                 let id = self.backend.add_generic("interface/wireguard", fields)?;
                 Ok(ret_output(id))
             }
+            ("interface/wireguard", "set") => {
+                let rows = self.backend.list_generic("interface/wireguard");
+                let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                if let Some(lp_s) = updates.get("listen-port").cloned() {
+                    let lp: u16 = lp_s
+                        .parse()
+                        .map_err(|_| format!("invalid listen-port '{lp_s}'"))?;
+                    if lp == 0 {
+                        updates.insert("listen-port".into(), "13231".into());
+                    }
+                }
+                if let Some(mtu_s) = updates.get("mtu").cloned() {
+                    let _: u16 = mtu_s
+                        .parse()
+                        .map_err(|_| format!("invalid mtu '{mtu_s}'"))?;
+                }
+                if let Some(pk) = updates.get("private-key").cloned() {
+                    if pk.is_empty() || pk.eq_ignore_ascii_case("auto") {
+                        let (new_priv, new_pub) = openros_vpn::generate_wireguard_keypair("wg-set");
+                        updates.insert("private-key".into(), new_priv);
+                        updates.insert("public-key".into(), new_pub);
+                    } else {
+                        let derived = openros_vpn::derive_wireguard_public_key(&pk)?;
+                        updates.insert("public-key".into(), derived);
+                    }
+                }
+                if let Some(dis) = updates.get("disabled").cloned() {
+                    let b = Value::parse_bool(&dis)
+                        .ok_or_else(|| format!("invalid boolean '{dis}'"))?;
+                    updates.insert("disabled".into(), if b { "yes" } else { "no" }.into());
+                }
+                for t in targets {
+                    self.backend
+                        .set_generic("interface/wireguard", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
             ("interface/wireguard/peers", "add") => {
                 let interface = kv
                     .get("interface")
                     .ok_or("missing parameter 'interface'")?
                     .clone();
-                let public_key = kv
+                let mut fields = kv.clone();
+                // Support private-key=auto or explicit client private key (auto-derives public-key if omitted)
+                if let Some(priv_k) = kv.get("private-key").cloned() {
+                    if priv_k.eq_ignore_ascii_case("auto") {
+                        let (gen_priv, gen_pub) =
+                            openros_vpn::generate_wireguard_keypair(&interface);
+                        fields.insert("private-key".into(), gen_priv);
+                        if kv
+                            .get("public-key")
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true)
+                        {
+                            fields.insert("public-key".into(), gen_pub);
+                        }
+                    } else if !priv_k.is_empty() {
+                        let derived = openros_vpn::derive_wireguard_public_key(&priv_k)?;
+                        if kv
+                            .get("public-key")
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true)
+                        {
+                            fields.insert("public-key".into(), derived);
+                        }
+                    }
+                }
+                if let Some(psk) = kv.get("preshared-key").cloned() {
+                    if psk.eq_ignore_ascii_case("auto") {
+                        fields.insert(
+                            "preshared-key".into(),
+                            openros_vpn::generate_wireguard_preshared_key(),
+                        );
+                    } else if !psk.is_empty() {
+                        openros_vpn::validate_wireguard_key(&psk)?;
+                    }
+                }
+                let public_key = fields
                     .get("public-key")
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or("missing parameter 'public-key'")?
-                    .clone();
+                    .trim()
+                    .to_string();
+                openros_vpn::validate_wireguard_key(&public_key)?;
                 let allowed = kv
                     .get("allowed-address")
-                    .ok_or("missing parameter 'allowed-address'")?
-                    .clone();
+                    .cloned()
+                    .unwrap_or_default();
                 for cidr in allowed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     if Value::parse_cidr(cidr).is_none() {
                         return Err(format!("invalid CIDR in allowed-address: '{cidr}'"));
                     }
                 }
-                let mut fields = kv.clone();
                 fields.insert("interface".into(), interface);
                 fields.insert("public-key".into(), public_key);
                 fields.insert("allowed-address".into(), allowed);
-                fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                if let Some(dis) = kv.get("disabled") {
+                    let b = Value::parse_bool(dis).unwrap_or(false);
+                    fields.insert("disabled".into(), if b { "yes" } else { "no" }.into());
+                } else {
+                    fields.entry("disabled".into()).or_insert_with(|| "no".into());
+                }
                 let id = self.backend.add_generic("interface/wireguard/peers", fields)?;
                 Ok(ret_output(id))
+            }
+            ("interface/wireguard/peers", "set") => {
+                let rows = self.backend.list_generic("interface/wireguard/peers");
+                let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                if let Some(priv_k) = updates.get("private-key").cloned() {
+                    if priv_k.eq_ignore_ascii_case("auto") {
+                        let (gen_priv, gen_pub) = openros_vpn::generate_wireguard_keypair("wg-peer");
+                        updates.insert("private-key".into(), gen_priv);
+                        if !updates.contains_key("public-key") {
+                            updates.insert("public-key".into(), gen_pub);
+                        }
+                    } else if !priv_k.is_empty() {
+                        let derived = openros_vpn::derive_wireguard_public_key(&priv_k)?;
+                        if !updates.contains_key("public-key") {
+                            updates.insert("public-key".into(), derived);
+                        }
+                    }
+                }
+                if let Some(psk) = updates.get("preshared-key").cloned() {
+                    if psk.eq_ignore_ascii_case("auto") {
+                        updates.insert(
+                            "preshared-key".into(),
+                            openros_vpn::generate_wireguard_preshared_key(),
+                        );
+                    } else if !psk.is_empty() {
+                        openros_vpn::validate_wireguard_key(&psk)?;
+                    }
+                }
+                if let Some(pk) = updates.get("public-key") {
+                    openros_vpn::validate_wireguard_key(pk)?;
+                }
+                if let Some(allowed) = updates.get("allowed-address") {
+                    for cidr in allowed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if Value::parse_cidr(cidr).is_none() {
+                            return Err(format!("invalid CIDR in allowed-address: '{cidr}'"));
+                        }
+                    }
+                }
+                if let Some(dis) = updates.get("disabled").cloned() {
+                    let b = Value::parse_bool(&dis)
+                        .ok_or_else(|| format!("invalid boolean '{dis}'"))?;
+                    updates.insert("disabled".into(), if b { "yes" } else { "no" }.into());
+                }
+                for t in targets {
+                    self.backend
+                        .set_generic("interface/wireguard/peers", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
             }
             ("interface/vxlan", "add") => {
                 let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
@@ -5077,10 +5349,19 @@ impl<B: SystemBackend> Engine<B> {
                         .get(&(iface.to_string(), pubk.to_string()))
                         .cloned()
                         .unwrap_or_else(|| (String::new(), 0, 0, 0));
+                    let hs_age = if hs == 0 {
+                        0u64
+                    } else {
+                        let now_s = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(hs);
+                        now_s.saturating_sub(hs)
+                    };
                     let hs_str = if hs == 0 {
                         "never".to_string()
                     } else {
-                        format!("{hs}")
+                        format!("{hs_age}s")
                     };
                     lines.push(format!(
                         " {:<2} {} {:<6} {:<44} {:<18} {:<7} {:<7} {}",
@@ -5090,8 +5371,21 @@ impl<B: SystemBackend> Engine<B> {
                     row.insert("rx".into(), rx.to_string());
                     row.insert("tx".into(), tx.to_string());
                     row.insert("last-handshake".into(), hs_str);
+                    row.insert("last-handshake-secs".into(), hs_age.to_string());
                     if !ep.is_empty() {
-                        row.insert("current-endpoint-address".into(), ep);
+                        let (ep_host, ep_port) = if let Some(rest) = ep.strip_prefix('[') {
+                            rest.split_once("]:")
+                                .map(|(h, p)| (h.to_string(), p.to_string()))
+                                .unwrap_or((ep.clone(), String::new()))
+                        } else if let Some((h, p)) = ep.rsplit_once(':') {
+                            (h.to_string(), p.to_string())
+                        } else {
+                            (ep.clone(), String::new())
+                        };
+                        row.insert("current-endpoint-address".into(), ep_host);
+                        if !ep_port.is_empty() {
+                            row.insert("current-endpoint-port".into(), ep_port);
+                        }
                     }
                     rows.push(row);
                 }
@@ -6635,8 +6929,35 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ip/dhcp-client" => &["add-default-route", "use-peer-dns"],
         "ip/dhcp-server" => &["pool"],
         "ip/dhcp-server/network" => &["dns"],
-        "interface/wireguard" => &["private-key"],
-        "interface/wireguard/peers" => &["name", "endpoint-port", "persistent-keepalive"],
+        "interface/wireguard" => &[
+            "name",
+            "listen-port",
+            "mtu",
+            "private-key",
+            "public-key",
+            "disabled",
+            "comment",
+        ],
+        "interface/wireguard/peers" => &[
+            "name",
+            "interface",
+            "public-key",
+            "private-key",
+            "endpoint-address",
+            "endpoint-port",
+            "allowed-address",
+            "preshared-key",
+            "persistent-keepalive",
+            "responder",
+            "client-address",
+            "client-dns",
+            "client-endpoint",
+            "client-keepalive",
+            "client-listen-port",
+            "client-allowed-address",
+            "disabled",
+            "comment",
+        ],
         "interface/pppoe-client" => &["password", "profile", "service-name", "max-mtu", "max-mru", "mrru", "keepalive-timeout", "allow", "dial-on-demand", "default-route-distance"],
         "interface/pppoe-server/server" => &["service-name", "interface", "max-mtu", "max-mru", "mrru", "keepalive-timeout", "default-profile", "authentication", "one-session-per-host", "max-sessions", "accept-empty-service", "accept-untagged"],
         "interface/pptp-server/server" => &["enabled", "max-mtu", "max-mru", "mrru", "keepalive-timeout", "default-profile", "authentication"],
@@ -8426,7 +8747,9 @@ fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
 
 fn read_wg_peer_dump() -> BTreeMap<(String, String), (String, u64, u64, u64)> {
     let mut map = BTreeMap::new();
-    let wg = if std::path::Path::new("/bin/wg").exists() {
+    let wg = if std::path::Path::new("/usr/bin/wg").exists() {
+        "/usr/bin/wg"
+    } else if std::path::Path::new("/bin/wg").exists() {
         "/bin/wg"
     } else {
         "wg"
