@@ -7,6 +7,7 @@
 pub mod ecsrp5;
 pub mod extra_packages;
 pub mod m2;
+pub mod routing_mpls;
 pub mod transport;
 mod windows;
 
@@ -616,6 +617,8 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [100, 12]
             | [146, 6]
             | [146, 9]
+            | [44, 33]
+            | [44, 162]
     );
     let is_removable_only = matches!(to, [27, 103]);
     let mut cmds: Vec<(u32, bool)> = vec![
@@ -750,6 +753,16 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         }
         if to == [100, 4] {
             cmds.push((1, true)); // User Manager Add Batch Users
+        }
+        if to == [20, 127] {
+            cmds.push((2, true)); // MPLS Mangle Reset Counters
+            cmds.push((3, true)); // MPLS Mangle Reset Counters All
+        }
+    }
+    if to == [44, 33] {
+        // BGP Sessions Resend/Refresh/Clear
+        for op in 1..=5 {
+            cmds.push((op, true));
         }
     }
     let entries: Vec<M2Message> = cmds
@@ -1091,11 +1104,27 @@ fn dispatch_message<B: SystemBackend>(
         // NTP Client ([47, 1]) & NTP Servers ([47, 2])
         ([47, 1], _) => vec![windows::handle_ntp_client(session, msg, cmd, engine)],
         ([47, 2], _) => vec![windows::handle_ntp_servers(session, msg, cmd, engine)],
-        // Tier 4 & 5: BGP ([44,34]), Routing Filters ([44,81]), Tables ([44,20]), Rules ([44,18]), IPsec Peers ([85,4]/[85,9]), Connections ([20,6]), Torch ([45,5])
-        ([44, 34], _) => vec![windows::handle_bgp_connections(session, msg, cmd, engine)],
-        ([44, 81], _) => vec![windows::handle_routing_filters(session, msg, cmd, engine)],
+        // BGP ([44,48] Instances, [44,32] Templates, [44,34] Connections, [44,33] Sessions, [44,44] VPN)
+        // & Routing Filters ([44,81]), Tables ([44,20]), Rules ([44,18])
+        ([44, 48], _) => vec![routing_mpls::handle_bgp_instances(msg, cmd, engine)],
+        ([44, 32], _) => vec![routing_mpls::handle_bgp_templates(msg, cmd, engine)],
+        ([44, 34], _) => vec![routing_mpls::handle_bgp_connections(msg, cmd, engine)],
+        ([44, 33], _) => vec![routing_mpls::handle_bgp_sessions(msg, cmd, engine)],
+        ([44, 44], _) => vec![routing_mpls::handle_bgp_vpn(msg, cmd, engine)],
+        ([44, 81], _) => vec![routing_mpls::handle_routing_filter_rules(msg, cmd, engine)],
         ([44, 20], _) => vec![windows::handle_routing_tables(session, msg, cmd, engine)],
         ([44, 18], _) => vec![windows::handle_routing_rules(session, msg, cmd, engine)],
+        // MPLS / LDP ([44,144..=153], [44,162] Forwarding Table, [20,127] Mangle)
+        ([44, 144], _) => vec![routing_mpls::handle_mpls_ldp_instances(msg, cmd, engine)],
+        ([44, 145], _) => vec![routing_mpls::handle_mpls_ldp_interfaces(msg, cmd, engine)],
+        ([44, 146], _) => vec![routing_mpls::handle_mpls_ldp_neighbors(msg, cmd, engine)],
+        ([44, 149], _) => vec![routing_mpls::handle_mpls_ldp_filters(msg, cmd, engine, false)],
+        ([44, 150], _) => vec![routing_mpls::handle_mpls_ldp_filters(msg, cmd, engine, true)],
+        ([44, 151], _) => vec![routing_mpls::handle_mpls_interfaces(msg, cmd, engine)],
+        ([44, 152], _) => vec![routing_mpls::handle_mpls_mappings(msg, cmd, engine, true)],
+        ([44, 153], _) => vec![routing_mpls::handle_mpls_mappings(msg, cmd, engine, false)],
+        ([44, 162], _) => vec![routing_mpls::handle_mpls_forwarding_table(msg, cmd, engine)],
+        ([20, 127], _) => vec![routing_mpls::handle_mpls_mangle(msg, cmd, engine)],
         ([85, 4], _) => vec![windows::handle_ipsec_peers(session, msg, cmd, engine)],
         ([85, 9], _) => vec![windows::handle_ipsec_active_peers(session, msg, cmd, engine)],
         ([20, 32] | [20, 59], _) => vec![windows::handle_firewall_connections(session, msg, cmd, engine)],
@@ -6263,5 +6292,56 @@ mod tests {
         assert!(scan_rep[0].get_u32(SYS_ERRNO).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn winbox_bgp_instances_connections_and_mpls_ldp_roundtrip() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. BGP Instance ([44, 48]) ADD + LIST
+        let mut bi_add = M2Message::new();
+        bi_add.add_u32_array(SYS_TO, vec![44, 48]);
+        bi_add.add_u32(SYS_CMD, STD_ADD);
+        bi_add.add_string(STD_NAME, "bgp-core");
+        bi_add.add_u32(0x2C3005, 65001);
+        bi_add.add_u32(0x2C3004, ipv4_to_le_u32(Ipv4Addr::new(10, 255, 0, 1)));
+        let bi_rep = dispatch_message(&mut session, &bi_add, &engine);
+        assert!(bi_rep[0].get_u32(SYS_ERRNO).is_none());
+        let bi_id = bi_rep[0].get_u32(STD_ID).unwrap();
+
+        // 2. BGP Connection ([44, 34]) referencing Instance -> renders valid FRR BGP config
+        let mut r_addr = M2Message::new();
+        r_addr.add_u32(0xFEFF1F, 1);
+        r_addr.add_u32(0xFEFF20, ipv4_to_le_u32(Ipv4Addr::new(192, 168, 200, 254)));
+        let mut bc_add = M2Message::new();
+        bc_add.add_u32_array(SYS_TO, vec![44, 34]);
+        bc_add.add_u32(SYS_CMD, STD_ADD);
+        bc_add.add_string(STD_NAME, "peer-isp");
+        bc_add.add_u32(0x2C220A, bi_id);
+        bc_add.add_msg(0x2C2202, r_addr);
+        bc_add.add_u32(0x2C2011, 65000);
+        assert!(dispatch_message(&mut session, &bc_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        // 3. MPLS LDP Instance ([44, 144]) + LDP Interface ([44, 145]) + MPLS Interface ([44, 151])
+        let mut ldp_add = M2Message::new();
+        ldp_add.add_u32_array(SYS_TO, vec![44, 144]);
+        ldp_add.add_u32(SYS_CMD, STD_ADD);
+        ldp_add.add_u32(0x2C9001, ipv4_to_le_u32(Ipv4Addr::new(10, 255, 0, 1)));
+        ldp_add.add_string(STD_COMMENT, "core-ldp");
+        assert!(dispatch_message(&mut session, &ldp_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        let mut ldp_if = M2Message::new();
+        ldp_if.add_u32_array(SYS_TO, vec![44, 145]);
+        ldp_if.add_u32(SYS_CMD, STD_ADD);
+        ldp_if.add_u32(0x2C9101, 1); // ether1
+        assert!(dispatch_message(&mut session, &ldp_if, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        // 4. Verify rendered FRR config contains BOTH router bgp 65001 (inherited from instance!) and mpls ldp
+        let snap = engine.lock().unwrap().backend().snapshot();
+        let cfg = openros_routing::routing_config_from_tables(&snap.generic_tables);
+        let frr = openros_routing::render_frr_config(&cfg).unwrap();
+        assert!(frr.contains("router bgp 65001") && frr.contains("neighbor 192.168.200.254 remote-as 65000"));
+        assert!(frr.contains("mpls ldp") && frr.contains("router-id 10.255.0.1") && frr.contains("interface ether1"));
     }
 }

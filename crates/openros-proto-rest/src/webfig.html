@@ -428,6 +428,7 @@ const NAV = [
   { id:'routing', label:'Routing', icon:'routing', children:[
     { id:'routing/bgp', label:'BGP' },
     { id:'routing/ospf', label:'OSPF' },
+    { id:'routing/mpls', label:'MPLS / LDP' },
     { id:'routing/filters', label:'Filters' },
     { id:'routing/tables', label:'Tables' },
     { id:'routing/rules', label:'Rules' }
@@ -841,11 +842,48 @@ const VIEWS = {
 
   'routing/bgp': {
     title:'BGP', icon:'routing',
-    tabs:[{ id:'conns', label:'Connections', endpoint:'/rest/routing/bgp/connection', cols:[
-      {k:'name',l:'Name'},{k:'as',l:'AS'},{k:'remote.address',l:'Remote Address'},{k:'remote.as',l:'Remote AS'},{k:'router-id',l:'Router ID'}
-    ], fields:[
-      {k:'name',l:'Name',req:true},{k:'as',l:'Local AS',req:true,def:'65001'},{k:'router-id',l:'Router ID',placeholder:'1.1.1.1'},{k:'remote.address',l:'Remote Address',req:true},{k:'remote.as',l:'Remote AS',req:true}
-    ]}]
+    tabs:[
+      { id:'instances', label:'Instances', endpoint:'/rest/generic/routing/bgp/instance', cols:[
+        {k:'name',l:'Name'},{k:'as',l:'AS'},{k:'router-id',l:'Router ID'},{k:'cluster-id',l:'Cluster ID'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'bgp-instance1'},{k:'as',l:'AS',req:true,def:'65001'},{k:'router-id',l:'Router ID',placeholder:'10.255.0.1'},{k:'cluster-id',l:'Cluster ID'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'templates', label:'Templates', endpoint:'/rest/generic/routing/bgp/template', cols:[
+        {k:'name',l:'Name'},{k:'as',l:'AS'},{k:'hold-time',l:'Hold Time'},{k:'use-bfd',l:'Use BFD'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'template1'},{k:'as',l:'AS',def:'65001'},{k:'hold-time',l:'Hold Time',def:'180'},{k:'use-bfd',l:'Use BFD',type:'select',opts:['no','yes']},{k:'input-filter',l:'Input Filter'},{k:'output-filter',l:'Output Filter'}
+      ]},
+      { id:'conns', label:'Connections', endpoint:'/rest/generic/routing/bgp/connection', cols:[
+        {k:'name',l:'Name'},{k:'instance',l:'Instance'},{k:'local-as',l:'Local AS'},{k:'remote-address',l:'Remote Address'},{k:'remote-as',l:'Remote AS'},{k:'router-id',l:'Router ID'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'peer1'},{k:'instance',l:'Instance'},{k:'local-as',l:'Local AS',def:'65001'},{k:'router-id',l:'Router ID',placeholder:'10.255.0.1'},{k:'remote-address',l:'Remote Address',req:true},{k:'remote-as',l:'Remote AS',req:true},{k:'input-filter',l:'Input Filter'},{k:'output-filter',l:'Output Filter'}
+      ]},
+      { id:'vpn', label:'VPN', endpoint:'/rest/generic/routing/bgp/vpn', cols:[
+        {k:'route-distinguisher',l:'Route Distinguisher'},{k:'vrf-id',l:'VRF'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'route-distinguisher',l:'Route Distinguisher',req:true,placeholder:'65001:100'},{k:'comment',l:'Comment'}
+      ]}
+    ]
+  },
+  'routing/mpls': {
+    title:'MPLS / LDP', icon:'routing',
+    tabs:[
+      { id:'ldp', label:'LDP Instance', endpoint:'/rest/generic/mpls/ldp', cols:[
+        {k:'lsr-id',l:'LSR ID'},{k:'transport-addresses',l:'Transport Addresses'},{k:'hop-limit',l:'Hop Limit'},{k:'loop-detect',l:'Loop Detect'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'lsr-id',l:'LSR ID',req:true,placeholder:'10.255.0.1'},{k:'transport-addresses',l:'Transport Addresses',placeholder:'10.255.0.1'},{k:'hop-limit',l:'Hop Limit',def:'255'},{k:'path-vector-limit',l:'Path Vector Limit',def:'255'},{k:'loop-detect',l:'Loop Detect',type:'select',opts:['no','yes']},{k:'use-explicit-null',l:'Use Explicit Null',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'ldp_if', label:'LDP Interface', endpoint:'/rest/generic/mpls/ldp/interface', cols:[
+        {k:'interface',l:'Interface'},{k:'hello-interval',l:'Hello Interval'},{k:'hold-time',l:'Hold Time'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'interface',l:'Interface',req:true,def:'ether1'},{k:'hello-interval',l:'Hello Interval (s)',def:'5'},{k:'hold-time',l:'Hold Time (s)',def:'15'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'mpls_if', label:'MPLS Interface', endpoint:'/rest/generic/mpls/interface', cols:[
+        {k:'interface',l:'Interface'},{k:'mpls-mtu',l:'MPLS MTU'},{k:'input',l:'Input'}
+      ], fields:[
+        {k:'interface',l:'Interface',req:true,def:'ether1'},{k:'mpls-mtu',l:'MPLS MTU',def:'1508'},{k:'input',l:'Input',type:'select',opts:['yes','no']}
+      ]}
+    ]
   },
   'routing/ospf': {
     title:'OSPF', icon:'routing',

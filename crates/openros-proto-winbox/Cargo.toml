@@ -16,8 +16,10 @@ openros-engine = { path = "../openros-engine" }
 openros-firewall = { path = "../openros-firewall" }
 openros-model = { path = "../openros-model" }
 openros-qos = { path = "../openros-qos" }
+openros-routing = { path = "../openros-routing" }
 openros-script = { path = "../openros-script" }
 openros-sys = { path = "../openros-sys" }
+serde_json = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }

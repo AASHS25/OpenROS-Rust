@@ -176,11 +176,11 @@ if command -v wg >/dev/null 2>&1; then
     bundle_bin_with_libs "$WG_BIN" "$ROOTFS_DIR/bin/wg"
 fi
 
-# Bundle FRR dynamic routing daemons (mgmtd, zebra, bgpd, ospfd, bfdd, vtysh) + YANG models
+# Bundle FRR dynamic routing daemons (mgmtd, zebra, bgpd, ospfd, bfdd, ldpd, vtysh) + YANG models
 if [ -x /usr/lib/frr/zebra ] && [ -x /usr/bin/vtysh ]; then
-    log "Bundling FRR routing daemons (mgmtd, zebra, bgpd, ospfd, bfdd, vtysh)..."
+    log "Bundling FRR routing daemons (mgmtd, zebra, bgpd, ospfd, bfdd, ldpd, vtysh)..."
     mkdir -p "$ROOTFS_DIR/usr/lib/frr" "$ROOTFS_DIR/usr/bin" "$ROOTFS_DIR/etc/frr" "$ROOTFS_DIR/var/run/frr"
-    for d in mgmtd zebra bgpd ospfd bfdd; do
+    for d in mgmtd zebra bgpd ospfd bfdd ldpd; do
         if [ -x "/usr/lib/frr/$d" ]; then
             bundle_bin_with_libs "/usr/lib/frr/$d" "$ROOTFS_DIR/usr/lib/frr/$d"
         fi
@@ -527,7 +527,10 @@ syslogd -O /run/openros-syslog.log -s 256 2>/dev/null || true
 echo "Booting OpenROS-Rust (Linux 7.3 LTS)..."
 /bin/openrosd boot-init || true
 
-# Start FRR routing daemons (mgmtd first, then zebra, bgpd, ospfd, bfdd, then vtysh -b)
+# Enable Linux kernel MPLS label table when kernel MPLS is compiled in
+[ -w /proc/sys/net/mpls/platform_labels ] && echo 1048575 > /proc/sys/net/mpls/platform_labels 2>/dev/null || true
+
+# Start FRR routing daemons (mgmtd first, then zebra, bgpd, ospfd, bfdd, ldpd, then vtysh -b)
 if [ -x /usr/lib/frr/zebra ]; then
     if [ -x /usr/lib/frr/mgmtd ]; then
         /usr/lib/frr/mgmtd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
@@ -537,6 +540,7 @@ if [ -x /usr/lib/frr/zebra ]; then
     [ -x /usr/lib/frr/bgpd ] && /usr/lib/frr/bgpd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
     [ -x /usr/lib/frr/ospfd ] && /usr/lib/frr/ospfd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
     [ -x /usr/lib/frr/bfdd ] && /usr/lib/frr/bfdd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+    [ -x /usr/lib/frr/ldpd ] && /usr/lib/frr/ldpd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
     [ -x /usr/bin/vtysh ] && /usr/bin/vtysh -b >/dev/null 2>&1 || true
 fi
 

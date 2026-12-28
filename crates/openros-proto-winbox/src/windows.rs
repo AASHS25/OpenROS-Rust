@@ -6665,6 +6665,7 @@ pub(crate) fn handle_resources_rps<B: SystemBackend>(
 
 // ---- Tier 4: BGP ([44, 34]), Routing Filters ([44, 81]), Routing Tables ([44, 20]), IPsec Peers ([85, 4]), Torch ([45, 5]) ----
 
+#[allow(dead_code)]
 pub(crate) fn handle_bgp_connections<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -6719,6 +6720,7 @@ pub(crate) fn handle_bgp_connections<B: SystemBackend>(
 }
 
 
+#[allow(dead_code)]
 pub(crate) fn handle_routing_filters<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
