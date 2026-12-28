@@ -58,17 +58,25 @@ if [ ! -d "$KSRC" ]; then
 fi
 
 VMLINUZ="$OUT/vmlinuz"
+KMOD_CACHE="$CACHE/kmods-${KERNEL_VERSION}"
 KCONF_STAMP="$KSRC/.openros-kconfig.sha256"
 KCONF_HASH="$(sha256sum "$HERE/kernel.config" | awk '{print $1}')"
-if [ -f "$VMLINUZ" ] && [ -f "$KCONF_STAMP" ] && [ "$(cat "$KCONF_STAMP")" = "$KCONF_HASH" ] && [ "${FORCE_KERNEL_REBUILD:-0}" != "1" ]; then
-    log "Reusing up-to-date Linux ${KERNEL_VERSION} kernel image ($VMLINUZ)"
+if [ -f "$VMLINUZ" ] && [ -d "$KMOD_CACHE/lib/modules" ] && [ -f "$KCONF_STAMP" ] && [ "$(cat "$KCONF_STAMP")" = "$KCONF_HASH" ] && [ "${FORCE_KERNEL_REBUILD:-0}" != "1" ]; then
+    log "Reusing up-to-date Linux ${KERNEL_VERSION} kernel image & modules ($VMLINUZ)"
 else
     log "Configuring and compiling Linux ${KERNEL_VERSION} with image/kernel.config..."
     make -C "$KSRC" x86_64_defconfig
     (cd "$KSRC" && ./scripts/kconfig/merge_config.sh -m .config "$HERE/kernel.config")
     make -C "$KSRC" olddefconfig
-    make -C "$KSRC" -j"$NPROC" bzImage
+    make -C "$KSRC" -j"$NPROC" bzImage modules
     cp "$KSRC/arch/x86/boot/bzImage" "$VMLINUZ"
+    rm -rf "$KMOD_CACHE"
+    mkdir -p "$KMOD_CACHE"
+    make -C "$KSRC" INSTALL_MOD_PATH="$KMOD_CACHE" INSTALL_MOD_STRIP=1 modules_install
+    KREL="$(make -s -C "$KSRC" kernelrelease)"
+    if command -v depmod >/dev/null 2>&1; then
+        depmod -b "$KMOD_CACHE" "$KREL"
+    fi
     printf '%s\n' "$KCONF_HASH" > "$KCONF_STAMP"
 fi
 cp "$BIN" "$OUT/openrosd"
@@ -118,18 +126,21 @@ chmod +x "$INITRD_DIR/bin/busybox"
 for cmd in sh mount umount mkdir cat switch_root blkid sleep grep cut head tar sha256sum mv cp rm ls basename sync awk sed touch tr; do
     ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
-cp -r "$FW_CACHE"/* "$INITRD_DIR/lib/firmware/" 2>/dev/null || true
+# Only built-in r8169 firmware is needed during early initramfs; enterprise NIC modules load after switch_root
+cp -r "$FW_CACHE/rtl_nic" "$INITRD_DIR/lib/firmware/" 2>/dev/null || true
 cp "$HERE/initramfs-init" "$INITRD_DIR/init"
 chmod +x "$INITRD_DIR/init"
 (cd "$INITRD_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz -9 --check=crc32 > "$OUT/initramfs.cpio.xz")
 
 log "Building minimal musl SquashFS rootfs..."
-mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tmp,root,mnt/iso,lib/firmware}
+mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,etc/modprobe.d,proc,sys,dev,run,rw,tmp,root,mnt/iso,lib/firmware,lib/modules}
 cp -r "$FW_CACHE"/* "$ROOTFS_DIR/lib/firmware/" 2>/dev/null || true
+cp -a "$KMOD_CACHE/lib/modules"/* "$ROOTFS_DIR/lib/modules/" 2>/dev/null || true
+ln -sf /rw/etc/openros/modprobe-blacklist.conf "$ROOTFS_DIR/etc/modprobe.d/openros-blacklist.conf"
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
-for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk sed tr chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk syslogd; do
+for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk sed tr chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk syslogd modprobe insmod rmmod lsmod timeout uname; do
     ln -sf busybox "$ROOTFS_DIR/bin/$cmd"
 done
 
@@ -653,6 +664,51 @@ dmesg -n 1 2>/dev/null || true
 syslogd -O /run/openros-syslog.log -s 256 2>/dev/null || true
 
 echo "Booting OpenROS-Rust (Linux 7.3 LTS)..."
+
+# Safely autoload loadable PCI network driver modules (Chelsio, Mellanox, Intel XL710/E810, Broadcom, etc.)
+# Each driver probe runs asynchronously with a bounded wait so a faulty/hanging PCI NIC (e.g. firmware/mailbox hang)
+# can NEVER freeze the router boot. Pass 'nomodprobe=1' on kernel cmdline to skip all optional PCI modules.
+if ! grep -qw 'nomodprobe=1' /proc/cmdline 2>/dev/null && [ -d "/lib/modules/$(uname -r)" ]; then
+    [ -f /rw/etc/openros/modprobe-blacklist.conf ] || printf '# OpenROS-Rust PCI module blacklist (e.g. blacklist cxgb4)\n' > /rw/etc/openros/modprobe-blacklist.conf
+    : > /run/openros-pci-probe.log
+    PROBE_PIDS=""
+    for devdir in /sys/bus/pci/devices/*; do
+        [ -f "$devdir/class" ] || continue
+        # Only autoload PCI Network Controllers (class 0x02xxxx) that do not already have a built-in driver bound
+        case "$(cat "$devdir/class" 2>/dev/null)" in
+            0x02*) ;;
+            *) continue ;;
+        esac
+        [ -e "$devdir/driver" ] && continue
+        [ -f "$devdir/modalias" ] || continue
+        SLOT="$(basename "$devdir")"
+        ALIAS="$(cat "$devdir/modalias" 2>/dev/null)"
+        [ -n "$ALIAS" ] || continue
+        (
+            echo "[$(date +%H:%M:%S)] Probing PCI $SLOT ($ALIAS)..." >> /run/openros-pci-probe.log
+            if timeout -k 3 12 modprobe -q "$ALIAS" >> /run/openros-pci-probe.log 2>&1; then
+                echo "[$(date +%H:%M:%S)] Loaded driver for PCI $SLOT" >> /run/openros-pci-probe.log
+            else
+                echo "[$(date +%H:%M:%S)] Warning: probe for PCI $SLOT did not complete within 12s (continuing boot)" >> /run/openros-pci-probe.log
+            fi
+        ) &
+        PROBE_PIDS="$PROBE_PIDS $!"
+    done
+    # Wait up to 6 seconds for healthy SFP/enterprise NIC probes to finish before openrosd enumerates interfaces
+    if [ -n "$PROBE_PIDS" ]; then
+        w=0
+        while [ "$w" -lt 6 ]; do
+            STILL_RUNNING=0
+            for p in $PROBE_PIDS; do
+                kill -0 "$p" 2>/dev/null && STILL_RUNNING=1
+            done
+            [ "$STILL_RUNNING" = "0" ] && break
+            sleep 1 2>/dev/null || true
+            w=$((w + 1))
+        done
+    fi
+fi
+
 /bin/openrosd boot-init || true
 
 # Enable Linux kernel MPLS label table when kernel MPLS is compiled in

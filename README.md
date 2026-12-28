@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.4.8-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.4.10-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -20,8 +20,14 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (v0.4.x — up to v0.4.8)
+## What's New (v0.4.x — up to v0.4.10)
 
+- **Safe Async Loadable Enterprise NIC Modules & Safe Mode Boot (`v0.4.10`)**:
+  - Enabled `CONFIG_MODULES=y` + `CONFIG_MODULE_UNLOAD=y` on Linux 7.3 LTS and converted complex enterprise SFP/QSFP NIC drivers (**Chelsio `cxgb`/`cxgb3`/`cxgb4`/`cxgb4vf`**, **Intel `i40e`/`ice`/`iavf`**, **Mellanox `mlx4`/`mlx5`**, **Broadcom `bnx2`/`bnx2x`/`bnxt_en`**, **Solarflare `sfc`**, **QLogic `qede`/`qlcnic`**, **Emulex `be2net`**, **Aquantia `atlantic`**, **Myricom `myri10ge`**) into loadable `.ko` modules while keeping universal core NICs (`virtio_net`, `vmxnet3`, `e1000`, `e1000e`, `igb`, `igc`, `ixgbe`, `r8169`, `tg3`, `sky2`, USB Ethernet) built-in.
+  - Added an **async PCI NIC module autoloader with bounded timeout** in `/sbin/init` (`/run/openros-pci-probe.log`, persistent blacklist at `/rw/etc/openros/modprobe-blacklist.conf`) plus a **Safe Mode (`nomodprobe=1`)** GRUB/ISOLINUX boot entry so a hanging PCI device (such as Chelsio `0000:05:00.0`) can never freeze early kernel boot.
+- **WinBox 4 Tunnel, MACVLAN & MACsec Fixes (`v0.4.9`)**:
+  - Fixed WinBox 4 **GRE Tunnel** (`type 55`), **IP Tunnel / IPIP** (`type 21`), and **EoIP** (`type 17`) creation (switched to `ip link add ... type gre|ipip` with proper `remote-address`/`local-address` field mapping and `0.0.0.0` local fallback so `gre0`/`tunl0` collisions never occur).
+  - Added full WinBox 4 CRUD support for **MACVLAN** (`type 75`), **MACsec** (`type 65`), and **MACsec MKA Profiles** (`[130, 6]`).
 - **Accel-PPP Carrier-Grade BRAS PPPoE Server (`v0.4.8`)**:
   - Bundled `accel-pppd`, `accel-cmd`, full plugin suite (`libpppoe`, `libshaper`, `libradius`, `libippool`, `libchap-secrets`, `libvlan-mon`, `libconnlimit`), and `dictionary.mikrotik`.
   - Auto-generates `/etc/accel-ppp.conf` and `/etc/ppp/accel-chap-secrets` from WinBox 4, WebFig, and CLI (`/interface/pppoe-server/server`, `/ppp/profile`, `/ppp/secret`, `/ppp/aaa`, `/radius`, `/ip/pool`) with graceful `accel-cmd reload`, RADIUS CoA/DM (UDP 3799), Kernel HTB + Police + FQ-CoDel shaping (`Mikrotik-Rate-Limit`), live `PPP → Active` + Kick, and the WebFig **PPP → Accel-PPP (BRAS)** dashboard.
@@ -75,7 +81,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.4.8)
+├── Cargo.toml                    # Cargo workspace (v0.4.10)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend

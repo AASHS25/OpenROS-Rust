@@ -371,7 +371,7 @@
           </svg>
           <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
         </a>
-        <span class="doc-badge">Docs v0.4.8</span>
+        <span class="doc-badge">Docs v0.4.10</span>
       </div>
       <nav class="nav-links" aria-label="Navigasi utama">
         <a href="index.html">Beranda</a>
@@ -472,7 +472,7 @@
         <h2>Instalasi ISO &amp; Disk (BIOS / UEFI)</h2>
         <p>
           Unduh file ISO dari halaman <a href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>
-          (mis. <code>openros-rust-0.4.8-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
+          (mis. <code>openros-rust-0.4.10-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
           OpenROS-Rust mendukung boot <strong>Legacy BIOS (ISOLINUX)</strong> maupun <strong>UEFI (GRUB2)</strong>.
         </p>
 
@@ -556,21 +556,23 @@
 /ip address add address=10.10.10.1/24 interface=vlan10</code></pre>
         </div>
 
-        <h3>Tunnel &amp; Redundansi</h3>
+        <h3>Tunnel, MACVLAN, MACsec &amp; Redundansi</h3>
         <p>
           Mendukung pembuatan interface <code>/interface gre</code>, <code>/interface ipip</code>,
-          <code>/interface eoip</code>, <code>/interface vxlan</code>, <code>/interface bonding</code>,
-          dan <code>/interface vrrp</code>.
+          <code>/interface eoip</code>, <code>/interface vxlan</code>, <code>/interface macvlan</code>,
+          <code>/interface macsec</code> (+ MKA Profiles), <code>/interface bonding</code>,
+          dan <code>/interface vrrp</code> secara penuh melalui WinBox 4, WebFig, maupun CLI.
         </p>
-        <h3>Dukungan Hardware NIC SFP / 10G–100G (Linux 7.3 LTS)</h3>
+        <h3>Dukungan Hardware NIC SFP / 10G–100G &amp; Anti-Stuck Boot (Linux 7.3 LTS)</h3>
         <p>
-          Kernel OpenROS-Rust v0.4.8 menyertakan driver built-in dan firmware resmi (<code>/lib/firmware</code> di initramfs &amp; rootfs) untuk kartu jaringan enterprise:
+          Mulai <strong>v0.4.10</strong>, kernel OpenROS-Rust mengaktifkan <code>CONFIG_MODULES=y</code>: driver standar (<code>virtio_net</code>, <code>vmxnet3</code>, <code>e1000</code>, <code>e1000e</code>, <code>igb</code>, <code>igc</code>, <code>ixgbe</code>, <code>r8169</code>, <code>tg3</code>, <code>sky2</code>, USB Ethernet) tetap <strong>built-in</strong>, sementara driver Enterprise SFP/QSFP dikompilasi sebagai <strong>modul <code>.ko</code></strong> yang dimuat secara asinkron dengan batas waktu (<code>timeout 12s</code>) agar kartu PCI yang bermasalah tidak pernah menggantung proses boot:
         </p>
         <ul>
-          <li><strong>Chelsio Communications (<code>0x1425</code>)</strong>: T1/T3/T4/T5/T6 SFP+/SFP28/QSFP (<code>cxgb3</code>, <code>cxgb4</code>, <code>cxgb4vf</code> + firmware <code>t3fw</code>/<code>t4fw</code>/<code>t5fw</code>/<code>t6fw</code>).</li>
-          <li><strong>Intel</strong>: 1G/2.5G/10G/25G/40G/100G (<code>e1000</code>, <code>e1000e</code>, <code>igb</code>, <code>igc</code>, <code>ixgbe</code>, <code>i40e</code>, <code>ice</code>).</li>
-          <li><strong>Mellanox / NVIDIA</strong>: ConnectX-3/4/5/6/7 (<code>mlx4_en</code>, <code>mlx5_core_en</code>).</li>
-          <li><strong>Broadcom, Realtek, Solarflare, QLogic, Emulex, Aquantia &amp; VM</strong>: <code>tg3</code>, <code>bnx2</code>, <code>bnx2x</code>, <code>bnxt_en</code>, <code>r8169</code>, <code>sfc</code>, <code>qede</code>, <code>qlcnic</code>, <code>be2net</code>, <code>aqtion</code>, <code>vmxnet3</code>, <code>virtio_net</code>, USB Ethernet, plus <code>CONFIG_SFP</code> &amp; <code>CONFIG_PHYLINK</code>.</li>
+          <li><strong>Chelsio Communications (<code>0x1425</code>)</strong>: modul <code>cxgb</code>, <code>cxgb3</code>, <code>cxgb4</code>, <code>cxgb4vf</code> + firmware <code>t3fw</code>/<code>t4fw</code>/<code>t5fw</code>/<code>t6fw</code>.</li>
+          <li><strong>Intel</strong>: built-in <code>e1000</code>, <code>e1000e</code>, <code>igb</code>, <code>igc</code>, <code>ixgbe</code>; modul <code>i40e</code>, <code>iavf</code>, <code>ice</code> (X710/XL710/E810).</li>
+          <li><strong>Mellanox / NVIDIA</strong>: modul ConnectX-3/4/5/6/7 (<code>mlx4_core</code>, <code>mlx4_en</code>, <code>mlx5_core</code>).</li>
+          <li><strong>Broadcom, Solarflare, QLogic, Emulex, Aquantia &amp; Myricom</strong>: modul <code>bnx2</code>, <code>bnx2x</code>, <code>bnxt_en</code>, <code>sfc</code>, <code>sfc-falcon</code>, <code>qede</code>, <code>qlcnic</code>, <code>be2net</code>, <code>atlantic</code>, <code>myri10ge</code>, plus <code>CONFIG_SFP</code> &amp; <code>CONFIG_PHYLINK</code>.</li>
+          <li><strong>Blacklist &amp; Safe Mode</strong>: Tambahkan <code>blacklist &lt;nama_modul&gt;</code> di <code>/rw/etc/openros/modprobe-blacklist.conf</code>, cek log probe di <code>/run/openros-pci-probe.log</code>, atau pilih opsi <strong>Safe Mode (<code>nomodprobe=1</code>)</strong> pada menu boot GRUB/ISOLINUX.</li>
         </ul>
       </section>
 

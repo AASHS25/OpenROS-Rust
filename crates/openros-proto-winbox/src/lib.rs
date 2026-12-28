@@ -1209,8 +1209,10 @@ fn dispatch_message<B: SystemBackend>(
         ([76], _) => handle_terminal(session, msg, cmd, engine),
         // Safe Mode & Undo/Redo buttons ([17])
         ([17], 0x80001..=0x80008) => vec![handle_safemode_buttons(session, msg, cmd, engine)],
-        // Interfaces ([20, 0]) — Ethernet, Bridge, VLAN, WireGuard, VXLAN, Bonding, EoIP, VRRP
+        // Interfaces ([20, 0]) — Ethernet, Bridge, VLAN, WireGuard, VXLAN, Bonding, EoIP, GRE, IPIP, MACVLAN, MACsec, VRRP
         ([20, 0], _) => vec![handle_interfaces(session, msg, cmd, engine)],
+        // MACsec MKA Profiles ([130, 6])
+        ([130, 6], _) => vec![windows::handle_macsec_profiles(msg, cmd, engine)],
         // WireGuard Peers ([20, 110])
         ([20, 110], _) => vec![windows::handle_wireguard_peers(session, msg, cmd, engine)],
         // Simple Queues ([20, 9]), Queue Types ([20, 10]), & Queue Tree ([20, 12])
@@ -2058,8 +2060,10 @@ fn iface_kind_to_code(kind: &str, is_vrrp: bool, is_eoip: bool) -> u32 {
             "sstp-in" => 51,
             "sstp-out" => 52,
             "gre" => 55,
+            "macsec" => 65,
             "vxlan" => 66,
             "wireguard" => 70,
+            "macvlan" => 75,
             "vrf" => 83,
             _ => 1,
         }
@@ -2362,6 +2366,256 @@ fn append_bridge_vlan_fields(
     }
 }
 
+const MACSEC_IFACE_ID_BASE: u32 = 0x0002_0000;
+
+fn macsec_iface_obj_id(r: &BTreeMap<String, String>, idx: usize) -> u32 {
+    let raw = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    MACSEC_IFACE_ID_BASE + raw
+}
+
+fn hex_encode_bytes(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+fn hex_decode_bytes(s: &str) -> Vec<u8> {
+    let clean: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if let Ok(hex) = std::str::from_utf8(&bytes[i..i + 2])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+        }
+        i += 2;
+    }
+    out
+}
+
+fn encode_macsec_interface<B: SystemBackend>(
+    r: &BTreeMap<String, String>,
+    idx: usize,
+    engine: &Engine<B>,
+) -> M2Message {
+    let b = engine.backend();
+    let ifaces = b.list_interfaces();
+    let profiles = b.list_generic("interface/macsec/profile");
+    let id = macsec_iface_obj_id(r, idx);
+    let name = r.get("name").map(String::as_str).unwrap_or("macsec1");
+    let disabled = r.get("disabled").map(String::as_str) == Some("yes");
+    let mtu = r
+        .get("mtu")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1468);
+    let mut o = M2Message::new();
+    o.add_u32(STD_ID, id);
+    o.add_string(STD_NAME, name);
+    o.add_string(0x10006, name);
+    o.add_string(0x10031, name);
+    o.add_u32(0x10001, 65); // MACsec
+    o.add_u32(0x10002, 8_803);
+    o.add_u32(0x10004, id);
+    o.add_u32(0x10064, mtu);
+    o.add_u32(0x10069, mtu);
+    o.add_u32(0x10065, mtu);
+    o.add_u32(0x10066, 1); // VRF = main
+    o.add_bool(0x1000E, !disabled);
+    o.add_bool(STD_DISABLED, disabled);
+    let parent = r.get("interface").map(String::as_str).unwrap_or("ether1");
+    if let Some(pos) = ifaces.iter().position(|i| i.name == parent) {
+        o.add_u32(0x01, (pos + 1) as u32);
+        let mac_bytes: Vec<u8> = ifaces[pos]
+            .mac
+            .split(':')
+            .filter_map(|p| u8::from_str_radix(p, 16).ok())
+            .collect();
+        if mac_bytes.len() == 6 {
+            o.add_raw(0x03E9, mac_bytes);
+        }
+    }
+    o.add_bool(0x06, r.get("hardware-offload").map(String::as_str) == Some("yes"));
+    if let Some(cak) = r.get("cak").filter(|s| !s.is_empty()) {
+        o.add_raw(0x03, hex_decode_bytes(cak));
+    }
+    if let Some(ckn) = r.get("ckn").filter(|s| !s.is_empty()) {
+        o.add_raw(0x04, hex_decode_bytes(ckn));
+    }
+    let prof_name = r.get("profile").map(String::as_str).unwrap_or("default");
+    let prof_id = if prof_name == "default" || prof_name.is_empty() {
+        1
+    } else {
+        profiles
+            .iter()
+            .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+            .and_then(|p| p.get(".id"))
+            .map(|s| {
+                let raw = stable_obj_id(s);
+                if raw <= 1 { raw + 100 } else { raw }
+            })
+            .unwrap_or(1)
+    };
+    o.add_u32(0x05, prof_id);
+    o.add_string(0x02, if disabled { "disabled" } else { "running" });
+    if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+        o.add_string(STD_COMMENT, c);
+    }
+    o
+}
+
+fn extract_macsec_fields<B: SystemBackend>(
+    msg: &M2Message,
+    engine: &Engine<B>,
+    out: &mut BTreeMap<String, String>,
+) {
+    let ifaces = engine.backend().list_interfaces();
+    let profiles = engine.backend().list_generic("interface/macsec/profile");
+    if let Some(n) = msg.get_text(0x10006).or_else(|| msg.get_text(STD_NAME))
+        && !n.trim().is_empty()
+    {
+        out.insert("name".into(), n);
+    }
+    if let Some(if_id) = msg.get_u32(0x01)
+        && let Some(p) = ifaces.get(if_id.saturating_sub(1) as usize)
+    {
+        out.insert("interface".into(), p.name.clone());
+    }
+    if let Some(v) = msg.get_bool(0x06) {
+        out.insert("hardware-offload".into(), if v { "yes" } else { "no" }.into());
+    }
+    if let Some(cak) = msg.get_raw(0x03) {
+        out.insert("cak".into(), hex_encode_bytes(cak));
+    }
+    if let Some(ckn) = msg.get_raw(0x04) {
+        out.insert("ckn".into(), hex_encode_bytes(ckn));
+    }
+    if let Some(pid) = msg.get_u32(0x05) {
+        let pname = if pid <= 1 {
+            "default".to_string()
+        } else {
+            profiles
+                .iter()
+                .find(|p| {
+                    let raw = p.get(".id").map(|s| stable_obj_id(s)).unwrap_or(0);
+                    let mapped = if raw <= 1 { raw + 100 } else { raw };
+                    mapped == pid
+                })
+                .and_then(|p| p.get("name"))
+                .cloned()
+                .unwrap_or_else(|| "default".into())
+        };
+        out.insert("profile".into(), pname);
+    }
+    if let Some(mtu) = msg.get_u32(0x10064).filter(|&m| m >= 64) {
+        out.insert("mtu".into(), mtu.to_string());
+    }
+    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+        out.insert("disabled".into(), if dis { "yes" } else { "no" }.into());
+    }
+    if let Some(c) = msg.get_text(STD_COMMENT) {
+        out.insert("comment".into(), c);
+    }
+}
+
+fn append_tunnel_and_macvlan_fields(
+    o: &mut M2Message,
+    iface: &openros_sys::InterfaceRecord,
+    ifaces: &[openros_sys::InterfaceRecord],
+    gre_rows: &[BTreeMap<String, String>],
+    ipip_rows: &[BTreeMap<String, String>],
+    eoip_rows: &[BTreeMap<String, String>],
+    macvlan_rows: &[BTreeMap<String, String>],
+) {
+    if let Some(g) = gre_rows
+        .iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(iface.name.as_str()))
+    {
+        if let Some(la) = g.get("local-address").and_then(|s| Ipv4Addr::from_str(s).ok())
+            && !la.is_unspecified()
+        {
+            o.add_u32(0x07D1, ipv4_to_le_u32(la));
+        }
+        if let Some(ra) = g.get("remote-address").and_then(|s| Ipv4Addr::from_str(s).ok()) {
+            o.add_msg(0x07E5, make_v4_addr_msg(ra, None));
+        }
+        if let Some(sec) = g.get("ipsec-secret").filter(|s| !s.is_empty()) {
+            o.add_bool(0x07DA, true);
+            o.add_string(0x07DB, sec);
+        }
+        o.add_bool(0x07D6, g.get("clamp-tcp-mss").map(String::as_str) != Some("no"));
+        o.add_bool(0x07DF, true);
+        if let Some(c) = g.get("comment").filter(|s| !s.is_empty()) {
+            o.add_string(STD_COMMENT, c);
+        }
+    }
+    if let Some(ip_row) = ipip_rows
+        .iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(iface.name.as_str()))
+    {
+        if let Some(la) = ip_row.get("local-address").and_then(|s| Ipv4Addr::from_str(s).ok())
+            && !la.is_unspecified()
+        {
+            o.add_u32(0x03E9, ipv4_to_le_u32(la));
+        }
+        if let Some(ra) = ip_row.get("remote-address").and_then(|s| Ipv4Addr::from_str(s).ok()) {
+            o.add_msg(0x07E3, make_v4_addr_msg(ra, None));
+        }
+        if let Some(sec) = ip_row.get("ipsec-secret").filter(|s| !s.is_empty()) {
+            o.add_bool(0x07DA, true);
+            o.add_string(0x07DB, sec);
+        }
+        o.add_bool(0x07D6, ip_row.get("clamp-tcp-mss").map(String::as_str) != Some("no"));
+        o.add_bool(0x07DF, true);
+        if let Some(c) = ip_row.get("comment").filter(|s| !s.is_empty()) {
+            o.add_string(STD_COMMENT, c);
+        }
+    }
+    if let Some(eo) = eoip_rows
+        .iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(iface.name.as_str()))
+    {
+        if let Some(la) = eo.get("local-address").and_then(|s| Ipv4Addr::from_str(s).ok())
+            && !la.is_unspecified()
+        {
+            o.add_u32(0x07D1, ipv4_to_le_u32(la));
+        }
+        if let Some(ra) = eo.get("remote-address").and_then(|s| Ipv4Addr::from_str(s).ok()) {
+            o.add_msg(0x07E1, make_v4_addr_msg(ra, None));
+        }
+        if let Some(tid) = eo.get("tunnel-id").and_then(|s| s.parse::<u32>().ok()) {
+            o.add_u32(0x07D3, tid);
+        }
+        if let Some(c) = eo.get("comment").filter(|s| !s.is_empty()) {
+            o.add_string(STD_COMMENT, c);
+        }
+    }
+    if let Some(mv) = macvlan_rows
+        .iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(iface.name.as_str()))
+    {
+        if let Some(parent) = mv.get("interface")
+            && let Some(pos) = ifaces.iter().position(|i| i.name == *parent)
+        {
+            o.add_u32(0x07D1, (pos + 1) as u32);
+        }
+        let mode_code = match mv.get("mode").map(String::as_str) {
+            Some("bridge") => 4,
+            _ => 1, // private
+        };
+        o.add_u32(0x07D2, mode_code);
+        if let Some(c) = mv.get("comment").filter(|s| !s.is_empty()) {
+            o.add_string(STD_COMMENT, c);
+        }
+    }
+}
+
 fn handle_interfaces<B: SystemBackend>(
     session: &mut SessionState,
     msg: &M2Message,
@@ -2380,6 +2634,9 @@ fn handle_interfaces<B: SystemBackend>(
                 bond_rows,
                 eoip_rows,
                 vrrp_rows,
+                gre_rows,
+                ipip_rows,
+                macvlan_rows,
             ) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let b = guard.backend();
@@ -2393,6 +2650,9 @@ fn handle_interfaces<B: SystemBackend>(
                     b.list_generic("interface/bonding"),
                     b.list_generic("interface/eoip"),
                     b.list_generic("interface/vrrp"),
+                    b.list_generic("interface/gre"),
+                    b.list_generic("interface/ipip"),
+                    b.list_generic("interface/macvlan"),
                 )
             };
             let now = Instant::now();
@@ -2440,7 +2700,16 @@ fn handle_interfaces<B: SystemBackend>(
                 append_ethernet_link_fields(session, &mut o, iface);
                 append_bridge_vlan_fields(&mut o, iface, &ifaces, &bridges, &vlans);
                 append_vpn_ppp_iface_fields(&mut o, iface);
-                if iface.kind != "wireguard" {
+                append_tunnel_and_macvlan_fields(
+                    &mut o,
+                    iface,
+                    &ifaces,
+                    &gre_rows,
+                    &ipip_rows,
+                    &eoip_rows,
+                    &macvlan_rows,
+                );
+                if iface.kind != "wireguard" && iface.kind != "ipip" {
                     let mac_bytes: Vec<u8> = iface
                         .mac
                         .split(':')
@@ -2499,12 +2768,16 @@ fn handle_interfaces<B: SystemBackend>(
                 }
                 objs.push(o);
             }
-            // Append CAPsMAN CAP Interfaces (type = 61) with collision-free IDs >= 0x10000
+            // Append CAPsMAN CAP Interfaces (type = 61, IDs 0x10000..0x20000) & MACsec Interfaces (type = 65, IDs >= 0x20000)
             {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
                 for (ci, cr) in cap_rows.iter().enumerate() {
                     objs.push(capsman::encode_cap_interface(cr, ci, &guard));
+                }
+                let ms_rows = guard.backend().list_generic("interface/macsec");
+                for (mi, mr) in ms_rows.iter().enumerate() {
+                    objs.push(encode_macsec_interface(mr, mi, &guard));
                 }
             }
             list_reply(msg, objs)
@@ -2513,6 +2786,20 @@ fn handle_interfaces<B: SystemBackend>(
             let Some(id) = msg.get_u32(STD_ID) else {
                 return base_reply(msg);
             };
+            if id >= MACSEC_IFACE_ID_BASE {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let ms_rows = guard.backend().list_generic("interface/macsec");
+                if let Some((mi, mr)) = ms_rows
+                    .iter()
+                    .enumerate()
+                    .find(|(i, r)| macsec_iface_obj_id(r, *i) == id)
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(encode_macsec_interface(mr, mi, &guard).fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "MACsec interface not found");
+            }
             if id >= capsman::CAP_IFACE_ID_BASE {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
@@ -2528,7 +2815,7 @@ fn handle_interfaces<B: SystemBackend>(
                 }
                 return error_reply(msg, ERR_NO_ITEM, "CAP interface not found");
             }
-            let (ifaces, bridges, vlans, wg_rows, uptime_secs) = {
+            let (ifaces, bridges, vlans, wg_rows, gre_rows, ipip_rows, eoip_rows, macvlan_rows, uptime_secs) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let b = guard.backend();
                 (
@@ -2536,6 +2823,10 @@ fn handle_interfaces<B: SystemBackend>(
                     b.list_bridges(),
                     b.list_vlans(),
                     b.list_generic("interface/wireguard"),
+                    b.list_generic("interface/gre"),
+                    b.list_generic("interface/ipip"),
+                    b.list_generic("interface/eoip"),
+                    b.list_generic("interface/macvlan"),
                     b.resources().uptime_secs.min(u32::MAX as u64) as u32,
                 )
             };
@@ -2560,7 +2851,7 @@ fn handle_interfaces<B: SystemBackend>(
             }
             rep.add_bool(0x1000E, iface.running);
             rep.add_bool(STD_DISABLED, iface.disabled);
-            if iface.kind != "wireguard" {
+            if iface.kind != "wireguard" && iface.kind != "ipip" {
                 let mac_bytes: Vec<u8> = iface
                     .mac
                     .split(':')
@@ -2570,6 +2861,15 @@ fn handle_interfaces<B: SystemBackend>(
                     rep.add_raw(0x03E9, mac_bytes);
                 }
             }
+            append_tunnel_and_macvlan_fields(
+                &mut rep,
+                iface,
+                &ifaces,
+                &gre_rows,
+                &ipip_rows,
+                &eoip_rows,
+                &macvlan_rows,
+            );
             if let Some(wg) = wg_rows
                 .iter()
                 .find(|r| r.get("name").map(String::as_str) == Some(iface.name.as_str()))
@@ -2607,6 +2907,23 @@ fn handle_interfaces<B: SystemBackend>(
             let mut guard = engine.lock().expect("engine mutex poisoned");
             if kind == capsman::CAP_IFACE_TYPE_CODE {
                 return capsman::add_cap_interface(msg, &mut guard);
+            }
+            if kind == 65 {
+                let mut row = BTreeMap::new();
+                row.insert("name".into(), name.clone());
+                row.insert("interface".into(), "ether1".into());
+                row.insert("profile".into(), "default".into());
+                row.insert("mtu".into(), "1468".into());
+                row.insert("disabled".into(), "no".into());
+                extract_macsec_fields(msg, &guard, &mut row);
+                return match guard.add_generic_entry("interface/macsec", row) {
+                    Ok(id) => {
+                        let mut rep = base_reply(msg);
+                        rep.add_u32(STD_ID, MACSEC_IFACE_ID_BASE + stable_obj_id(&id));
+                        rep
+                    }
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                };
             }
             let cmd_str = match kind {
                 12 => {
@@ -2691,11 +3008,145 @@ fn handle_interfaces<B: SystemBackend>(
                 40 => format!("/interface bonding add name=\"{name}\" mode=802.3ad"),
                 17 => {
                     let tid = msg.get_u32(0x07D3).unwrap_or(0);
-                    format!("/interface eoip add name=\"{name}\" remote-address=0.0.0.0 tunnel-id={tid}")
+                    let remote = msg
+                        .get_msg(0x07E1)
+                        .and_then(extract_addr_msg_v4)
+                        .map(|(ip, _)| ip)
+                        .or_else(|| msg.get_text(0x07E1))
+                        .unwrap_or_else(|| "0.0.0.0".into());
+                    let mut parts = vec![
+                        format!("name=\"{name}\""),
+                        format!("remote-address={remote}"),
+                        format!("tunnel-id={tid}"),
+                    ];
+                    if let Some(la) = msg.get_u32(0x07D1).filter(|&v| v != 0) {
+                        parts.push(format!("local-address={}", le_u32_to_ipv4(la)));
+                    }
+                    if let Some(mtu) = msg.get_u32(0x10064).filter(|&m| m >= 64) {
+                        parts.push(format!("mtu={mtu}"));
+                    }
+                    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT).filter(|s| !s.is_empty()) {
+                        parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                    }
+                    format!("/interface eoip add {}", parts.join(" "))
                 }
-                55 => format!("/interface gre add name=\"{name}\" remote-address=0.0.0.0"),
-                21 => format!("/interface ipip add name=\"{name}\" remote-address=0.0.0.0"),
-                43 => format!("/interface 6to4 add name=\"{name}\""),
+                55 => {
+                    let remote = msg
+                        .get_msg(0x07E5)
+                        .and_then(extract_addr_msg_v4)
+                        .map(|(ip, _)| ip)
+                        .or_else(|| msg.get_text(0x07E5))
+                        .filter(|s| !s.is_empty() && s != "0.0.0.0");
+                    let Some(remote) = remote else {
+                        return error_reply(msg, ERR_FAILED, "Remote Address is required for GRE Tunnel");
+                    };
+                    let mut parts = vec![
+                        format!("name=\"{name}\""),
+                        format!("remote-address={remote}"),
+                    ];
+                    if let Some(la) = msg.get_u32(0x07D1).filter(|&v| v != 0) {
+                        parts.push(format!("local-address={}", le_u32_to_ipv4(la)));
+                    }
+                    if let Some(sec) = msg.get_text(0x07DB).filter(|s| !s.is_empty()) {
+                        parts.push(format!("ipsec-secret=\"{}\"", sec.replace('"', "\\\"")));
+                    }
+                    if let Some(mtu) = msg.get_u32(0x10064).filter(|&m| m >= 64) {
+                        parts.push(format!("mtu={mtu}"));
+                    }
+                    if let Some(clamp) = msg.get_bool(0x07D6) {
+                        parts.push(format!("clamp-tcp-mss={}", if clamp { "yes" } else { "no" }));
+                    }
+                    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT).filter(|s| !s.is_empty()) {
+                        parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                    }
+                    format!("/interface gre add {}", parts.join(" "))
+                }
+                21 => {
+                    let remote = msg
+                        .get_msg(0x07E3)
+                        .and_then(extract_addr_msg_v4)
+                        .map(|(ip, _)| ip)
+                        .or_else(|| msg.get_text(0x07E3))
+                        .filter(|s| !s.is_empty() && s != "0.0.0.0");
+                    let Some(remote) = remote else {
+                        return error_reply(msg, ERR_FAILED, "Remote Address is required for IP Tunnel");
+                    };
+                    let mut parts = vec![
+                        format!("name=\"{name}\""),
+                        format!("remote-address={remote}"),
+                    ];
+                    if let Some(la) = msg.get_u32(0x03E9).filter(|&v| v != 0) {
+                        parts.push(format!("local-address={}", le_u32_to_ipv4(la)));
+                    }
+                    if let Some(sec) = msg.get_text(0x07DB).filter(|s| !s.is_empty()) {
+                        parts.push(format!("ipsec-secret=\"{}\"", sec.replace('"', "\\\"")));
+                    }
+                    if let Some(mtu) = msg.get_u32(0x10064).filter(|&m| m >= 64) {
+                        parts.push(format!("mtu={mtu}"));
+                    }
+                    if let Some(clamp) = msg.get_bool(0x07D6) {
+                        parts.push(format!("clamp-tcp-mss={}", if clamp { "yes" } else { "no" }));
+                    }
+                    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT).filter(|s| !s.is_empty()) {
+                        parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                    }
+                    format!("/interface ipip add {}", parts.join(" "))
+                }
+                43 => {
+                    let mut parts = vec![format!("name=\"{name}\"")];
+                    if let Some(la) = msg.get_u32(0x03E9).filter(|&v| v != 0) {
+                        parts.push(format!("local-address={}", le_u32_to_ipv4(la)));
+                    }
+                    if let Some(mtu) = msg.get_u32(0x10064).filter(|&m| m >= 64) {
+                        parts.push(format!("mtu={mtu}"));
+                    }
+                    format!("/interface 6to4 add {}", parts.join(" "))
+                }
+                75 => {
+                    let parent_id = msg.get_u32(0x07D1).unwrap_or(1);
+                    let ifaces = guard.backend().list_interfaces();
+                    let Some(parent) = ifaces.get(parent_id.saturating_sub(1) as usize) else {
+                        return error_reply(msg, ERR_NO_ITEM, "Parent interface not found");
+                    };
+                    let mode = match msg.get_u32(0x07D2).unwrap_or(1) {
+                        4 => "bridge",
+                        2 => "vepa",
+                        3 => "passthru",
+                        _ => "private",
+                    };
+                    let mut parts = vec![
+                        format!("name=\"{name}\""),
+                        format!("interface={}", parent.name),
+                        format!("mode={mode}"),
+                    ];
+                    if let Some(mac) = msg.get_raw(0x03E9)
+                        && mac.len() == 6
+                    {
+                        parts.push(format!(
+                            "mac-address={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                        ));
+                    }
+                    if let Some(mtu) = msg.get_u32(0x10064).filter(|&m| m >= 64) {
+                        parts.push(format!("mtu={mtu}"));
+                    }
+                    if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT).filter(|s| !s.is_empty()) {
+                        parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                    }
+                    format!("/interface macvlan add {}", parts.join(" "))
+                }
                 3 => {
                     let vrid = msg.get_u32(0x03).unwrap_or(1);
                     let prio = msg.get_u32(0x04).unwrap_or(100);
@@ -2733,6 +3184,18 @@ fn handle_interfaces<B: SystemBackend>(
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
             for &id in &ids {
+                if id >= MACSEC_IFACE_ID_BASE {
+                    let ms_rows = guard.backend().list_generic("interface/macsec");
+                    if let Some((_, ex)) = ms_rows
+                        .iter()
+                        .enumerate()
+                        .find(|(i, r)| macsec_iface_obj_id(r, *i) == id)
+                        && let Some(rid) = ex.get(".id").cloned()
+                    {
+                        let _ = guard.remove_generic_entry("interface/macsec", &rid);
+                    }
+                    continue;
+                }
                 if id >= capsman::CAP_IFACE_ID_BASE {
                     capsman::remove_cap_interface(id, &mut guard);
                     continue;
@@ -2746,10 +3209,12 @@ fn handle_interfaces<B: SystemBackend>(
                     "wireguard" => format!("/interface wireguard remove {}", iface.name),
                     "vxlan" => format!("/interface vxlan remove {}", iface.name),
                     "bonding" => format!("/interface bonding remove {}", iface.name),
+                    "eoip" => format!("/interface eoip remove {}", iface.name),
                     "gre" => format!("/interface gre remove {}", iface.name),
                     "ipip" => format!("/interface ipip remove {}", iface.name),
                     "6to4" => format!("/interface 6to4 remove {}", iface.name),
                     "macvlan" => format!("/interface macvlan remove {}", iface.name),
+                    "vrrp" => format!("/interface vrrp remove {}", iface.name),
                     "veth" => format!("/interface veth remove {}", iface.name),
                     _ => return error_reply(msg, ERR_FAILED, "Cannot remove physical interface"),
                 };
@@ -2769,6 +3234,22 @@ fn handle_interfaces<B: SystemBackend>(
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
             for &id in &ids {
+                if id >= MACSEC_IFACE_ID_BASE {
+                    let ms_rows = guard.backend().list_generic("interface/macsec");
+                    if let Some((_, ex)) = ms_rows
+                        .iter()
+                        .enumerate()
+                        .find(|(i, r)| macsec_iface_obj_id(r, *i) == id)
+                        && let Some(rid) = ex.get(".id").cloned()
+                    {
+                        let mut patch = BTreeMap::new();
+                        extract_macsec_fields(msg, &guard, &mut patch);
+                        if !patch.is_empty() {
+                            let _ = guard.set_generic_entry("interface/macsec", &rid, patch);
+                        }
+                    }
+                    continue;
+                }
                 if id >= capsman::CAP_IFACE_ID_BASE {
                     capsman::set_cap_interface(id, msg, &mut guard);
                     continue;
@@ -2777,6 +3258,64 @@ fn handle_interfaces<B: SystemBackend>(
                     continue;
                 };
                 let name = iface.name.clone();
+                if matches!(iface.kind.as_str(), "gre" | "ipip" | "eoip" | "macvlan") {
+                    let tbl = match iface.kind.as_str() {
+                        "gre" => "interface/gre",
+                        "ipip" => "interface/ipip",
+                        "eoip" => "interface/eoip",
+                        _ => "interface/macvlan",
+                    };
+                    let rows = guard.backend().list_generic(tbl);
+                    if let Some(ex) = rows
+                        .iter()
+                        .find(|r| r.get("name").map(String::as_str) == Some(name.as_str()))
+                        && let Some(rid) = ex.get(".id").cloned()
+                    {
+                        let mut patch = BTreeMap::new();
+                        if iface.kind == "gre" {
+                            if let Some((ip, _)) = msg.get_msg(0x07E5).and_then(extract_addr_msg_v4) {
+                                patch.insert("remote-address".into(), ip);
+                            }
+                            if let Some(la) = msg.get_u32(0x07D1) {
+                                patch.insert("local-address".into(), if la == 0 { String::new() } else { le_u32_to_ipv4(la).to_string() });
+                            }
+                        } else if iface.kind == "ipip" {
+                            if let Some((ip, _)) = msg.get_msg(0x07E3).and_then(extract_addr_msg_v4) {
+                                patch.insert("remote-address".into(), ip);
+                            }
+                            if let Some(la) = msg.get_u32(0x03E9) {
+                                patch.insert("local-address".into(), if la == 0 { String::new() } else { le_u32_to_ipv4(la).to_string() });
+                            }
+                        } else if iface.kind == "eoip" {
+                            if let Some((ip, _)) = msg.get_msg(0x07E1).and_then(extract_addr_msg_v4) {
+                                patch.insert("remote-address".into(), ip);
+                            }
+                            if let Some(la) = msg.get_u32(0x07D1) {
+                                patch.insert("local-address".into(), if la == 0 { String::new() } else { le_u32_to_ipv4(la).to_string() });
+                            }
+                            if let Some(tid) = msg.get_u32(0x07D3) {
+                                patch.insert("tunnel-id".into(), tid.to_string());
+                            }
+                        } else if iface.kind == "macvlan" {
+                            if let Some(m) = msg.get_u32(0x07D2) {
+                                patch.insert("mode".into(), if m == 4 { "bridge" } else { "private" }.into());
+                            }
+                        }
+                        if let Some(mtu) = msg.get_u32(0x10064).filter(|&m| m >= 64) {
+                            patch.insert("mtu".into(), mtu.to_string());
+                        }
+                        if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                            patch.insert("disabled".into(), if dis { "yes" } else { "no" }.into());
+                        }
+                        if let Some(c) = msg.get_text(STD_COMMENT) {
+                            patch.insert("comment".into(), c);
+                        }
+                        if !patch.is_empty() {
+                            let _ = guard.set_generic_entry(tbl, &rid, patch);
+                        }
+                    }
+                    continue;
+                }
                 if let Some(qt_id) = msg.get_u32(0x1000C) {
                     session.iface_queue_types.insert(name.clone(), qt_id);
                 }
@@ -3004,12 +3543,16 @@ fn handle_ip_addresses<B: SystemBackend>(
                 }
                 objs.push(o);
             }
-            // Append CAPsMAN CAP Interfaces (type = 61) with collision-free IDs >= 0x10000
+            // Append CAPsMAN CAP Interfaces (type = 61, IDs 0x10000..0x20000) & MACsec Interfaces (type = 65, IDs >= 0x20000)
             {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
                 for (ci, cr) in cap_rows.iter().enumerate() {
                     objs.push(capsman::encode_cap_interface(cr, ci, &guard));
+                }
+                let ms_rows = guard.backend().list_generic("interface/macsec");
+                for (mi, mr) in ms_rows.iter().enumerate() {
+                    objs.push(encode_macsec_interface(mr, mi, &guard));
                 }
             }
             list_reply(msg, objs)
@@ -3018,6 +3561,20 @@ fn handle_ip_addresses<B: SystemBackend>(
             let Some(id) = msg.get_u32(STD_ID) else {
                 return base_reply(msg);
             };
+            if id >= MACSEC_IFACE_ID_BASE {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let ms_rows = guard.backend().list_generic("interface/macsec");
+                if let Some((mi, mr)) = ms_rows
+                    .iter()
+                    .enumerate()
+                    .find(|(i, r)| macsec_iface_obj_id(r, *i) == id)
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(encode_macsec_interface(mr, mi, &guard).fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "MACsec interface not found");
+            }
             if id >= capsman::CAP_IFACE_ID_BASE {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
@@ -6867,5 +7424,85 @@ mod tests {
         cap_rem.add_u32(SYS_CMD, STD_REMOVE);
         cap_rem.add_u32(STD_ID, cap_id);
         assert!(dispatch_message(&mut session, &cap_rem, &engine)[0].get_u32(SYS_ERRNO).is_none());
+    }
+
+    #[test]
+    fn winbox_gre_ipip_eoip_macvlan_macsec_and_mka_profiles_roundtrip() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. MKA Profile ([130, 6]): built-in default + ADD new profile '1' with Server Priority 0
+        let mut mp_add = M2Message::new();
+        mp_add.add_u32_array(SYS_TO, vec![130, 6]);
+        mp_add.add_u32(SYS_CMD, STD_ADD);
+        mp_add.add_string(STD_NAME, "1");
+        mp_add.add_u32(0x02, 0);
+        let mp_rep = dispatch_message(&mut session, &mp_add, &engine);
+        assert!(mp_rep[0].get_u32(SYS_ERRNO).is_none());
+        let mp_id = mp_rep[0].get_u32(STD_ID).unwrap();
+
+        let mut mp_list = M2Message::new();
+        mp_list.add_u32_array(SYS_TO, vec![130, 6]);
+        mp_list.add_u32(SYS_CMD, STD_LIST);
+        let mp_objs = dispatch_message(&mut session, &mp_list, &engine)[0]
+            .get_msg_array(STD_OBJECTS)
+            .unwrap()
+            .to_vec();
+        assert!(mp_objs.iter().any(|o| o.get_text(STD_NAME).as_deref() == Some("default")));
+        assert!(mp_objs.iter().any(|o| o.get_u32(STD_ID) == Some(mp_id) && o.get_text(STD_NAME).as_deref() == Some("1")));
+
+        // 2. MACsec interface ([20, 0] kind=65)
+        let mut ms_add = M2Message::new();
+        ms_add.add_u32_array(SYS_TO, vec![20, 0]);
+        ms_add.add_u32(SYS_CMD, STD_ADD);
+        ms_add.add_u32(0x10001, 65);
+        ms_add.add_string(0x10006, "macsec1");
+        ms_add.add_u32(0x01, 1); // ether1
+        ms_add.add_u32(0x05, mp_id);
+        let ms_rep = dispatch_message(&mut session, &ms_add, &engine);
+        assert!(ms_rep[0].get_u32(SYS_ERRNO).is_none());
+        let ms_id = ms_rep[0].get_u32(STD_ID).unwrap();
+        assert!(ms_id >= MACSEC_IFACE_ID_BASE);
+
+        // 3. MACVLAN interface ([20, 0] kind=75)
+        let mut mv_add = M2Message::new();
+        mv_add.add_u32_array(SYS_TO, vec![20, 0]);
+        mv_add.add_u32(SYS_CMD, STD_ADD);
+        mv_add.add_u32(0x10001, 75);
+        mv_add.add_string(0x10006, "macvlan1");
+        mv_add.add_u32(0x07D1, 1); // ether1
+        mv_add.add_u32(0x07D2, 1); // private
+        assert!(dispatch_message(&mut session, &mv_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let mv_rows = engine.lock().unwrap().backend().list_generic("interface/macvlan");
+        assert_eq!(mv_rows.len(), 1);
+        assert_eq!(mv_rows[0].get("mode").map(String::as_str), Some("private"));
+
+        // 4. GRE Tunnel ([20, 0] kind=55) extracts real Remote Address (m7e5 = 192.168.200.254)
+        let mut gre_add = M2Message::new();
+        gre_add.add_u32_array(SYS_TO, vec![20, 0]);
+        gre_add.add_u32(SYS_CMD, STD_ADD);
+        gre_add.add_u32(0x10001, 55);
+        gre_add.add_string(0x10006, "gre-tunnel1");
+        gre_add.add_msg(0x07E5, make_v4_addr_msg(Ipv4Addr::new(192, 168, 200, 254), None));
+        assert!(dispatch_message(&mut session, &gre_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let gre_rows = engine.lock().unwrap().backend().list_generic("interface/gre");
+        assert_eq!(
+            gre_rows[0].get("remote-address").map(String::as_str),
+            Some("192.168.200.254")
+        );
+
+        // 5. IP Tunnel / IPIP ([20, 0] kind=21) extracts real Remote Address (m7e3 = 192.168.200.254)
+        let mut ipip_add = M2Message::new();
+        ipip_add.add_u32_array(SYS_TO, vec![20, 0]);
+        ipip_add.add_u32(SYS_CMD, STD_ADD);
+        ipip_add.add_u32(0x10001, 21);
+        ipip_add.add_string(0x10006, "ipip-tunnel1");
+        ipip_add.add_msg(0x07E3, make_v4_addr_msg(Ipv4Addr::new(192, 168, 200, 254), None));
+        assert!(dispatch_message(&mut session, &ipip_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let ipip_rows = engine.lock().unwrap().backend().list_generic("interface/ipip");
+        assert_eq!(
+            ipip_rows[0].get("remote-address").map(String::as_str),
+            Some("192.168.200.254")
+        );
     }
 }

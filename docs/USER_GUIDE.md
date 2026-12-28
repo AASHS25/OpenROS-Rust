@@ -56,12 +56,16 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 /ip address add address=10.10.10.1/24 interface=vlan10
 ```
 
-### Dukungan Hardware NIC SFP / 10G–100G (v0.4.8)
-Kernel Linux 7.3 LTS menyertakan driver built-in + firmware resmi (`/lib/firmware` di initramfs & rootfs):
-- **Chelsio (`0x1425`)**: T1/T3/T4/T5/T6 (`cxgb3`, `cxgb4`, `cxgb4vf` + firmware `t3fw`/`t4fw`/`t5fw`/`t6fw`)
-- **Intel**: `e1000`, `e1000e`, `igb`, `igc` (2.5G), `ixgbe` (10G SFP+), `i40e` (X710/XL710), `ice` (E810 25G/100G)
-- **Mellanox / NVIDIA**: ConnectX-3/4/5/6/7 (`mlx4_en`, `mlx5_core_en`)
-- **Broadcom, Realtek, Solarflare, QLogic, Emulex, Aquantia, VMware**: `tg3`, `bnx2`, `bnx2x`, `bnxt_en`, `r8169`, `sfc`, `qede`, `qlcnic`, `be2net`, `aqtion`, `vmxnet3`, USB Ethernet, plus `CONFIG_SFP` & `CONFIG_PHYLINK`.
+### Dukungan Hardware NIC SFP / 10G–100G & Anti-Stuck Boot (v0.4.10)
+Mulai **v0.4.10**, kernel Linux 7.3 LTS mengaktifkan `CONFIG_MODULES=y`: driver inti (`virtio_net`, `vmxnet3`, `e1000`, `e1000e`, `igb`, `igc`, `ixgbe`, `r8169`, `tg3`, `sky2`, USB Ethernet) tetap **built-in**, sedangkan driver Enterprise SFP/QSFP dikompilasi sebagai **modul `.ko`** yang dimuat secara asinkron dengan batas waktu (`timeout 12s`) sehingga perangkat PCI bermasalah tidak pernah membuat boot macet:
+- **Chelsio (`0x1425`)**: modul `cxgb`, `cxgb3`, `cxgb4`, `cxgb4vf` + firmware `t3fw`/`t4fw`/`t5fw`/`t6fw`
+- **Intel**: built-in `e1000`, `e1000e`, `igb`, `igc` (2.5G), `ixgbe` (10G SFP+); modul `i40e` (X710/XL710), `iavf`, `ice` (E810 25G/100G)
+- **Mellanox / NVIDIA**: modul ConnectX-3/4/5/6/7 (`mlx4_core`, `mlx4_en`, `mlx5_core`)
+- **Broadcom, Solarflare, QLogic, Emulex, Aquantia, Myricom**: modul `bnx2`, `bnx2x`, `bnxt_en`, `sfc`, `sfc-falcon`, `qede`, `qlcnic`, `be2net`, `atlantic`, `myri10ge`, plus `CONFIG_SFP` & `CONFIG_PHYLINK`.
+- **Blacklist & Safe Mode**: Tambahkan `blacklist <nama_modul>` di `/rw/etc/openros/modprobe-blacklist.conf`, periksa log probe di `/run/openros-pci-probe.log`, atau pilih **Safe Mode (`nomodprobe=1`)** pada menu boot GRUB/ISOLINUX.
+
+### Tunnel, MACVLAN & MACsec (WinBox 4 & CLI)
+Mendukung penuh pembuatan & pengelolaan **GRE Tunnel**, **IP Tunnel (IPIP)**, **EoIP**, **VXLAN**, **MACVLAN**, serta **MACsec** (+ **MKA Profiles**) langsung dari WinBox 4, WebFig, maupun CLI.
 
 ---
 

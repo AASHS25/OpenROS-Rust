@@ -3346,6 +3346,144 @@ pub(crate) fn handle_dhcp_relays<B: SystemBackend>(
     }
 }
 
+/// MACsec MKA Profiles ([130, 6]) — built-in `default` profile + full CRUD (`interface/macsec/profile`).
+pub(crate) fn handle_macsec_profiles<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TBL: &str = "interface/macsec/profile";
+    match cmd {
+        STD_LIST | STD_GET => {
+            let rows = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TBL);
+            let mut objs = Vec::new();
+            if !rows
+                .iter()
+                .any(|r| r.get("name").map(String::as_str) == Some("default"))
+            {
+                let mut def = M2Message::new();
+                def.add_u32(STD_ID, 1);
+                def.add_string(STD_NAME, "default");
+                def.add_u32(0x02, 255); // Server Priority
+                def.add_bool(crate::m2::STD_DEFAULT, true);
+                objs.push(def);
+            }
+            for (idx, r) in rows.iter().enumerate() {
+                let mut o = M2Message::new();
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 2) as u32);
+                let name = r.get("name").map(String::as_str).unwrap_or("profile1");
+                let prio = r
+                    .get("server-priority")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(255)
+                    .min(255);
+                o.add_u32(STD_ID, if id <= 1 { id + 100 } else { id });
+                o.add_string(STD_NAME, name);
+                o.add_u32(0x02, prio);
+                if name == "default" {
+                    o.add_bool(crate::m2::STD_DEFAULT, true);
+                }
+                if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+                    o.add_string(STD_COMMENT, c);
+                }
+                objs.push(o);
+            }
+            if cmd == STD_GET {
+                if let Some(want) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(want))
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "MKA profile not found");
+            }
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let existing = g.backend().list_generic(TBL);
+            let name = msg
+                .get_text(STD_NAME)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("mka-profile{}", existing.len() + 1));
+            let prio = msg.get_u32(0x02).unwrap_or(255).min(255);
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("name".into(), name);
+            row.insert("server-priority".into(), prio.to_string());
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                row.insert("comment".into(), c);
+            }
+            match g.add_generic_entry(TBL, row) {
+                Ok(id) => {
+                    let obj_id = stable_obj_id(&id);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, if obj_id <= 1 { obj_id + 100 } else { obj_id });
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic(TBL);
+            for id in &ids {
+                if let Some(ex) = rows.iter().find(|r| {
+                    let oid = r.get(".id").map(|s| stable_obj_id(s)).unwrap_or(0);
+                    let mapped = if oid <= 1 { oid + 100 } else { oid };
+                    mapped == *id
+                }) && let Some(rid) = ex.get(".id").cloned()
+                {
+                    let mut patch = std::collections::BTreeMap::new();
+                    if let Some(n) = msg.get_text(STD_NAME).filter(|s| !s.trim().is_empty()) {
+                        patch.insert("name".into(), n);
+                    }
+                    if let Some(p) = msg.get_u32(0x02) {
+                        patch.insert("server-priority".into(), p.min(255).to_string());
+                    }
+                    if let Some(c) = msg.get_text(STD_COMMENT) {
+                        patch.insert("comment".into(), c);
+                    }
+                    if !patch.is_empty() {
+                        let _ = g.set_generic_entry(TBL, &rid, patch);
+                    }
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic(TBL);
+            for id in ids {
+                if let Some(ex) = rows.iter().find(|r| {
+                    let oid = r.get(".id").map(|s| stable_obj_id(s)).unwrap_or(0);
+                    let mapped = if oid <= 1 { oid + 100 } else { oid };
+                    mapped == id
+                }) && let Some(rid) = ex.get(".id").cloned()
+                {
+                    let _ = g.remove_generic_entry(TBL, &rid);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported MKA profile command"),
+    }
+}
+
 // ---- DNS Settings ([14, 2] RouterOS 7 / [14, 1] legacy) & DNS Static ([14, 3]) ----
 
 pub(crate) fn handle_dns_settings<B: SystemBackend>(

@@ -3322,12 +3322,21 @@ pub mod native {
                         let (Some(name), Some(parent)) = (r.get("name"), r.get("interface")) else {
                             continue;
                         };
-                        let mode = r.get("mode").map(String::as_str).unwrap_or("bridge");
+                        let mode = r.get("mode").map(String::as_str).unwrap_or("private");
                         if self.find_ifindex(name).is_err() {
-                            Self::run_cmd_checked(
-                                ip,
-                                &["link", "add", name, "link", parent, "type", "macvlan", "mode", mode],
-                            )?;
+                            let mut args: Vec<&str> = vec!["link", "add", name, "link", parent];
+                            if let Some(mac) = r
+                                .get("mac-address")
+                                .filter(|s| !s.is_empty() && *s != "00:00:00:00:00:00")
+                            {
+                                args.push("address");
+                                args.push(mac);
+                            }
+                            args.extend_from_slice(&["type", "macvlan", "mode", mode]);
+                            Self::run_cmd_checked(ip, &args)?;
+                        }
+                        if let Some(mtu) = r.get("mtu").filter(|s| !s.is_empty() && *s != "auto") {
+                            Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, "mtu", mtu]);
                         }
                         let state = if r.get("disabled").map(String::as_str) == Some("yes") {
                             "down"
@@ -3425,32 +3434,46 @@ pub mod native {
                         let Some(name) = r.get("name") else {
                             continue;
                         };
-                        if self.find_ifindex(name).is_err() {
-                            let mut args: Vec<String> = vec![
-                                "tunnel".into(),
-                                "add".into(),
-                                name.clone(),
-                                "mode".into(),
-                                mode.into(),
-                            ];
-                            if let Some(local) = r
-                                .get("local-address")
-                                .filter(|s| !s.is_empty() && *s != "0.0.0.0")
-                            {
-                                args.push("local".into());
-                                args.push(local.clone());
-                            }
-                            if let Some(remote) = r
-                                .get("remote-address")
-                                .filter(|s| !s.is_empty() && *s != "0.0.0.0")
-                            {
-                                args.push("remote".into());
-                                args.push(remote.clone());
-                            }
-                            args.push("ttl".into());
-                            args.push("255".into());
-                            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        let local = r
+                            .get("local-address")
+                            .filter(|s| !s.is_empty() && *s != "0.0.0.0")
+                            .cloned();
+                        let remote = r
+                            .get("remote-address")
+                            .filter(|s| !s.is_empty() && *s != "0.0.0.0")
+                            .cloned();
+                        if mode != "sit" && local.is_none() && remote.is_none() {
+                            return Err(format!(
+                                "{table} '{name}' requires a non-zero remote-address"
+                            ));
+                        }
+                        let op = if self.find_ifindex(name).is_err() {
+                            "add"
+                        } else {
+                            "change"
+                        };
+                        let mut args: Vec<String> = vec![
+                            "tunnel".into(),
+                            op.into(),
+                            name.clone(),
+                            "mode".into(),
+                            mode.into(),
+                        ];
+                        if let Some(ref l) = local {
+                            args.push("local".into());
+                            args.push(l.clone());
+                        }
+                        if let Some(ref rm) = remote {
+                            args.push("remote".into());
+                            args.push(rm.clone());
+                        }
+                        args.push("ttl".into());
+                        args.push("255".into());
+                        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        if op == "add" {
                             Self::run_cmd_checked(ip, &refs)?;
+                        } else {
+                            Self::run_cmd_best_effort(ip, &refs);
                         }
                         if let Some(mtu) = r.get("mtu").filter(|s| !s.is_empty() && *s != "auto") {
                             Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, "mtu", mtu]);
