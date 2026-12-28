@@ -2,16 +2,35 @@
 
 # OpenROS-Rust
 
+[![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
+[![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
+[![Release](https://img.shields.io/badge/Release-v0.4.1-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
-- **Website**: https://dionipe.github.io/OpenROS-Rust/
-- **Documentation**: https://dionipe.github.io/OpenROS-Rust/docs.html ([docs/USER_GUIDE.md](docs/USER_GUIDE.md))
+> **Website & Dokumentasi Resmi**
+> - **Website**: https://dionipe.github.io/OpenROS-Rust
+> - **Dokumentasi / User Guide (Online)**: https://dionipe.github.io/OpenROS-Rust/docs.html
+> - **User Guide (Markdown)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+> - **Releases (ISO & `.orospkg`)**: https://github.com/dionipe/OpenROS-Rust/releases/latest
 
 ## Goals
 
 - **Low Footprint**: Single multi-call static Rust binary (`openrosd`) + minimal Linux 7.3 LTS rootfs (targeting < 128 MB RAM, instant CLI/daemon startup).
-- **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
-- **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, FRR, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
+- **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
+- **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
+
+## What's New (v0.4.x)
+
+- **Hybrid Dynamic Routing — BIRD 3 Stable (BGP) + FRR (MPLS/LDP & OSPF)**:
+  - **BIRD 3.1.8 (Multithreaded)** powers **BGP** (IPv4 & IPv6, Route Reflector, Multihop, Passive, Next-Hop-Self, TCP MD5, BFD, static/connected redistribution), **Routing Filters** (`local-pref`, `med`, `as-path-prepend`, `community`, explicit deny-all on missing chains), and **RPKI ROA** (`roa4`/`roa6`) with automatic `bird -p` syntax validation before `birdc configure`.
+  - **FRR (`mgmtd`, `zebra`, `ospfd`, `bfdd`, `ldpd`, `vtysh`)** handles **MPLS LDP**, **OSPF**, and IGP **BFD** paired with Linux kernel MPLS dataplane sysctls (`net.mpls.platform_labels`, per-interface `input`).
+  - Automatic boot replay of saved BIRD 3, FRR, and MPLS configurations during `openrosd boot-init`.
+- **Full WinBox 4 BGP, MPLS/LDP & Routing Filter Support**:
+  - Complete CRUD & live telemetry for BGP **Instances**, **Templates**, **Connections**, **Sessions** (live from BIRD 3 `birdc show protocols all`), **VPN**, **Routing Filter Rules**, and all **MPLS / LDP** tabs (**LDP Instance**, **LDP Interface**, **LDP Neighbor**, **Accept/Advertise Filters**, **MPLS Interface**, **Local/Remote Mapping**, **Forwarding Table**, **MPLS Mangle**).
+- **Comprehensive WebFig Routing UI & REST APIs**:
+  - **Routing → Overview (BIRD 3 + FRR)** live dashboard, **Routing → BGP (BIRD 3)** (7 tabs including Live Sessions with per-peer Reload/Restart/Routes, BIRD 3 Routes, and `/rw/etc/bird-custom.conf` editor with `bird -p` validation + rollback), **Routing → MPLS / LDP (FRR)** (8 tabs including live LDP Neighbors, Kernel MPLS Forwarding Table, and live LDP Bindings), **Routing → OSPF (FRR)** (live OSPF Neighbors), **Filters (BIRD 3)**, and **BFD & RPKI**.
+  - Dedicated REST endpoints: `/rest/routing/bird/status`, `/rest/routing/bird/routes`, `/rest/routing/bird/action`, `/rest/routing/bird/custom-config`, `/rest/routing/frr/status`, and `/rest/routing/frr/action`.
 
 ## What's New (v0.3.x)
 
@@ -42,7 +61,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.3.1)
+├── Cargo.toml                    # Cargo workspace (v0.4.1)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend
@@ -50,7 +69,7 @@ OpenROS-Rust/
 │   ├── openros-firewall/         # RouterOS firewall to nftables translator & atomic applier
 │   ├── openros-daemons/          # Async Rust daemons (SNMP, DHCPv4, DNS, EoIP, RSTP/MSTP, MNDP, scheduler)
 │   ├── openros-auth/             # RBAC /user management, password hashing & certificates
-│   ├── openros-routing/          # Dynamic routing orchestration (FRR BGP/OSPF/filters)
+│   ├── openros-routing/          # Hybrid routing orchestration (BIRD 3 BGP/Filters/RPKI + FRR MPLS/LDP/OSPF)
 │   ├── openros-vpn/              # WireGuard, strongSwan IPsec & PPP/VPN servers
 │   ├── openros-qos/              # Linux tc traffic shaping (HTB, CAKE, FQ-CoDel, SFQ, PCQ)
 │   ├── openros-ebpf/             # eBPF/XDP FastTrack & live flow telemetry
@@ -158,7 +177,10 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
 
 See [image/build.sh](image/build.sh), [image/build-all-extra-pkgs.sh](image/build-all-extra-pkgs.sh), and [image/kernel.config](image/kernel.config) for build options.
 
-## Development Plan
+## Documentation & User Guide
 
-Lihat rencana pengembangan lengkap per fase (Fase 0 – Fase 6) di [docs/PLAN.md](docs/PLAN.md).
+- **Website**: https://dionipe.github.io/OpenROS-Rust
+- **Dokumentasi / User Guide (Web)**: https://dionipe.github.io/OpenROS-Rust/docs.html
+- **User Guide (Markdown)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- **Development Plan**: [docs/PLAN.md](docs/PLAN.md) (Fase 0 – Fase 6)
 
