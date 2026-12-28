@@ -247,13 +247,35 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/j
   -d '{"command":"/system resource print"}' \
   http://192.168.88.1/rest/exec
 
-# Hybrid Routing, Accel-PPP BRAS, CAPsMAN & User Manager live status
+# Hybrid Routing, Accel-PPP BRAS, CAPsMAN, User Manager & Security SBOM/CVE/KEV
 curl -u admin: http://192.168.88.1/rest/routing/bird/status
 curl -u admin: http://192.168.88.1/rest/routing/frr/status
 curl -u admin: http://192.168.88.1/rest/ppp/accel/status
 curl -u admin: http://192.168.88.1/rest/caps-man/status
 curl -u admin: http://192.168.88.1/rest/user-manager/status
+curl -u admin: http://192.168.88.1/rest/system/security/sbom
+curl -u admin: http://192.168.88.1/rest/system/security/cve-kev
+curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system/security/cve-kev/scan
 ```
+
+---
+
+## 11. Security — Embedded SBOM, CVE / CISA KEV & Fast-Rebuild (v0.4.11)
+
+- **WebFig**: Buka **System → Security & CVE/KEV** untuk melihat inventaris **CycloneDX 1.5 SBOM** (`/etc/openros/sbom.json`), menjalankan **Scan Live CVE / KEV** (OSV.dev + katalog resmi CISA KEV), mengekspor SBOM JSON, dan melihat rekomendasi fast-rebuild.
+- **CLI / Build Host**:
+```bash
+# Audit SBOM + OSV.dev + CISA KEV
+python3 scripts/cve_kev_audit.py --generate-sbom --scan \
+  --json-out website/assets/security-status.json \
+  --md-out build/cve-kev-report.md
+
+# Fast-Rebuild terarah (~1-2 menit untuk Rust/Libs tanpa compile ulang kernel)
+sudo bash scripts/fast-security-rebuild.sh --rust-only <crate> --audit
+sudo bash scripts/fast-security-rebuild.sh --libs-only openssl curl --audit
+sudo bash scripts/fast-security-rebuild.sh --kernel 7.3.2 --audit
+```
+- **GitHub Actions Harian**: `.github/workflows/security-cve-kev.yml` memindai dependensi setiap hari (02:00 UTC) dan menandai jika ada **CISA KEV** aktif.
 
 ---
 

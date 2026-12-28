@@ -39,11 +39,15 @@ if ! rustup target list --installed | grep -qx "$RUST_TARGET"; then
     rustup target add "$RUST_TARGET"
 fi
 
-log "Building static musl openrosd for ${RUST_TARGET}..."
-(cd "$ROOT" && cargo build --release --target "$RUST_TARGET" -p openrosd)
 BIN="$ROOT/target/${RUST_TARGET}/release/openrosd"
-[ -x "$BIN" ] || die "Expected binary not found at $BIN"
-strip "$BIN" 2>/dev/null || true
+if [ "${SKIP_RUST_BUILD:-0}" = "1" ] && [ -x "$BIN" ]; then
+    log "Skipping Rust build (SKIP_RUST_BUILD=1), reusing existing $BIN"
+else
+    log "Building static musl openrosd for ${RUST_TARGET}..."
+    (cd "$ROOT" && cargo build --release --target "$RUST_TARGET" -p openrosd)
+    [ -x "$BIN" ] || die "Expected binary not found at $BIN"
+    strip "$BIN" 2>/dev/null || true
+fi
 
 log "Fetching Linux ${KERNEL_VERSION} from ${KERNEL_URL}..."
 TARBALL="$CACHE/linux-${KERNEL_VERSION}.tar.xz"
@@ -527,6 +531,16 @@ if [ -x /usr/bin/tcpdump ]; then
     log "Bundling tcpdump for /tool/sniffer live .pcap capture..."
     mkdir -p "$ROOTFS_DIR/usr/bin"
     bundle_bin_with_libs /usr/bin/tcpdump "$ROOTFS_DIR/usr/bin/tcpdump"
+fi
+
+# Generate embedded CycloneDX SBOM (/etc/openros/sbom.json) for WebFig System -> Security & CVE/KEV
+if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/scripts/cve_kev_audit.py" ]; then
+    log "Generating embedded CycloneDX SBOM (/etc/openros/sbom.json)..."
+    python3 "$ROOT/scripts/cve_kev_audit.py" \
+        --repo-root "$ROOT" \
+        --generate-sbom \
+        --sbom-out "$ROOTFS_DIR/etc/openros/sbom.json" || true
+    cp "$ROOTFS_DIR/etc/openros/sbom.json" "$OUT/sbom-${PKG_VERSION}.cdx.json" 2>/dev/null || true
 fi
 
 # Generate self-signed TLS certificate for WebFig HTTPS (port 443)

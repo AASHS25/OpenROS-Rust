@@ -443,6 +443,7 @@ const NAV = [
     { id:'system/identity', label:'Identity' },
     { id:'system/clock', label:'Clock' },
     { id:'system/packages', label:'Packages' },
+    { id:'system/security', label:'Security & CVE/KEV' },
     { id:'system/users', label:'Users' },
     { id:'system/ntp', label:'NTP Client' },
     { id:'system/scripts', label:'Scripts' },
@@ -1118,6 +1119,22 @@ const VIEWS = {
     ],
     configs:[{ label:'Upload .orospkg in Files', fn:()=>navigate('files') }]
   },
+  'system/security': {
+    title:'Security — SBOM & CVE / CISA KEV', icon:'system',
+    tabs:[
+      { id:'cve_kev', label:'CVE & CISA KEV', kind:'security_cve_kev' },
+      { id:'sbom', label:'SBOM Inventory', kind:'security_sbom' },
+      { id:'remediation', label:'Fast-Rebuild Guide', kind:'security_remediation' }
+    ],
+    actions:[
+      { label:'Scan Live CVE / KEV', fn:()=>runSecurityScan() },
+      { label:'Export SBOM (JSON)', fn:()=>exportSbomJson() },
+      { label:'Check For Updates', fn:()=>quickExec('/system package update check-for-updates') }
+    ],
+    configs:[
+      { label:'Packages', fn:()=>navigate('system/packages') }
+    ]
+  },
   'system/users': {
     title:'User List', icon:'system',
     tabs:[
@@ -1630,6 +1647,12 @@ async function refreshCurrent(){
       await renderHotspotSetup();
     }else if(tab.kind === 'accel_ppp_panel'){
       await renderAccelPppPanel();
+    }else if(tab.kind === 'security_cve_kev'){
+      await renderSecurityCveKev();
+    }else if(tab.kind === 'security_sbom'){
+      await renderSecuritySbom();
+    }else if(tab.kind === 'security_remediation'){
+      await renderSecurityRemediation();
     }else if(tab.kind === 'files'){
       await renderFilesView();
     }else if(tab.kind === 'tool_cmd'){
@@ -2383,6 +2406,189 @@ async function renderAccelPppPanel(){
       <div class="card">
         <h3>Generated Configuration (<code>/etc/accel-ppp.conf</code>)</h3>
         <pre class="code-area" style="height:240px;overflow:auto;margin:0;white-space:pre">${esc(st.config_text || '')}</pre>
+      </div>
+    </div>`;
+}
+
+// ======================== System -> Security & CVE/KEV ========================
+let lastSecurityReport = null;
+let lastSbomData = null;
+let securityFilterMode = 'all';
+
+async function runSecurityScan(){
+  const pane = document.getElementById('content-pane');
+  toast('Running live OSV.dev + CISA KEV scan against embedded SBOM...');
+  if(currentPage === 'system/security'){
+    pane.innerHTML = `<div class="pane-pad"><div class="card"><h3>Scanning SBOM against OSV.dev &amp; CISA KEV Catalog...</h3><p style="color:var(--text-muted);font-size:12.5px">Checking Rust crates (Cargo.lock), bundled system libraries/daemons, and Linux 7.3 LTS kernel. Please wait 5–20 seconds...</p></div></div>`;
+  }
+  try{
+    lastSecurityReport = await api('POST','/rest/system/security/cve-kev/scan',{});
+    const s = (lastSecurityReport && lastSecurityReport.summary) || {};
+    toast(`Scan selesai: ${s.total_findings||0} CVE, ${s.kev_count||0} CISA KEV`);
+    if(currentPage === 'system/security') await renderSecurityCveKev();
+  }catch(e){
+    toast('Scan gagal: ' + e.message, true);
+    if(currentPage === 'system/security') await renderSecurityCveKev();
+  }
+}
+
+async function exportSbomJson(){
+  try{
+    const sbom = lastSbomData || await api('GET','/rest/system/security/sbom');
+    lastSbomData = sbom;
+    const blob = new Blob([JSON.stringify(sbom, null, 2)], {type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    const ver = ((sbom.metadata && sbom.metadata.component && sbom.metadata.component.version) || 'current');
+    a.download = `openros-rust-${ver}-sbom.cdx.json`;
+    a.click();
+    toast('CycloneDX SBOM exported.');
+  }catch(e){ toast(e.message, true); }
+}
+
+function setSecurityFilter(mode){
+  securityFilterMode = mode;
+  renderSecurityCveKev();
+}
+
+async function renderSecurityCveKev(){
+  const pane = document.getElementById('content-pane');
+  const [rep, sbom] = await Promise.all([
+    lastSecurityReport ? Promise.resolve(lastSecurityReport) : api('GET','/rest/system/security/cve-kev'),
+    lastSbomData ? Promise.resolve(lastSbomData) : api('GET','/rest/system/security/sbom')
+  ]);
+  lastSecurityReport = rep;
+  lastSbomData = sbom;
+  const s = (rep && rep.summary) || {total_findings:0,kev_count:0,critical_count:0,high_count:0,status:'NOT_SCANNED',recommended_rebuild_modes:[]};
+  const sb = (sbom && sbom.metadata && sbom.metadata.summary) || {total:0,rust:0,system:0,kernel:1};
+  const allFindings = (rep && rep.findings) || [];
+  const filtered = allFindings.filter(f => {
+    if(securityFilterMode === 'kev') return !!f.is_kev;
+    if(securityFilterMode === 'crit') return f.is_kev || f.severity === 'CRITICAL' || f.severity === 'HIGH';
+    return true;
+  });
+  const statusColor = s.kev_count > 0 ? '#ef4444' : (s.total_findings > 0 ? '#f59e0b' : '#22c55e');
+  const modes = (s.recommended_rebuild_modes || []).join(', ') || 'None needed';
+
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:14px">
+        <div class="card" style="margin:0">
+          <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase">SBOM Components</div>
+          <div style="font-size:24px;font-weight:700;margin:4px 0">${sb.total||0}</div>
+          <div style="font-size:11.5px;color:var(--text-muted)">${sb.rust||0} Rust · ${sb.system||0} System · ${sb.kernel||1} Kernel</div>
+        </div>
+        <div class="card" style="margin:0">
+          <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase">CISA KEV (Exploited)</div>
+          <div style="font-size:24px;font-weight:700;margin:4px 0;color:${s.kev_count>0?'#ef4444':'#22c55e'}">${s.kev_count||0}</div>
+          <div style="font-size:11.5px;color:var(--text-muted)">Catalog: ${(rep.kev_catalog && rep.kev_catalog.count) || 0} CVEs</div>
+        </div>
+        <div class="card" style="margin:0">
+          <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase">Matched CVEs / OSV</div>
+          <div style="font-size:24px;font-weight:700;margin:4px 0">${s.total_findings||0}</div>
+          <div style="font-size:11.5px;color:var(--text-muted)">Critical: ${s.critical_count||0} · High: ${s.high_count||0}</div>
+        </div>
+        <div class="card" style="margin:0">
+          <div style="font-size:11px;color:var(--text-muted);text-transform:uppercase">Posture &amp; Fast Rebuild</div>
+          <div style="font-size:14px;font-weight:700;margin:6px 0;color:${statusColor}">${esc(s.status || 'NOT_SCANNED')}</div>
+          <div style="font-size:11.5px;color:var(--text-muted)">Mode: <code>${esc(modes)}</code></div>
+        </div>
+      </div>
+
+      <div class="card" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 14px">
+        <div style="font-size:12px;color:var(--text-muted)">
+          <b>Last Scan:</b> <code>${esc(rep.scanned_at || 'Not scanned yet — click Scan Live CVE / KEV')}</code>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn ${securityFilterMode==='all'?'primary':''}" onclick="setSecurityFilter('all')">All (${allFindings.length})</button>
+          <button class="btn ${securityFilterMode==='kev'?'primary':''}" onclick="setSecurityFilter('kev')">CISA KEV Only (${s.kev_count||0})</button>
+          <button class="btn ${securityFilterMode==='crit'?'primary':''}" onclick="setSecurityFilter('crit')">Critical / High</button>
+          <button class="btn primary" onclick="runSecurityScan()">Scan Live CVE / KEV</button>
+        </div>
+      </div>
+
+      <div class="card" style="padding:0;overflow:auto">
+        <table class="ros-table">
+          <thead><tr><th>KEV</th><th>Severity</th><th>CVE / Advisory</th><th>Component (Layer)</th><th>Installed</th><th>Fixed</th><th>Fast Rebuild</th><th>Summary</th></tr></thead>
+          <tbody>
+            ${filtered.map(f=>`<tr>
+              <td>${f.is_kev ? `<span class="badge" style="background:#ef4444;color:#fff">KEV</span>` : `<span style="color:var(--text-muted)">no</span>`}</td>
+              <td><b>${esc(f.severity||'MEDIUM')}</b></td>
+              <td><a href="${esc(f.url||'#')}" target="_blank" rel="noopener" style="color:var(--accent)"><code>${esc(f.cve||f.id)}</code></a></td>
+              <td><b>${esc(f.component)}</b> <span style="color:var(--text-muted);font-size:11px">(${esc(f.layer)})</span></td>
+              <td><code>${esc(f.version)}</code></td>
+              <td><code>${esc(f.fixed_version||'-')}</code></td>
+              <td><code>${esc(f.rebuild_mode||'--rust-only')}</code></td>
+              <td style="max-width:340px;font-size:11.5px">${esc(f.summary||'')}</td>
+            </tr>`).join('') || `<tr><td colspan="8" style="padding:20px;text-align:center;color:var(--text-muted)">${rep.scanned_at ? 'No vulnerabilities matched the selected filter.' : 'Click "Scan Live CVE / KEV" to correlate embedded SBOM against OSV.dev &amp; CISA KEV.'}</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+async function renderSecuritySbom(){
+  const pane = document.getElementById('content-pane');
+  const sbom = lastSbomData || await api('GET','/rest/system/security/sbom');
+  lastSbomData = sbom;
+  const comps = (sbom && sbom.components) || [];
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 14px">
+        <div style="font-size:12.5px"><b>Embedded CycloneDX 1.5 SBOM</b> — ${comps.length} tracked components (<code>/etc/openros/sbom.json</code>)</div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="sbom-filter" class="inp" placeholder="Filter crate / library / layer..." style="width:240px" oninput="filterSbomTable(this.value)" />
+          <button class="btn primary" onclick="exportSbomJson()">Export CycloneDX JSON</button>
+        </div>
+      </div>
+      <div class="card" style="padding:0;overflow:auto">
+        <table class="ros-table" id="sbom-table">
+          <thead><tr><th>Layer</th><th>Component</th><th>Version</th><th>Ecosystem</th><th>Fast-Rebuild Target</th><th>PURL</th></tr></thead>
+          <tbody>
+            ${comps.map(c=>`<tr>
+              <td><span class="badge">${esc(c.layer||'')}</span></td>
+              <td><b>${esc(c.name)}</b></td>
+              <td><code>${esc(c.version)}</code></td>
+              <td>${esc(c.ecosystem||'')}</td>
+              <td><code>${esc(c.rebuild_mode||'')}</code></td>
+              <td style="font-size:11px;color:var(--text-muted)"><code>${esc(c.purl||'')}</code></td>
+            </tr>`).join('') || '<tr><td colspan="6" style="padding:18px;text-align:center;color:var(--text-muted)">SBOM file not found (/etc/openros/sbom.json).</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+function filterSbomTable(q){
+  const needle = (q||'').toLowerCase();
+  document.querySelectorAll('#sbom-table tbody tr').forEach(tr => {
+    tr.style.display = tr.textContent.toLowerCase().includes(needle) ? '' : 'none';
+  });
+}
+
+async function renderSecurityRemediation(){
+  const pane = document.getElementById('content-pane');
+  const rep = lastSecurityReport || await api('GET','/rest/system/security/cve-kev');
+  const modes = (rep && rep.summary && rep.summary.recommended_rebuild_modes) || [];
+  const cmds = modes.length
+    ? modes.map(m => `sudo bash scripts/fast-security-rebuild.sh ${m} --audit`).join('\n')
+    : `# No active CVE/KEV rebuild required right now.\n# Available fast-rebuild modes:\nsudo bash scripts/fast-security-rebuild.sh --rust-only <crate> --audit\nsudo bash scripts/fast-security-rebuild.sh --libs-only <apt-pkg> --audit\nsudo bash scripts/fast-security-rebuild.sh --kernel 7.3.2 --audit`;
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3>Fast-Rebuild Pipeline (Build Host)</h3>
+        <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px">
+          Saat CVE atau CISA KEV baru terdeteksi pada crate Rust, shared library sistem, atau Linux Kernel, gunakan mode rebuild terarah agar paket <code>.orospkg</code> &amp; ISO dapat dibuat dalam 1–2 menit tanpa compile ulang komponen lain:
+        </p>
+        <pre class="code-area" style="height:120px;overflow:auto;margin:0;white-space:pre">${esc(cmds)}</pre>
+      </div>
+      <div class="card">
+        <h3>Deploy Patch ke Router (Zero-Downtime Config Preservation)</h3>
+        <pre class="code-area" style="height:95px;overflow:auto;margin:0;white-space:pre"># Online via GitHub Releases (CLI / WinBox 4 -> System -> Packages -> Check For Updates):
+/system package update check-for-updates
+/system package update install
+
+# Atau Offline: upload openros-rust-&lt;ver&gt;-x86_64.orospkg ke Files lalu reboot.</pre>
       </div>
     </div>`;
 }

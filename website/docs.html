@@ -371,7 +371,7 @@
           </svg>
           <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
         </a>
-        <span class="doc-badge">Docs v0.4.10</span>
+        <span class="doc-badge">Docs v0.4.11</span>
       </div>
       <nav class="nav-links" aria-label="Navigasi utama">
         <a href="index.html">Beranda</a>
@@ -408,6 +408,7 @@
       <div class="sb-group">
         <div class="sb-group-title">Operasional &amp; Paket</div>
         <a class="sb-link" href="#monitoring">SNMP, Traffic Flow &amp; Tools</a>
+        <a class="sb-link" href="#security-cve-kev">Security — SBOM, CVE &amp; CISA KEV</a>
         <a class="sb-link" href="#upgrade">Upgrade Sistem &amp; Rollback</a>
         <a class="sb-link" href="#extra-packages">Paket Ekstra Modular (8 Paket)</a>
         <a class="sb-link" href="#container">Container OCI (crun)</a>
@@ -472,7 +473,7 @@
         <h2>Instalasi ISO &amp; Disk (BIOS / UEFI)</h2>
         <p>
           Unduh file ISO dari halaman <a href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>
-          (mis. <code>openros-rust-0.4.10-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
+          (mis. <code>openros-rust-0.4.11-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
           OpenROS-Rust mendukung boot <strong>Legacy BIOS (ISOLINUX)</strong> maupun <strong>UEFI (GRUB2)</strong>.
         </p>
 
@@ -959,6 +960,39 @@
         </div>
       </section>
 
+      <!-- 11b. Security SBOM, CVE & CISA KEV -->
+      <section id="security-cve-kev">
+        <h2>Security — SBOM, CVE &amp; CISA KEV</h2>
+        <p>
+          Mulai <strong>v0.4.11</strong>, setiap image OpenROS-Rust menanamkan <strong>CycloneDX 1.5 SBOM</strong> (<code>/etc/openros/sbom.json</code>) yang memetakan seluruh <strong>Rust crates</strong> (<code>Cargo.lock</code>), <strong>daemon &amp; shared library sistem</strong> (<code>openssl</code>, <code>curl</code>, <code>glibc</code>, <code>dropbear</code>, <code>bird3</code>, <code>frr</code>, <code>accel-ppp</code>, <code>strongswan</code>, <code>nftables</code>, dll.), serta <strong>Linux 7.3 LTS Kernel</strong>.
+        </p>
+        <h3>Pemantauan Langsung di WebFig</h3>
+        <p>
+          Buka <strong>WebFig → System → Security &amp; CVE/KEV</strong> (tersedia di WebFig karena WinBox 4 tidak memiliki menu SBOM/CVE bawaan):
+        </p>
+        <ul>
+          <li><strong>Tab CVE &amp; CISA KEV</strong>: Klik <strong>Scan Live CVE / KEV</strong> untuk mengorelasikan SBOM router secara langsung dengan <strong>OSV.dev API</strong> (RustSec, Debian/Ubuntu, Linux Kernel) dan katalog resmi <strong>CISA KEV</strong> (<em>Known Exploited Vulnerabilities</em>). Hasil di-cache di <code>/rw/etc/openros/cve-kev-cache.json</code>.</li>
+          <li><strong>Tab SBOM Inventory</strong>: Cari seluruh crate Rust, library sistem, versi, PURL, dan target fast-rebuild, atau unduh file <strong>CycloneDX JSON</strong>.</li>
+          <li><strong>Tab Fast-Rebuild Guide</strong>: Menampilkan perintah rebuild terarah otomatis sesuai komponen yang terdampak.</li>
+        </ul>
+        <h3>Fast-Rebuild Pipeline &amp; Audit Harian (CI)</h3>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>Bash (Build Host)</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code># 1. Jalankan audit SBOM + OSV.dev + CISA KEV secara lokal
+python3 scripts/cve_kev_audit.py --generate-sbom --scan \
+  --json-out website/assets/security-status.json \
+  --md-out build/cve-kev-report.md
+
+# 2. Fast-Rebuild terarah (tanpa compile ulang seluruh lapisan)
+sudo bash scripts/fast-security-rebuild.sh --rust-only &lt;nama-crate&gt; --audit
+sudo bash scripts/fast-security-rebuild.sh --libs-only openssl curl --audit
+sudo bash scripts/fast-security-rebuild.sh --kernel 7.3.2 --audit</code></pre>
+        </div>
+        <p>
+          Workflow GitHub Actions <code>.github/workflows/security-cve-kev.yml</code> juga berjalan otomatis <strong>setiap hari (02:00 UTC)</strong> untuk mendeteksi CVE/CISA KEV baru dan mengunggah artefak SBOM + laporan Markdown/JSON.
+        </p>
+      </section>
+
       <!-- 14. REST API -->
       <section id="rest-api">
         <h2>Referensi REST API</h2>
@@ -1002,10 +1036,13 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/j
 curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"action":"reload"}' http://192.168.88.1/rest/routing/frr/action
 
-# Status live Accel-PPP (BRAS), CAPsMAN &amp; User Manager
+# Status live Accel-PPP (BRAS), CAPsMAN, User Manager &amp; Security SBOM/CVE/KEV
 curl -u admin: http://192.168.88.1/rest/ppp/accel/status
 curl -u admin: http://192.168.88.1/rest/caps-man/status
-curl -u admin: http://192.168.88.1/rest/user-manager/status</code></pre>
+curl -u admin: http://192.168.88.1/rest/user-manager/status
+curl -u admin: http://192.168.88.1/rest/system/security/sbom
+curl -u admin: http://192.168.88.1/rest/system/security/cve-kev
+curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system/security/cve-kev/scan</code></pre>
         </div>
       </section>
 

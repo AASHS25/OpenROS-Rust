@@ -1068,6 +1068,22 @@ pub fn handle_http_request<B: SystemBackend>(
         };
     }
 
+    // System -> Security & CVE/KEV (Embedded SBOM + Live OSV.dev & CISA KEV Correlator)
+    if menu_path == "system/security/sbom" && req.method == "GET" {
+        let sbom = read_embedded_sbom();
+        return HttpResponse::json(200, "OK", &sbom);
+    }
+
+    if menu_path == "system/security/cve-kev" && req.method == "GET" {
+        let report = read_cached_cve_kev_report();
+        return HttpResponse::json(200, "OK", &report);
+    }
+
+    if menu_path == "system/security/cve-kev/scan" && req.method == "POST" {
+        let report = run_live_cve_kev_scan();
+        return HttpResponse::json(200, "OK", &report);
+    }
+
     // Accel-PPP (BRAS PPPoE Server) live status & actions
     if menu_path == "ppp/accel/status" && req.method == "GET" {
         let snap = engine.lock().expect("engine mutex poisoned").backend().snapshot();
@@ -1938,6 +1954,345 @@ pub async fn serve_async<B: SystemBackend + 'static>(
             }
         });
     }
+}
+
+const EMBEDDED_SBOM_PATHS: &[&str] = &["/etc/openros/sbom.json", "build/sbom.cdx.json"];
+const CVE_KEV_CACHE_PATHS: &[&str] = &[
+    "/rw/etc/openros/cve-kev-cache.json",
+    "website/assets/security-status.json",
+];
+
+fn read_embedded_sbom() -> JsonValue {
+    for p in EMBEDDED_SBOM_PATHS {
+        if let Ok(raw) = std::fs::read_to_string(p)
+            && let Ok(v) = serde_json::from_str::<JsonValue>(&raw)
+        {
+            return v;
+        }
+    }
+    json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "component": {
+                "type": "operating-system",
+                "name": "OpenROS-Rust",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "summary": { "total": 0, "kernel": 1, "system": 0, "rust": 0 }
+        },
+        "components": []
+    })
+}
+
+fn read_cached_cve_kev_report() -> JsonValue {
+    for p in CVE_KEV_CACHE_PATHS {
+        if let Ok(raw) = std::fs::read_to_string(p)
+            && let Ok(v) = serde_json::from_str::<JsonValue>(&raw)
+        {
+            return v;
+        }
+    }
+    let sbom = read_embedded_sbom();
+    let sbom_summary = sbom
+        .pointer("/metadata/summary")
+        .cloned()
+        .unwrap_or_else(|| json!({"total": 0, "kernel": 1, "system": 0, "rust": 0}));
+    json!({
+        "scanned_at": JsonValue::Null,
+        "openros_version": env!("CARGO_PKG_VERSION"),
+        "sbom_summary": sbom_summary,
+        "kev_catalog": { "loaded": false, "count": 0 },
+        "summary": {
+            "total_findings": 0,
+            "kev_count": 0,
+            "critical_count": 0,
+            "high_count": 0,
+            "recommended_rebuild_modes": [],
+            "status": "NOT_SCANNED"
+        },
+        "findings": []
+    })
+}
+
+fn curl_json(url: &str, post_body: Option<&[u8]>) -> Result<JsonValue, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "25", "-A", "OpenROS-Rust-Security/1.0"]);
+    if post_body.is_some() {
+        cmd.args([
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ]);
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("curl spawn failed: {e}"))?;
+    if let Some(body) = post_body
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(body);
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid JSON from {url}: {e}"))
+}
+
+fn run_live_cve_kev_scan() -> JsonValue {
+    let sbom = read_embedded_sbom();
+    let comps = sbom
+        .get("components")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let sbom_summary = sbom
+        .pointer("/metadata/summary")
+        .cloned()
+        .unwrap_or_else(|| json!({"total": comps.len(), "kernel": 1, "system": 0, "rust": 0}));
+
+    // 1. Fetch official CISA KEV catalog
+    let mut kev_map: BTreeMap<String, JsonValue> = BTreeMap::new();
+    let kev_meta = match curl_json(
+        "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+        None,
+    ) {
+        Ok(v) => {
+            if let Some(arr) = v.get("vulnerabilities").and_then(|a| a.as_array()) {
+                for item in arr {
+                    if let Some(cve) = item.get("cveID").and_then(|s| s.as_str()) {
+                        kev_map.insert(cve.to_string(), item.clone());
+                    }
+                }
+            }
+            json!({
+                "loaded": true,
+                "catalog_version": v.get("catalogVersion").and_then(|s| s.as_str()).unwrap_or(""),
+                "date_released": v.get("dateReleased").and_then(|s| s.as_str()).unwrap_or(""),
+                "count": kev_map.len()
+            })
+        }
+        Err(e) => json!({ "loaded": false, "error": e, "count": 0 }),
+    };
+
+    // 2. Query OSV.dev batch API for all SBOM components
+    let mut query_items: Vec<(JsonValue, JsonValue)> = Vec::new();
+    for c in &comps {
+        let eco = c.get("ecosystem").and_then(|s| s.as_str()).unwrap_or("");
+        let name = c.get("name").and_then(|s| s.as_str()).unwrap_or("");
+        let ver = c.get("version").and_then(|s| s.as_str()).unwrap_or("");
+        if ver.is_empty() || eco.is_empty() || eco == "GIT" {
+            continue;
+        }
+        let q = if eco == "Linux" {
+            json!({"version": ver, "package": {"name": "Kernel", "ecosystem": "Linux"}})
+        } else {
+            json!({"version": ver, "package": {"name": name, "ecosystem": eco}})
+        };
+        query_items.push((c.clone(), q));
+    }
+
+    let mut raw_hits: Vec<(JsonValue, String)> = Vec::new();
+    let mut osv_errors: Vec<String> = Vec::new();
+    for chunk in query_items.chunks(150) {
+        let payload = json!({
+            "queries": chunk.iter().map(|(_, q)| q.clone()).collect::<Vec<_>>()
+        });
+        let body = serde_json::to_vec(&payload).unwrap_or_default();
+        match curl_json("https://api.osv.dev/v1/querybatch", Some(&body)) {
+            Ok(resp) => {
+                if let Some(results) = resp.get("results").and_then(|r| r.as_array()) {
+                    for ((comp, _), res) in chunk.iter().zip(results.iter()) {
+                        if let Some(vulns) = res.get("vulns").and_then(|v| v.as_array()) {
+                            for v in vulns {
+                                if let Some(id) = v.get("id").and_then(|s| s.as_str()) {
+                                    raw_hits.push((comp.clone(), id.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => osv_errors.push(e),
+        }
+    }
+
+    // 3. Fetch unique OSV advisory details (capped at 60 for fast interactive WebFig response)
+    let mut unique_ids: Vec<String> = raw_hits.iter().map(|(_, id)| id.clone()).collect();
+    unique_ids.sort();
+    unique_ids.dedup();
+    unique_ids.truncate(60);
+
+    let mut vuln_cache: BTreeMap<String, JsonValue> = BTreeMap::new();
+    for id in &unique_ids {
+        let url = format!("https://api.osv.dev/v1/vulns/{id}");
+        if let Ok(v) = curl_json(&url, None) {
+            vuln_cache.insert(id.clone(), v);
+        }
+    }
+
+    let mut findings: Vec<JsonValue> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(String, String, String)> =
+        std::collections::BTreeSet::new();
+    let mut kev_count = 0usize;
+    let mut crit_count = 0usize;
+    let mut high_count = 0usize;
+    let mut rebuild_modes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for (comp, vid) in &raw_hits {
+        let vdata = vuln_cache.get(vid);
+        let aliases: Vec<String> = vdata
+            .and_then(|v| v.get("aliases"))
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .filter(|s| s.starts_with("CVE-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let primary_cve = aliases
+            .first()
+            .cloned()
+            .unwrap_or_else(|| vid.clone());
+        let cname = comp.get("name").and_then(|s| s.as_str()).unwrap_or("");
+        let cver = comp.get("version").and_then(|s| s.as_str()).unwrap_or("");
+        if !seen.insert((cname.to_string(), cver.to_string(), primary_cve.clone())) {
+            continue;
+        }
+        let kev_entry = aliases
+            .iter()
+            .find_map(|c| kev_map.get(c))
+            .or_else(|| kev_map.get(&primary_cve));
+        let is_kev = kev_entry.is_some();
+        if is_kev {
+            kev_count += 1;
+        }
+        let sev = if is_kev {
+            "CRITICAL".to_string()
+        } else {
+            vdata
+                .and_then(|v| v.pointer("/database_specific/severity"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("MEDIUM")
+                .to_ascii_uppercase()
+        };
+        if sev == "CRITICAL" {
+            crit_count += 1;
+        } else if sev == "HIGH" {
+            high_count += 1;
+        }
+        let fixed_ver = vdata
+            .and_then(|v| v.get("affected"))
+            .and_then(|a| a.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .flat_map(|aff| {
+                        aff.get("ranges")
+                            .and_then(|r| r.as_array())
+                            .into_iter()
+                            .flatten()
+                    })
+                    .flat_map(|rng| {
+                        rng.get("events")
+                            .and_then(|e| e.as_array())
+                            .into_iter()
+                            .flatten()
+                    })
+                    .filter_map(|ev| ev.get("fixed").and_then(|f| f.as_str()))
+                    .last()
+            })
+            .unwrap_or("")
+            .to_string();
+        let url = vdata
+            .and_then(|v| v.get("references"))
+            .and_then(|r| r.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|r| r.get("url"))
+            .and_then(|s| s.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("https://osv.dev/vulnerability/{vid}"));
+        let summary = vdata
+            .and_then(|v| v.get("summary").and_then(|s| s.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let rmode = comp
+            .get("rebuild_mode")
+            .and_then(|s| s.as_str())
+            .unwrap_or("--rust-only")
+            .to_string();
+        rebuild_modes.insert(rmode.clone());
+
+        findings.push(json!({
+            "id": vid,
+            "cve": primary_cve,
+            "aliases": aliases,
+            "is_kev": is_kev,
+            "kev_due_date": kev_entry.and_then(|k| k.get("dueDate")).and_then(|s| s.as_str()).unwrap_or(""),
+            "kev_ransomware": kev_entry.and_then(|k| k.get("knownRansomwareCampaignUse")).and_then(|s| s.as_str()).unwrap_or(""),
+            "severity": sev,
+            "component": cname,
+            "version": cver,
+            "layer": comp.get("layer").and_then(|s| s.as_str()).unwrap_or("unknown"),
+            "ecosystem": comp.get("ecosystem").and_then(|s| s.as_str()).unwrap_or(""),
+            "fixed_version": fixed_ver,
+            "rebuild_mode": rmode,
+            "summary": summary,
+            "url": url
+        }));
+    }
+
+    findings.sort_by(|a, b| {
+        let ak = a.get("is_kev").and_then(|v| v.as_bool()).unwrap_or(false);
+        let bk = b.get("is_kev").and_then(|v| v.as_bool()).unwrap_or(false);
+        bk.cmp(&ak)
+    });
+
+    let status = if kev_count > 0 {
+        "ACTION_REQUIRED_KEV"
+    } else if !findings.is_empty() {
+        "REVIEW_CVE"
+    } else {
+        "CLEAN"
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| format!("unix:{}", d.as_secs()))
+        .unwrap_or_default();
+
+    let report = json!({
+        "scanned_at": ts,
+        "openros_version": env!("CARGO_PKG_VERSION"),
+        "sbom_summary": sbom_summary,
+        "kev_catalog": kev_meta,
+        "osv_errors": osv_errors,
+        "summary": {
+            "total_findings": findings.len(),
+            "kev_count": kev_count,
+            "critical_count": crit_count,
+            "high_count": high_count,
+            "recommended_rebuild_modes": rebuild_modes.into_iter().collect::<Vec<_>>(),
+            "status": status
+        },
+        "findings": findings
+    });
+
+    if std::path::Path::new("/rw/etc/openros").is_dir()
+        && let Ok(pretty) = serde_json::to_string_pretty(&report)
+    {
+        let _ = std::fs::write("/rw/etc/openros/cve-kev-cache.json", pretty);
+    }
+    report
 }
 
 #[cfg(test)]

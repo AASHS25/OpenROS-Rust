@@ -611,7 +611,7 @@
     <!-- Hero Section -->
     <section class="hero">
       <div class="wrap">
-        <a class="version-pill" id="hero-version-pill" href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">v0.4.10</a>
+        <a class="version-pill" id="hero-version-pill" href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">v0.4.11</a>
 
         <h1>
           Router OS open-source,<br />
@@ -625,7 +625,7 @@
         </p>
 
         <div class="cta-row">
-          <a class="btn btn-primary" id="hero-dl-btn" href="#rilis">Unduh v0.4.10</a>
+          <a class="btn btn-primary" id="hero-dl-btn" href="#rilis">Unduh v0.4.11</a>
           <a class="btn btn-secondary" href="https://github.com/dionipe/OpenROS-Rust" target="_blank" rel="noopener">Lihat source code</a>
         </div>
 
@@ -661,8 +661,8 @@
             <p>WebFig lengkap dengan Safe Mode &amp; Terminal, FreeRADIUS User Manager, Proxy-LB HAProxy, dan Container OCI (crun).</p>
           </article>
           <article class="feature-card">
-            <h3>Hardware SFP 10G–100G &amp; Anti-Stuck Boot</h3>
-            <p>Modul driver + firmware Chelsio, Intel, Mellanox, Broadcom, Realtek dengan async PCI probe berbatas waktu, Safe Mode, &amp; upgrade atomik <code>.orospkg</code>.</p>
+            <h3>Hardware SFP, SBOM &amp; CVE/KEV</h3>
+            <p>Modul driver SFP anti-stuck + Safe Mode, CycloneDX SBOM tertanam, pemantauan live OSV/CISA KEV di WebFig, dan fast-rebuild <code>.orospkg</code>.</p>
           </article>
         </div>
       </div>
@@ -702,18 +702,18 @@
     <!-- Releases & Modular Extra Packages -->
     <section class="section" id="rilis">
       <div class="wrap">
-        <h2 class="section-title">Rilis &amp; Paket (<span id="release-ver-label">v0.4.10</span>)</h2>
+        <h2 class="section-title">Rilis &amp; Paket (<span id="release-ver-label">v0.4.11</span>)</h2>
         <div class="release-grid">
           <div class="release-card">
             <div>
               <h3>ISO Instalasi (BIOS &amp; UEFI)</h3>
-              <p>Image bootable x86_64 untuk mesin fisik (termasuk modul NIC SFP Chelsio/Intel/Mellanox/Broadcom + Safe Mode) maupun VM (Proxmox, KVM, QEMU, VMware). Mendukung <code>/system install</code> ke disk.</p>
+              <p>Image bootable x86_64 untuk mesin fisik (termasuk modul NIC SFP Chelsio/Intel/Mellanox/Broadcom + Safe Mode + SBOM tertanam) maupun VM (Proxmox, KVM, QEMU, VMware). Mendukung <code>/system install</code> ke disk.</p>
             </div>
             <div>
-              <div class="release-meta" id="iso-name">openros-rust-0.4.10-x86_64.iso</div>
+              <div class="release-meta" id="iso-name">openros-rust-0.4.11-x86_64.iso</div>
               <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
-                <a class="btn btn-primary" id="iso-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.10/openros-rust-0.4.10-x86_64.iso">Unduh ISO</a>
-                <a class="btn btn-secondary" id="sha-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.10/SHA256SUMS">SHA256SUMS</a>
+                <a class="btn btn-primary" id="iso-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.11/openros-rust-0.4.11-x86_64.iso">Unduh ISO</a>
+                <a class="btn btn-secondary" id="sha-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.11/SHA256SUMS">SHA256SUMS</a>
               </div>
             </div>
           </div>
@@ -724,10 +724,10 @@
               <p>Arsip upgrade atomik untuk router yang sudah terinstal (memperbarui kernel, initramfs, dan rootfs). Upload ke menu <strong>Files</strong> lalu reboot, atau jalankan update online via CLI/WinBox.</p>
             </div>
             <div>
-              <div class="release-meta" id="pkg-name">openros-rust-0.4.10-x86_64.orospkg</div>
+              <div class="release-meta" id="pkg-name">openros-rust-0.4.11-x86_64.orospkg</div>
               <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
-                <a class="btn btn-primary" id="pkg-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.10/openros-rust-0.4.10-x86_64.orospkg">Unduh .orospkg</a>
-                <a class="btn btn-secondary" id="rel-page" href="https://github.com/dionipe/OpenROS-Rust/releases/tag/v0.4.10" target="_blank" rel="noopener">Catatan rilis</a>
+                <a class="btn btn-primary" id="pkg-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.11/openros-rust-0.4.11-x86_64.orospkg">Unduh .orospkg</a>
+                <a class="btn btn-secondary" id="rel-page" href="https://github.com/dionipe/OpenROS-Rust/releases/tag/v0.4.11" target="_blank" rel="noopener">Catatan rilis</a>
               </div>
             </div>
           </div>
@@ -747,6 +747,57 @@
               <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/ipv6-ra-0.3.10-x86_64.orospkg">ipv6-ra</a>
               <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/extra-tools-0.3.10-x86_64.orospkg">extra-tools</a>
               <a class="pkg-chip" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.3.10/all-extra-packages-0.3.10-x86_64.tar.gz">all-extra-packages.tar.gz</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Security: SBOM, CVE & CISA KEV -->
+    <section class="section" id="keamanan">
+      <div class="wrap">
+        <h2 class="section-title">Keamanan Dependensi — SBOM, CVE &amp; CISA KEV</h2>
+        <div class="release-grid">
+          <div class="release-card">
+            <div>
+              <h3>Status Audit SBOM &amp; CISA KEV</h3>
+              <p>Setiap build OpenROS-Rust menyertakan <strong>CycloneDX 1.5 SBOM</strong> (<code>/etc/openros/sbom.json</code>) yang dikorelasikan dengan <strong>OSV.dev</strong> (RustSec, Debian/Ubuntu, Linux Kernel) dan katalog <strong>CISA KEV</strong> — juga dapat dipindai langsung dari <strong>WebFig → System → Security &amp; CVE/KEV</strong>.</p>
+              <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:14px">
+                <div style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg)">
+                  <div style="font-size:11px;color:var(--muted)">Komponen SBOM</div>
+                  <div style="font-size:20px;font-weight:700" id="sec-sbom-total">138</div>
+                </div>
+                <div style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg)">
+                  <div style="font-size:11px;color:var(--muted)">CISA KEV Aktif</div>
+                  <div style="font-size:20px;font-weight:700;color:#16a34a" id="sec-kev-count">0</div>
+                </div>
+                <div style="padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg)">
+                  <div style="font-size:11px;color:var(--muted)">Critical / High</div>
+                  <div style="font-size:20px;font-weight:700" id="sec-ch-count">0 / 28</div>
+                </div>
+              </div>
+            </div>
+            <div style="margin-top:14px">
+              <div class="release-meta" id="sec-meta-line">Terakhir diaudit: memuat...</div>
+              <div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap">
+                <a class="btn btn-secondary" href="docs.html#security-cve-kev">Panduan CVE/KEV &amp; Fast-Rebuild</a>
+                <a class="btn btn-secondary" href="assets/security-status.json" target="_blank" rel="noopener">Lihat JSON Audit</a>
+              </div>
+            </div>
+          </div>
+
+          <div class="release-card">
+            <div>
+              <h3>Antisipasi Patch &amp; Fast-Rebuild</h3>
+              <p>Jika CVE atau CISA KEV baru menyentuh crate Rust, shared library sistem, atau Linux Kernel, bangun ulang hanya lapisan terdampak dalam ~1–2 menit tanpa compile ulang semuanya:</p>
+              <pre class="cli-block" style="margin-top:12px;font-size:12.5px"># Patch crate Rust saja (~1-2 menit, reuse cache kernel)
+sudo bash scripts/fast-security-rebuild.sh --rust-only --audit
+
+# Patch library/daemon sistem saja (~45 detik, skip Rust &amp; kernel)
+sudo bash scripts/fast-security-rebuild.sh --libs-only openssl curl --audit
+
+# Patch Linux Kernel LTS + modul .ko
+sudo bash scripts/fast-security-rebuild.sh --kernel 7.3.2 --audit</pre>
             </div>
           </div>
         </div>
@@ -863,8 +914,27 @@
           }
         }
       } catch (_) {
-        // Keep static v0.4.10 fallback links silently
+        // Keep static v0.4.11 fallback links silently
       }
+    })();
+
+    // Hydrate live SBOM & CVE/CISA KEV status summary from assets/security-status.json
+    (async function hydrateSecurityStatus() {
+      try {
+        const res = await fetch("assets/security-status.json");
+        if (!res.ok) return;
+        const d = await res.json();
+        const sb = d.sbom_summary || {};
+        const s = d.summary || {};
+        const kev = d.kev_catalog || {};
+        document.getElementById("sec-sbom-total").textContent = sb.total ?? 0;
+        const kevEl = document.getElementById("sec-kev-count");
+        kevEl.textContent = s.kev_count ?? 0;
+        kevEl.style.color = (s.kev_count || 0) > 0 ? "#dc2626" : "#16a34a";
+        document.getElementById("sec-ch-count").textContent = `${s.critical_count ?? 0} / ${s.high_count ?? 0}`;
+        document.getElementById("sec-meta-line").textContent =
+          `Audit: ${d.scanned_at || "-"} · CISA KEV Catalog: ${kev.count || 0} CVEs (${kev.catalog_version || "-"}) · Rust: ${sb.rust || 0}, System: ${sb.system || 0}, Kernel: ${sb.kernel || 1}`;
+      } catch (_) {}
     })();
   </script>
 </body>

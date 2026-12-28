@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.4.10-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.4.11-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -20,8 +20,12 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (v0.4.x — up to v0.4.10)
+## What's New (v0.4.x — up to v0.4.11)
 
+- **Embedded CycloneDX SBOM, Live CVE / CISA KEV Correlator & Fast-Rebuild Pipeline (`v0.4.11`)**:
+  - `image/build.sh` embeds a full **CycloneDX 1.5 SBOM** (`/etc/openros/sbom.json`) tracking all Rust crates (`Cargo.lock`), bundled system daemons & shared libraries, and the Linux 7.3 LTS kernel.
+  - Added **WebFig → System → Security & CVE/KEV** + REST endpoints (`/rest/system/security/sbom`, `/rest/system/security/cve-kev`, `POST /rest/system/security/cve-kev/scan`) to correlate installed dependencies live against **OSV.dev** and the official **CISA KEV** catalog, export SBOM JSON, and show targeted remediation commands.
+  - Added `scripts/cve_kev_audit.py`, `scripts/fast-security-rebuild.sh` (`--rust-only`, `--libs-only`, `--kernel`), daily GitHub Actions watch (`.github/workflows/security-cve-kev.yml`), and live security status on the project website (`website/assets/security-status.json`).
 - **Safe Async Loadable Enterprise NIC Modules & Safe Mode Boot (`v0.4.10`)**:
   - Enabled `CONFIG_MODULES=y` + `CONFIG_MODULE_UNLOAD=y` on Linux 7.3 LTS and converted complex enterprise SFP/QSFP NIC drivers (**Chelsio `cxgb`/`cxgb3`/`cxgb4`/`cxgb4vf`**, **Intel `i40e`/`ice`/`iavf`**, **Mellanox `mlx4`/`mlx5`**, **Broadcom `bnx2`/`bnx2x`/`bnxt_en`**, **Solarflare `sfc`**, **QLogic `qede`/`qlcnic`**, **Emulex `be2net`**, **Aquantia `atlantic`**, **Myricom `myri10ge`**) into loadable `.ko` modules while keeping universal core NICs (`virtio_net`, `vmxnet3`, `e1000`, `e1000e`, `igb`, `igc`, `ixgbe`, `r8169`, `tg3`, `sky2`, USB Ethernet) built-in.
   - Added an **async PCI NIC module autoloader with bounded timeout** in `/sbin/init` (`/run/openros-pci-probe.log`, persistent blacklist at `/rw/etc/openros/modprobe-blacklist.conf`) plus a **Safe Mode (`nomodprobe=1`)** GRUB/ISOLINUX boot entry so a hanging PCI device (such as Chelsio `0000:05:00.0`) can never freeze early kernel boot.
@@ -81,7 +85,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.4.10)
+├── Cargo.toml                    # Cargo workspace (v0.4.11)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend
