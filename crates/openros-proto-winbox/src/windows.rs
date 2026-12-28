@@ -3014,6 +3014,338 @@ pub(crate) fn handle_dhcp_alerts<B: SystemBackend>(
     }
 }
 
+pub(crate) fn handle_dhcp_relays<B: SystemBackend>(
+    _session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let parse_delay_secs = |raw: &str| -> Option<u32> {
+        let s = raw.trim();
+        if s.is_empty() || s == "none" || s == "0" || s == "0s" || s == "00:00:00" {
+            return None;
+        }
+        if let Ok(n) = s.parse::<u32>() {
+            return (n > 0).then_some(n);
+        }
+        if let Some(sec) = s.strip_suffix('s').and_then(|v| v.parse::<u32>().ok()) {
+            return (sec > 0).then_some(sec);
+        }
+        let secs = openros_daemons::dhcp_server::parse_lease_time_secs(s);
+        (secs > 0).then_some(secs)
+    };
+
+    let vrf_id_to_name = |vrf_id: u32, vrfs: &[openros_sys::VrfRecord]| -> String {
+        if vrf_id <= 1 {
+            return "main".into();
+        }
+        vrfs.iter()
+            .find(|v| stable_obj_id(&v.id) == vrf_id)
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| "main".into())
+    };
+    let vrf_name_to_id = |name: &str, vrfs: &[openros_sys::VrfRecord]| -> u32 {
+        if name.is_empty() || name == "main" {
+            return 1;
+        }
+        vrfs.iter()
+            .find(|v| v.name == name)
+            .map(|v| {
+                let raw = stable_obj_id(&v.id);
+                if raw <= 1 { 2 } else { raw }
+            })
+            .unwrap_or(1)
+    };
+
+    let extract_servers = |m: &M2Message| -> Option<String> {
+        if let Some(arr) = m.get_u32_array(0x03) {
+            let ips: Vec<String> = arr
+                .iter()
+                .filter(|&&v| v != 0)
+                .map(|&v| le_u32_to_ipv4(v).to_string())
+                .collect();
+            return Some(ips.join(","));
+        }
+        if let Some(v) = m.get_u32(0x03) {
+            if v == 0 {
+                return Some(String::new());
+            }
+            return Some(le_u32_to_ipv4(v).to_string());
+        }
+        None
+    };
+
+    match cmd {
+        STD_LIST | STD_GET => {
+            let (rows, ifaces, vrfs) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic("ip/dhcp-relay"),
+                    g.backend().list_interfaces(),
+                    g.backend().list_vrfs(),
+                )
+            };
+            let live_counters = openros_daemons::dhcp_server::read_relay_counters_tsv(
+                std::path::Path::new("/run/openros-dhcp-relay-counters.tsv"),
+            );
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .map(|r| {
+                    let mut o = M2Message::new();
+                    let rid = r.get(".id").map(String::as_str).unwrap_or("");
+                    let name = r.get("name").map(String::as_str).unwrap_or("relay1");
+                    o.add_u32(STD_ID, stable_obj_id(rid));
+                    o.add_string(0x02, name);
+                    o.add_string(STD_NAME, name);
+                    let iface_name = r.get("interface").map(String::as_str).unwrap_or("");
+                    let iface_found = ifaces.iter().position(|i| i.name == iface_name);
+                    if let Some(pos) = iface_found {
+                        o.add_u32(0x01, (pos + 1) as u32);
+                    }
+                    let vrf_name = r.get("dhcp-server-vrf").map(String::as_str).unwrap_or("main");
+                    o.add_u32(0x08, vrf_name_to_id(vrf_name, &vrfs));
+                    let srv_ips: Vec<u32> = r
+                        .get("dhcp-server")
+                        .map(|s| {
+                            s.split(',')
+                                .filter_map(|p| p.trim().parse::<Ipv4Addr>().ok())
+                                .filter(|ip| !ip.is_unspecified())
+                                .map(ipv4_to_le_u32)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !srv_ips.is_empty() {
+                        o.add_u32_array(0x03, srv_ips.clone());
+                    }
+                    if let Some(d) = r.get("delay-threshold").and_then(|s| parse_delay_secs(s)) {
+                        o.add_u32(0x05, d);
+                    }
+                    if let Some(la) = r
+                        .get("local-address")
+                        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+                        .filter(|ip| !ip.is_unspecified())
+                    {
+                        o.add_u32(0x04, ipv4_to_le_u32(la));
+                    }
+                    o.add_bool(
+                        0x09,
+                        r.get("local-address-as-src-ip").map(String::as_str) == Some("yes"),
+                    );
+                    o.add_bool(
+                        0x06,
+                        r.get("add-relay-info").map(String::as_str) == Some("yes"),
+                    );
+                    if let Some(rid_s) = r.get("relay-info-remote-id").filter(|s| !s.is_empty()) {
+                        o.add_string(0x07, rid_s);
+                    }
+                    let (reqs, reps) = live_counters.get(name).copied().unwrap_or((0, 0));
+                    o.add_u32(0x65, reqs.min(u64::from(u32::MAX)) as u32);
+                    o.add_u32(0x66, reps.min(u64::from(u32::MAX)) as u32);
+                    o.add_bool(
+                        STD_DISABLED,
+                        r.get("disabled").map(String::as_str) == Some("yes"),
+                    );
+                    o.add_bool(
+                        crate::m2::STD_INVALID,
+                        iface_found.is_none() || srv_ips.is_empty(),
+                    );
+                    if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+                        o.add_string(STD_COMMENT, c);
+                    }
+                    o
+                })
+                .collect();
+            if cmd == STD_GET {
+                if let Some(id) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(id))
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "DHCP relay not found");
+            }
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
+            let vrfs = g.backend().list_vrfs();
+            let iface_id = msg.get_u32(0x01).unwrap_or(1);
+            let Some(iface) = ifaces.get(iface_id.saturating_sub(1) as usize) else {
+                return error_reply(msg, ERR_NO_ITEM, "Interface not found");
+            };
+            let servers = extract_servers(msg).unwrap_or_default();
+            if servers.is_empty() {
+                return error_reply(msg, ERR_FAILED, "DHCP Server IP address is required");
+            }
+            let existing = g.backend().list_generic("ip/dhcp-relay");
+            let name = msg
+                .get_text(0x02)
+                .or_else(|| msg.get_text(STD_NAME))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("relay{}", existing.len() + 1));
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("name".into(), name);
+            row.insert("interface".into(), iface.name.clone());
+            row.insert(
+                "dhcp-server-vrf".into(),
+                vrf_id_to_name(msg.get_u32(0x08).unwrap_or(1), &vrfs),
+            );
+            row.insert("dhcp-server".into(), servers);
+            if let Some(d) = msg.get_u32(0x05).filter(|&v| v > 0) {
+                row.insert("delay-threshold".into(), format!("{d}s"));
+            }
+            if let Some(la) = msg.get_u32(0x04).filter(|&v| v != 0) {
+                row.insert("local-address".into(), le_u32_to_ipv4(la).to_string());
+            }
+            row.insert(
+                "local-address-as-src-ip".into(),
+                if msg.get_bool(0x09).unwrap_or(false) {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .into(),
+            );
+            row.insert(
+                "add-relay-info".into(),
+                if msg.get_bool(0x06).unwrap_or(false) {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .into(),
+            );
+            if let Some(rid_s) = msg.get_text(0x07).filter(|s| !s.is_empty()) {
+                row.insert("relay-info-remote-id".into(), rid_s);
+            }
+            row.insert(
+                "disabled".into(),
+                if msg.get_bool(STD_DISABLED).unwrap_or(false) {
+                    "yes"
+                } else {
+                    "no"
+                }
+                .into(),
+            );
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                row.insert("comment".into(), c);
+            }
+            match g.add_generic_entry("ip/dhcp-relay", row) {
+                Ok(id) => {
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, stable_obj_id(&id));
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
+            let vrfs = g.backend().list_vrfs();
+            let rows = g.backend().list_generic("ip/dhcp-relay");
+            for id in &ids {
+                let Some(ex) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == *id).unwrap_or(false))
+                else {
+                    continue;
+                };
+                let Some(rid) = ex.get(".id").cloned() else {
+                    continue;
+                };
+                let mut patch = std::collections::BTreeMap::new();
+                if let Some(n) = msg.get_text(0x02).or_else(|| msg.get_text(STD_NAME))
+                    && !n.trim().is_empty()
+                {
+                    patch.insert("name".into(), n);
+                }
+                if let Some(if_id) = msg.get_u32(0x01)
+                    && let Some(iface) = ifaces.get(if_id.saturating_sub(1) as usize)
+                {
+                    patch.insert("interface".into(), iface.name.clone());
+                }
+                if let Some(vrf_id) = msg.get_u32(0x08) {
+                    patch.insert("dhcp-server-vrf".into(), vrf_id_to_name(vrf_id, &vrfs));
+                }
+                if let Some(srvs) = extract_servers(msg) {
+                    patch.insert("dhcp-server".into(), srvs);
+                }
+                if let Some(d) = msg.get_u32(0x05) {
+                    patch.insert(
+                        "delay-threshold".into(),
+                        if d == 0 { String::new() } else { format!("{d}s") },
+                    );
+                }
+                if let Some(la) = msg.get_u32(0x04) {
+                    patch.insert(
+                        "local-address".into(),
+                        if la == 0 {
+                            String::new()
+                        } else {
+                            le_u32_to_ipv4(la).to_string()
+                        },
+                    );
+                }
+                if let Some(b) = msg.get_bool(0x09) {
+                    patch.insert(
+                        "local-address-as-src-ip".into(),
+                        if b { "yes" } else { "no" }.into(),
+                    );
+                }
+                if let Some(b) = msg.get_bool(0x06) {
+                    patch.insert("add-relay-info".into(), if b { "yes" } else { "no" }.into());
+                }
+                if let Some(s) = msg.get_text(0x07) {
+                    patch.insert("relay-info-remote-id".into(), s);
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    patch.insert("disabled".into(), if dis { "yes" } else { "no" }.into());
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    patch.insert("comment".into(), c);
+                }
+                if !patch.is_empty() {
+                    let _ = g.set_generic_entry("ip/dhcp-relay", &rid, patch);
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/dhcp-relay");
+            for id in ids {
+                if let Some(rid) = rows
+                    .iter()
+                    .filter_map(|r| r.get(".id"))
+                    .find(|rid| stable_obj_id(rid) == id)
+                {
+                    let _ = g.remove_generic_entry("ip/dhcp-relay", rid);
+                }
+            }
+            base_reply(msg)
+        }
+        1 => {
+            // Reset Counters
+            if std::path::Path::new("/run").is_dir() {
+                let _ = std::fs::write("/run/openros-dhcp-relay-reset", "1\n");
+                let _ = std::fs::write("/run/openros-dhcp-relay-counters.tsv", "");
+            }
+            base_reply(msg)
+        }
+        STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
+        _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp relay command"),
+    }
+}
+
 // ---- DNS Settings ([14, 2] RouterOS 7 / [14, 1] legacy) & DNS Static ([14, 3]) ----
 
 pub(crate) fn handle_dns_settings<B: SystemBackend>(

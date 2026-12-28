@@ -727,6 +727,9 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             cmds.push((2, false)); // Check Status
             cmds.push((3, true)); // Make Static
         }
+        if to == [23, 4] {
+            cmds.push((1, true)); // DHCP Relay Reset Counters
+        }
         if to == [20, 9] {
             cmds.push((STD_MOVE, true)); // Simple Queues reorder
             cmds.push((1, true)); // Reset All Counters
@@ -1261,6 +1264,7 @@ fn dispatch_message<B: SystemBackend>(
         ([23, 0], _) => vec![windows::handle_dhcp_servers(session, msg, cmd, engine)],
         ([23, 1], _) => vec![windows::handle_dhcp_leases(session, msg, cmd, engine)],
         ([23, 2], _) => vec![windows::handle_dhcp_networks(session, msg, cmd, engine)],
+        ([23, 4], _) => vec![windows::handle_dhcp_relays(session, msg, cmd, engine)],
         ([23, 5], _) => vec![windows::handle_dhcp_config(session, msg, cmd, engine)],
         ([23, 6], _) => vec![windows::handle_dhcp_options(session, msg, cmd, engine)],
         ([23, 9], _) => vec![windows::handle_dhcp_option_sets(session, msg, cmd, engine)],
@@ -6576,5 +6580,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn winbox_dhcp_relay_full_crud_and_counters() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Add DHCP Relay ([23, 4]) with two upstream DHCP servers, Option 82, delay threshold & local-address
+        let mut add = M2Message::new();
+        add.add_u32_array(SYS_TO, vec![23, 4]);
+        add.add_u32(SYS_CMD, STD_ADD);
+        add.add_string(0x02, "relay1");
+        add.add_u32(0x01, 1); // ether1
+        add.add_u32(0x08, 1); // VRF main
+        add.add_u32_array(
+            0x03,
+            vec![
+                ipv4_to_le_u32(Ipv4Addr::new(10, 10, 0, 2)),
+                ipv4_to_le_u32(Ipv4Addr::new(10, 10, 0, 3)),
+            ],
+        );
+        add.add_u32(0x05, 3); // delay-threshold 3s
+        add.add_u32(0x04, ipv4_to_le_u32(Ipv4Addr::new(192, 168, 50, 1)));
+        add.add_bool(0x09, true);
+        add.add_bool(0x06, true);
+        add.add_string(0x07, "core-sw-1");
+        let add_rep = dispatch_message(&mut session, &add, &engine);
+        assert!(add_rep[0].get_u32(SYS_ERRNO).is_none());
+        let id = add_rep[0].get_u32(STD_ID).unwrap();
+
+        // 2. LIST returns encoded relay with valid flags & servers
+        let mut list = M2Message::new();
+        list.add_u32_array(SYS_TO, vec![23, 4]);
+        list.add_u32(SYS_CMD, STD_LIST);
+        let objs = dispatch_message(&mut session, &list, &engine)[0]
+            .get_msg_array(STD_OBJECTS)
+            .unwrap()
+            .to_vec();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].get_text(0x02).as_deref(), Some("relay1"));
+        assert_eq!(objs[0].get_u32_array(0x03).unwrap().len(), 2);
+        assert_eq!(objs[0].get_bool(0x06), Some(true));
+        assert_eq!(objs[0].get_text(0x07).as_deref(), Some("core-sw-1"));
+        assert_eq!(objs[0].get_bool(crate::m2::STD_INVALID), Some(false));
+
+        // 3. SET disable + Reset Counters (cmd=1) + REMOVE
+        let mut set = M2Message::new();
+        set.add_u32_array(SYS_TO, vec![23, 4]);
+        set.add_u32(SYS_CMD, STD_SET);
+        set.add_u32(STD_ID, id);
+        set.add_bool(STD_DISABLED, true);
+        assert!(dispatch_message(&mut session, &set, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        let mut rst = M2Message::new();
+        rst.add_u32_array(SYS_TO, vec![23, 4]);
+        rst.add_u32(SYS_CMD, 1);
+        assert!(dispatch_message(&mut session, &rst, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        let mut rem = M2Message::new();
+        rem.add_u32_array(SYS_TO, vec![23, 4]);
+        rem.add_u32(SYS_CMD, STD_REMOVE);
+        rem.add_u32(STD_ID, id);
+        assert!(dispatch_message(&mut session, &rem, &engine)[0].get_u32(SYS_ERRNO).is_none());
+        let after = dispatch_message(&mut session, &list, &engine)[0]
+            .get_msg_array(STD_OBJECTS)
+            .unwrap()
+            .to_vec();
+        assert!(after.is_empty());
     }
 }

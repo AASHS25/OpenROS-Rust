@@ -21,7 +21,8 @@ use std::time::Duration;
 use openros_auth::AuthStore;
 use openros_cli::CliSession;
 use openros_daemons::dhcp_server::{
-    DhcpServerConfig, DhcpServerState, parse_lease_time_secs, parse_mac, prefix_to_mask,
+    DhcpRelayConfig, DhcpServerConfig, DhcpServerState, parse_lease_time_secs, parse_mac,
+    prefix_to_mask,
 };
 use openros_daemons::dhcpv6::{Dhcpv6Pool, Dhcpv6ServerState};
 use openros_daemons::dns_proxy::DnsResolver;
@@ -86,6 +87,98 @@ struct SharedRuntime {
     snmp_state: Arc<Mutex<openros_daemons::snmp::SnmpState>>,
     traffic_flow_config: Arc<Mutex<openros_daemons::traffic_flow::TrafficFlowConfig>>,
     ntp_server_enabled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn build_dhcp_relay_configs(snap: &openros_sys::StateSnapshot) -> Vec<DhcpRelayConfig> {
+    let Some(rows) = snap.generic_tables.get("ip/dhcp-relay") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for r in rows {
+        if r.get("disabled").map(String::as_str) == Some("yes") {
+            continue;
+        }
+        let name = r.get("name").cloned().unwrap_or_else(|| "relay1".into());
+        let interface = r.get("interface").cloned().unwrap_or_default();
+        let dhcp_servers: Vec<Ipv4Addr> = r
+            .get("dhcp-server")
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|p| p.trim().parse::<Ipv4Addr>().ok())
+                    .filter(|ip| !ip.is_unspecified())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if interface.is_empty() || dhcp_servers.is_empty() {
+            continue;
+        }
+        // Resolve local-address from explicit setting or primary IPv4 address on the relay interface
+        let mut local_address = r
+            .get("local-address")
+            .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+            .filter(|ip| !ip.is_unspecified())
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        if local_address.is_unspecified() {
+            for a in &snap.addresses {
+                if !a.disabled
+                    && a.interface == interface
+                    && let Some((IpAddr::V4(ip), _)) = openros_model::Value::parse_cidr(&a.address)
+                {
+                    local_address = ip;
+                    break;
+                }
+            }
+        }
+        let remote_id = r
+            .get("relay-info-remote-id")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                snap.interfaces
+                    .iter()
+                    .find(|i| i.name == interface)
+                    .map(|i| i.mac.clone())
+                    .unwrap_or_default()
+            });
+        let delay_threshold_secs = r
+            .get("delay-threshold")
+            .map(|s| parse_lease_time_secs_allow_zero(s))
+            .unwrap_or(0);
+        out.push(DhcpRelayConfig {
+            name,
+            interface,
+            dhcp_servers,
+            local_address,
+            local_address_as_src: r.get("local-address-as-src-ip").map(String::as_str)
+                == Some("yes"),
+            delay_threshold_secs,
+            add_relay_info: r.get("add-relay-info").map(String::as_str) == Some("yes"),
+            relay_info_remote_id: remote_id,
+            vrf: r
+                .get("dhcp-server-vrf")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "main".into()),
+        });
+    }
+    out
+}
+
+fn parse_lease_time_secs_allow_zero(raw: &str) -> u16 {
+    let s = raw.trim();
+    if s.is_empty() || s == "none" || s == "0" || s == "0s" || s == "00:00:00" {
+        return 0;
+    }
+    if let Ok(n) = s.parse::<u16>() {
+        return n;
+    }
+    if let Some(sec) = s.strip_suffix('s').and_then(|v| v.parse::<u16>().ok()) {
+        return sec;
+    }
+    if let Some(m) = s.strip_suffix('m').and_then(|v| v.parse::<u16>().ok()) {
+        return m.saturating_mul(60);
+    }
+    parse_lease_time_secs(s).min(u32::from(u16::MAX)) as u16
 }
 
 fn build_dhcp_configs(snap: &openros_sys::StateSnapshot) -> Vec<DhcpServerConfig> {
@@ -564,11 +657,20 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         }
     }
 
-    // 4. Sync live native DHCPv4 server
+    // 4. Sync live native DHCPv4 server & DHCPv4 relay
     {
         let configs = build_dhcp_configs(&snap);
+        let relays = build_dhcp_relay_configs(&snap);
         let mut dhcp = rt.dhcp_state.lock().expect("dhcp mutex poisoned");
         dhcp.reconfigure(configs);
+        dhcp.reconfigure_relays(relays);
+        if Path::new("/run/openros-dhcp-relay-reset").exists() {
+            let _ = std::fs::remove_file("/run/openros-dhcp-relay-reset");
+            dhcp.reset_relay_counters(None);
+        }
+        if Path::new("/run").is_dir() {
+            dhcp.write_relay_counters_tsv(Path::new("/run/openros-dhcp-relay-counters.tsv"));
+        }
     }
 
     // 5. Sync live native DHCPv6 server (RFC 8415, UDP 547)

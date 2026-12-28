@@ -1068,6 +1068,14 @@ pub fn handle_http_request<B: SystemBackend>(
         };
     }
 
+    if menu_path == "ip/dhcp-relay/reset-counters" && req.method == "POST" {
+        if std::path::Path::new("/run").is_dir() {
+            let _ = std::fs::write("/run/openros-dhcp-relay-reset", "1\n");
+            let _ = std::fs::write("/run/openros-dhcp-relay-counters.tsv", "");
+        }
+        return HttpResponse::json(200, "OK", &json!({"ok": true}));
+    }
+
     // IP -> Hotspot live hosts, Reset HTML, & 1-step WebFig Hotspot Setup
     if menu_path == "ip/hotspot/hosts" && req.method == "GET" {
         let snap = engine.lock().expect("engine mutex poisoned").backend().snapshot();
@@ -1442,6 +1450,17 @@ fn handle_generic_rest<B: SystemBackend>(
                     guard.files_dir() == std::path::Path::new("/rw/files"),
                 )
             };
+            if rest_table == "ip/dhcp-relay" {
+                let live_cnt = openros_daemons::dhcp_server::read_relay_counters_tsv(
+                    std::path::Path::new("/run/openros-dhcp-relay-counters.tsv"),
+                );
+                for r in &mut rows {
+                    let name = r.get("name").cloned().unwrap_or_default();
+                    let (reqs, reps) = live_cnt.get(&name).copied().unwrap_or((0, 0));
+                    r.insert("requests".into(), reqs.to_string());
+                    r.insert("responses".into(), reps.to_string());
+                }
+            }
             if rest_table == "container/list" && live {
                 let crun_states = openros_engine::container::live_crun_states();
                 for r in &mut rows {

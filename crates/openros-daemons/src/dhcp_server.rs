@@ -34,7 +34,27 @@ const OPT_REQUESTED_IP: u8 = 50;
 const OPT_LEASE_TIME: u8 = 51;
 const OPT_MSG_TYPE: u8 = 53;
 const OPT_SERVER_ID: u8 = 54;
+const OPT_RELAY_INFO: u8 = 82;
 const OPT_END: u8 = 255;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DhcpRelayConfig {
+    pub name: String,
+    pub interface: String,
+    pub dhcp_servers: Vec<Ipv4Addr>,
+    pub local_address: Ipv4Addr,
+    pub local_address_as_src: bool,
+    pub delay_threshold_secs: u16,
+    pub add_relay_info: bool,
+    pub relay_info_remote_id: String,
+    pub vrf: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DhcpRelayCounters {
+    pub requests: u64,
+    pub responses: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DhcpServerConfig {
@@ -63,6 +83,8 @@ pub struct ActiveLease {
 pub struct DhcpServerState {
     pub configs: Vec<DhcpServerConfig>,
     pub leases: BTreeMap<[u8; 6], ActiveLease>,
+    pub relays: Vec<DhcpRelayConfig>,
+    pub relay_counters: BTreeMap<String, DhcpRelayCounters>,
 }
 
 /// Parse RouterOS duration strings like `"10m"`, `"1h"`, `"1d"`, `"00:10:00"`, or seconds `"600"`.
@@ -280,6 +302,152 @@ impl DhcpServerState {
         self.configs = configs;
     }
 
+    pub fn reconfigure_relays(&mut self, relays: Vec<DhcpRelayConfig>) {
+        let names: std::collections::BTreeSet<String> =
+            relays.iter().map(|r| r.name.clone()).collect();
+        self.relay_counters.retain(|k, _| names.contains(k));
+        for r in &relays {
+            self.relay_counters.entry(r.name.clone()).or_default();
+        }
+        self.relays = relays;
+    }
+
+    pub fn reset_relay_counters(&mut self, name: Option<&str>) {
+        if let Some(target) = name {
+            if let Some(c) = self.relay_counters.get_mut(target) {
+                c.requests = 0;
+                c.responses = 0;
+            }
+        } else {
+            for c in self.relay_counters.values_mut() {
+                c.requests = 0;
+                c.responses = 0;
+            }
+        }
+    }
+
+    /// Persist live DHCP Relay counters (`name\trequests\tresponses`) for WinBox & WebFig.
+    pub fn write_relay_counters_tsv(&self, path: &std::path::Path) {
+        let mut out = String::new();
+        for (name, c) in &self.relay_counters {
+            out.push_str(&format!("{name}\t{}\t{}\n", c.requests, c.responses));
+        }
+        let _ = std::fs::write(path, out);
+    }
+
+    /// Process a DHCPv4 packet for RFC 2131 / RFC 3046 (Option 82) Relay forwarding.
+    /// Returns a list of `(destination_addr, optional_source_ip, packet_bytes)` to transmit.
+    pub fn handle_relay_packet(
+        &mut self,
+        raw: &[u8],
+        peer: SocketAddr,
+    ) -> Vec<(SocketAddr, Option<Ipv4Addr>, Vec<u8>)> {
+        if self.relays.is_empty() || raw.len() < 240 || raw[236..240] != MAGIC_COOKIE {
+            return Vec::new();
+        }
+        let op = raw[0];
+        let mut out_pkts = Vec::new();
+
+        if op == 1 {
+            // BOOTREQUEST (Client -> Upstream DHCP Server)
+            let hops = raw[3];
+            if hops >= 16 {
+                return Vec::new();
+            }
+            let secs = u16::from_be_bytes([raw[8], raw[9]]);
+            let giaddr = Ipv4Addr::new(raw[24], raw[25], raw[26], raw[27]);
+
+            // Match relay by existing giaddr if non-zero, otherwise by peer IP subnet or first active relay
+            let matching_idx: Vec<usize> = if !giaddr.is_unspecified() {
+                self.relays
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.local_address == giaddr)
+                    .map(|(i, _)| i)
+                    .collect()
+            } else if let SocketAddr::V4(v4) = peer
+                && !v4.ip().is_unspecified()
+            {
+                let by_ip: Vec<usize> = self
+                    .relays
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        let a = r.local_address.octets();
+                        let b = v4.ip().octets();
+                        a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if by_ip.is_empty() {
+                    (0..self.relays.len()).collect()
+                } else {
+                    by_ip
+                }
+            } else {
+                (0..self.relays.len()).collect()
+            };
+
+            for idx in matching_idx {
+                let relay = self.relays[idx].clone();
+                if relay.dhcp_servers.is_empty() || secs < relay.delay_threshold_secs {
+                    continue;
+                }
+                let mut fwd = raw.to_vec();
+                fwd[3] = hops.saturating_add(1);
+                if giaddr.is_unspecified() && !relay.local_address.is_unspecified() {
+                    fwd[24..28].copy_from_slice(&relay.local_address.octets());
+                }
+                if relay.add_relay_info {
+                    inject_option_82(
+                        &mut fwd,
+                        relay.interface.as_bytes(),
+                        relay.relay_info_remote_id.as_bytes(),
+                    );
+                }
+                let src_ip = if relay.local_address_as_src && !relay.local_address.is_unspecified()
+                {
+                    Some(relay.local_address)
+                } else {
+                    None
+                };
+                self.relay_counters
+                    .entry(relay.name.clone())
+                    .or_default()
+                    .requests += 1;
+                for srv in &relay.dhcp_servers {
+                    out_pkts.push((SocketAddr::V4(SocketAddrV4::new(*srv, 67)), src_ip, fwd.clone()));
+                }
+            }
+        } else if op == 2 {
+            // BOOTREPLY (Upstream DHCP Server -> Client)
+            let giaddr = Ipv4Addr::new(raw[24], raw[25], raw[26], raw[27]);
+            let relay = self
+                .relays
+                .iter()
+                .find(|r| !giaddr.is_unspecified() && r.local_address == giaddr)
+                .or_else(|| (self.relays.len() == 1).then(|| &self.relays[0]))
+                .cloned();
+            if let Some(r) = relay {
+                let cleaned = strip_option_82(raw);
+                self.relay_counters
+                    .entry(r.name.clone())
+                    .or_default()
+                    .responses += 1;
+                let flags = u16::from_be_bytes([cleaned[10], cleaned[11]]);
+                let ciaddr = Ipv4Addr::new(cleaned[12], cleaned[13], cleaned[14], cleaned[15]);
+                let dst = if (flags & 0x8000) == 0 && !ciaddr.is_unspecified() {
+                    SocketAddr::V4(SocketAddrV4::new(ciaddr, 68))
+                } else {
+                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, 68))
+                };
+                out_pkts.push((dst, None, cleaned));
+            }
+        }
+
+        out_pkts
+    }
+
     pub fn active_leases(&self, now: Instant) -> Vec<ActiveLease> {
         self.leases
             .values()
@@ -457,6 +625,114 @@ pub async fn serve_udp(
     serve_udp_on_socket(sock, state, max_packets).await
 }
 
+/// Inject RFC 3046 Option 82 (Relay Agent Information: Sub-option 1 Circuit-ID, Sub-option 2 Remote-ID)
+/// immediately before `OPT_END (255)` if Option 82 is not already present.
+pub fn inject_option_82(pkt: &mut Vec<u8>, circuit_id: &[u8], remote_id: &[u8]) {
+    if pkt.len() < 240 || pkt[236..240] != MAGIC_COOKIE {
+        return;
+    }
+    // Locate OPT_END and ensure Option 82 is not duplicated
+    let mut pos = 240usize;
+    let mut end_pos = pkt.len();
+    while pos < pkt.len() {
+        let code = pkt[pos];
+        if code == 0 {
+            pos += 1;
+            continue;
+        }
+        if code == OPT_END {
+            end_pos = pos;
+            break;
+        }
+        if pos + 1 >= pkt.len() {
+            break;
+        }
+        let len = pkt[pos + 1] as usize;
+        if code == OPT_RELAY_INFO {
+            return; // Already carries Option 82 from downstream relay
+        }
+        pos += 2 + len;
+    }
+    let mut subopts = Vec::new();
+    if !circuit_id.is_empty() {
+        let n = circuit_id.len().min(120);
+        subopts.push(1u8); // Agent Circuit ID
+        subopts.push(n as u8);
+        subopts.extend_from_slice(&circuit_id[..n]);
+    }
+    if !remote_id.is_empty() {
+        let n = remote_id.len().min(120);
+        subopts.push(2u8); // Agent Remote ID
+        subopts.push(n as u8);
+        subopts.extend_from_slice(&remote_id[..n]);
+    }
+    if subopts.is_empty() || subopts.len() > 255 {
+        return;
+    }
+    pkt.truncate(end_pos);
+    pkt.push(OPT_RELAY_INFO);
+    pkt.push(subopts.len() as u8);
+    pkt.extend_from_slice(&subopts);
+    pkt.push(OPT_END);
+    if pkt.len() < 300 {
+        pkt.resize(300, 0);
+    }
+}
+
+/// Strip RFC 3046 Option 82 (Relay Agent Information) from a `BOOTREPLY` before delivering to client.
+pub fn strip_option_82(raw: &[u8]) -> Vec<u8> {
+    if raw.len() < 240 || raw[236..240] != MAGIC_COOKIE {
+        return raw.to_vec();
+    }
+    let mut out = raw[..240].to_vec();
+    let mut pos = 240usize;
+    while pos < raw.len() {
+        let code = raw[pos];
+        if code == 0 {
+            out.push(0);
+            pos += 1;
+            continue;
+        }
+        if code == OPT_END {
+            out.push(OPT_END);
+            break;
+        }
+        if pos + 1 >= raw.len() {
+            break;
+        }
+        let len = raw[pos + 1] as usize;
+        let next = (pos + 2 + len).min(raw.len());
+        if code != OPT_RELAY_INFO {
+            out.extend_from_slice(&raw[pos..next]);
+        }
+        pos = next;
+    }
+    if out.last().copied() != Some(OPT_END) {
+        out.push(OPT_END);
+    }
+    if out.len() < 300 {
+        out.resize(300, 0);
+    }
+    out
+}
+
+/// Read live DHCP Relay counters (`name -> (requests, responses)`) from `/run/openros-dhcp-relay-counters.tsv`.
+pub fn read_relay_counters_tsv(path: &std::path::Path) -> BTreeMap<String, (u64, u64)> {
+    let mut out = BTreeMap::new();
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    for line in txt.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 3
+            && let (Ok(req), Ok(rep)) = (cols[1].parse::<u64>(), cols[2].parse::<u64>())
+        {
+            out.insert(cols[0].to_string(), (req, rep));
+        }
+    }
+    out
+}
+
 pub async fn serve_udp_on_socket(
     sock: UdpSocket,
     state: Arc<Mutex<DhcpServerState>>,
@@ -467,14 +743,31 @@ pub async fn serve_udp_on_socket(
     loop {
         let (n, peer) = sock.recv_from(&mut buf).await?;
         let pkt = &buf[..n];
-        let reply = {
+        let (reply, relay_pkts) = {
             let mut guard = state.lock().expect("dhcp server mutex poisoned");
+            if std::path::Path::new("/run/openros-dhcp-relay-reset").exists() {
+                let _ = std::fs::remove_file("/run/openros-dhcp-relay-reset");
+                guard.reset_relay_counters(None);
+            }
             let now = Instant::now();
-            let rep = guard.handle_packet(pkt, now);
+            let is_bootreply = pkt.first().copied() == Some(2);
+            let rep = if is_bootreply {
+                None
+            } else {
+                guard.handle_packet(pkt, now)
+            };
+            let rel = if rep.is_none() {
+                guard.handle_relay_packet(pkt, peer)
+            } else {
+                Vec::new()
+            };
             if std::path::Path::new("/run").is_dir() {
                 guard.write_leases_tsv(std::path::Path::new("/run/openros-dhcp-leases.tsv"), now);
+                guard.write_relay_counters_tsv(std::path::Path::new(
+                    "/run/openros-dhcp-relay-counters.tsv",
+                ));
             }
-            rep
+            (rep, rel)
         };
         if let Some(resp) = reply {
             // For real DHCP clients with 0.0.0.0 source, broadcast to 255.255.255.255:68.
@@ -486,6 +779,27 @@ pub async fn serve_udp_on_socket(
                 other => other,
             };
             let _ = sock.send_to(&resp, target).await;
+            handled += 1;
+            if let Some(limit) = max_packets
+                && handled >= limit
+            {
+                break;
+            }
+        } else if !relay_pkts.is_empty() {
+            for (dst, src_ip, payload) in relay_pkts {
+                let mut sent = false;
+                if let Some(sip) = src_ip
+                    && let Ok(src_sock) = UdpSocket::bind(SocketAddrV4::new(sip, 0)).await
+                {
+                    let _ = src_sock.set_broadcast(true);
+                    if src_sock.send_to(&payload, dst).await.is_ok() {
+                        sent = true;
+                    }
+                }
+                if !sent {
+                    let _ = sock.send_to(&payload, dst).await;
+                }
+            }
             handled += 1;
             if let Some(limit) = max_packets
                 && handled >= limit
@@ -631,5 +945,55 @@ mod tests {
             assert_eq!(mtype, DHCPOFFER);
             assert_eq!(ip, Ipv4Addr::new(10, 0, 0, 50));
         });
+    }
+
+    #[test]
+    fn dhcp_relay_forwards_request_with_opt82_and_strips_on_reply() {
+        let mut st = DhcpServerState::default();
+        st.reconfigure_relays(vec![DhcpRelayConfig {
+            name: "relay1".into(),
+            interface: "ether2".into(),
+            dhcp_servers: vec![Ipv4Addr::new(10, 10, 0, 2), Ipv4Addr::new(10, 10, 0, 3)],
+            local_address: Ipv4Addr::new(192, 168, 50, 1),
+            local_address_as_src: true,
+            delay_threshold_secs: 2,
+            add_relay_info: true,
+            relay_info_remote_id: "router-core-1".into(),
+            vrf: "main".into(),
+        }]);
+
+        let mut discover = make_client_packet(DHCPDISCOVER, [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01], None);
+        let peer: SocketAddr = "0.0.0.0:68".parse().unwrap();
+
+        // 1. secs=0 < delay_threshold_secs=2 -> suppressed
+        assert!(st.handle_relay_packet(&discover, peer).is_empty());
+
+        // 2. secs=3 >= delay_threshold_secs=2 -> forwarded to both upstream DHCP servers with giaddr, hops=1, Option 82
+        discover[8..10].copy_from_slice(&3u16.to_be_bytes());
+        let fwds = st.handle_relay_packet(&discover, peer);
+        assert_eq!(fwds.len(), 2);
+        assert_eq!(fwds[0].0, "10.10.0.2:67".parse::<SocketAddr>().unwrap());
+        assert_eq!(fwds[0].1, Some(Ipv4Addr::new(192, 168, 50, 1)));
+        assert_eq!(fwds[1].0, "10.10.0.3:67".parse::<SocketAddr>().unwrap());
+        let fwd_pkt = &fwds[0].2;
+        assert_eq!(fwd_pkt[3], 1); // hops incremented
+        assert_eq!(&fwd_pkt[24..28], &[192, 168, 50, 1]); // giaddr set
+        assert!(fwd_pkt[240..].windows(6).any(|w| w == b"ether2")); // Option 82 Circuit-ID
+        assert!(fwd_pkt[240..].windows(13).any(|w| w == b"router-core-1")); // Option 82 Remote-ID
+        assert_eq!(st.relay_counters["relay1"].requests, 1);
+
+        // 3. Upstream DHCP server sends BOOTREPLY with giaddr=192.168.50.1 and echoed Option 82 -> stripped & broadcast to :68
+        let mut reply = fwd_pkt.clone();
+        reply[0] = 2; // BOOTREPLY
+        let reps = st.handle_relay_packet(&reply, "10.10.0.2:67".parse().unwrap());
+        assert_eq!(reps.len(), 1);
+        assert_eq!(reps[0].0, "255.255.255.255:68".parse::<SocketAddr>().unwrap());
+        assert!(!reps[0].2[240..].windows(13).any(|w| w == b"router-core-1"));
+        assert_eq!(st.relay_counters["relay1"].responses, 1);
+
+        // 4. Reset counters zeroes both
+        st.reset_relay_counters(Some("relay1"));
+        assert_eq!(st.relay_counters["relay1"].requests, 0);
+        assert_eq!(st.relay_counters["relay1"].responses, 0);
     }
 }

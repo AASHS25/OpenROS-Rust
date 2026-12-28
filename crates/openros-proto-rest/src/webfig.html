@@ -407,6 +407,7 @@ const NAV = [
     { id:'ip/addresses', label:'Addresses' },
     { id:'ip/arp', label:'ARP' },
     { id:'ip/dhcp-client', label:'DHCP Client' },
+    { id:'ip/dhcp-relay', label:'DHCP Relay' },
     { id:'ip/dhcp-server', label:'DHCP Server' },
     { id:'ip/dns', label:'DNS' },
     { id:'ip/firewall', label:'Firewall' },
@@ -624,6 +625,17 @@ const VIEWS = {
     ], fields:[
       {k:'interface',l:'Interface',req:true,def:'ether1'},{k:'add-default-route',l:'Add Default Route',type:'select',opts:['yes','no']},{k:'use-peer-dns',l:'Use Peer DNS',type:'select',opts:['yes','no']},{k:'comment',l:'Comment'}
     ]}]
+  },
+
+  'ip/dhcp-relay': {
+    title:'DHCP Relay', icon:'ip',
+    tabs:[{ id:'list', label:'DHCP Relay', endpoint:'/rest/generic/ip/dhcp-relay', cols:[
+      {k:'name',l:'Name'},{k:'interface',l:'Interface'},{k:'dhcp-server',l:'DHCP Server'},{k:'local-address',l:'Local Address'},{k:'add-relay-info',l:'Option 82'},{k:'requests',l:'Requests'},{k:'responses',l:'Responses'},{k:'disabled',l:'Disabled'},{k:'comment',l:'Comment'}
+    ], fields:[
+      {k:'name',l:'Name',req:true,def:'relay1'},{k:'interface',l:'Interface',req:true,def:'ether1'},{k:'dhcp-server',l:'DHCP Server IP(s)',req:true,placeholder:'10.10.0.2'},{k:'dhcp-server-vrf',l:'DHCP Server VRF',def:'main'},{k:'local-address',l:'Local Address (optional)',placeholder:'192.168.88.1'},{k:'local-address-as-src-ip',l:'Local Address as Source IP',type:'select',opts:['no','yes']},{k:'delay-threshold',l:'Delay Threshold (e.g. 2s)'},{k:'add-relay-info',l:'Add Relay Info (Option 82)',type:'select',opts:['no','yes']},{k:'relay-info-remote-id',l:'Relay Info Remote ID'},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+    ]}],
+    actions:[{ label:'Reset Counters', fn:async ()=>{ await api('POST','/rest/ip/dhcp-relay/reset-counters',{}); toast('DHCP Relay counters reset'); refreshCurrent(); } }],
+    configs:[{label:'DHCP Server',fn:()=>navigate('ip/dhcp-server')},{label:'IP Addresses',fn:()=>navigate('ip/addresses')}]
   },
 
   'ip/dhcp-server': {
