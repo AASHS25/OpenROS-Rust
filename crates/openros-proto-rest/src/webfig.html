@@ -426,10 +426,12 @@ const NAV = [
     { id:'ipv6/routes', label:'Routes' }
   ]},
   { id:'routing', label:'Routing', icon:'routing', children:[
-    { id:'routing/bgp', label:'BGP' },
-    { id:'routing/ospf', label:'OSPF' },
-    { id:'routing/mpls', label:'MPLS / LDP' },
-    { id:'routing/filters', label:'Filters' },
+    { id:'routing/overview', label:'Overview (BIRD 3 + FRR)' },
+    { id:'routing/bgp', label:'BGP (BIRD 3)' },
+    { id:'routing/mpls', label:'MPLS / LDP (FRR)' },
+    { id:'routing/ospf', label:'OSPF (FRR)' },
+    { id:'routing/filters', label:'Filters (BIRD 3)' },
+    { id:'routing/bfd-rpki', label:'BFD & RPKI' },
     { id:'routing/tables', label:'Tables' },
     { id:'routing/rules', label:'Rules' }
   ]},
@@ -840,33 +842,52 @@ const VIEWS = {
     ]}]
   },
 
-  'routing/bgp': {
-    title:'BGP', icon:'routing',
+  'routing/overview': {
+    title:'Routing Engine Overview (BIRD 3 + FRR)', icon:'routing',
     tabs:[
+      { id:'dash', label:'Overview', kind:'routing_overview' }
+    ],
+    actions:[
+      { label:'Reload BIRD 3 (BGP)', fn:()=>runBirdAction('configure') },
+      { label:'Soft Reload All BGP Peers', fn:()=>runBirdAction('reload') },
+      { label:'Reload FRR (MPLS / OSPF)', fn:()=>runFrrAction('reload') }
+    ]
+  },
+  'routing/bgp': {
+    title:'BGP (BIRD 3)', icon:'routing',
+    tabs:[
+      { id:'sessions', label:'Sessions (Live)', kind:'bird_sessions' },
+      { id:'conns', label:'Connections', endpoint:'/rest/generic/routing/bgp/connection', cols:[
+        {k:'name',l:'Name'},{k:'instance',l:'Instance'},{k:'local-as',l:'Local AS'},{k:'remote-address',l:'Remote Address'},{k:'remote-as',l:'Remote AS'},{k:'input-filter',l:'In Filter'},{k:'output-filter',l:'Out Filter'},{k:'use-bfd',l:'BFD'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'peer1'},{k:'instance',l:'Instance'},{k:'templates',l:'Template'},{k:'local-as',l:'Local AS',def:'65001'},{k:'local-address',l:'Local Address (optional)'},{k:'router-id',l:'Router ID',placeholder:'10.255.0.1'},{k:'remote-address',l:'Remote Address',req:true,placeholder:'198.51.100.1'},{k:'remote-as',l:'Remote AS',req:true,placeholder:'65002'},{k:'hold-time',l:'Hold Time (s)',def:'180'},{k:'input-filter',l:'Input Filter Chain'},{k:'output-filter',l:'Output Filter Chain'},{k:'use-bfd',l:'Use BFD',type:'select',opts:['no','yes']},{k:'multihop',l:'eBGP Multihop',type:'select',opts:['no','yes']},{k:'passive',l:'Passive Mode',type:'select',opts:['no','yes']},{k:'next-hop-self',l:'Next Hop Self',type:'select',opts:['no','yes']},{k:'route-reflector-client',l:'RR Client',type:'select',opts:['no','yes']},{k:'redistribute-static',l:'Redistribute Static',type:'select',opts:['no','yes']},{k:'redistribute-connected',l:'Redistribute Connected',type:'select',opts:['no','yes']},{k:'password',l:'TCP MD5 Password'},{k:'comment',l:'Comment'}
+      ]},
       { id:'instances', label:'Instances', endpoint:'/rest/generic/routing/bgp/instance', cols:[
         {k:'name',l:'Name'},{k:'as',l:'AS'},{k:'router-id',l:'Router ID'},{k:'cluster-id',l:'Cluster ID'},{k:'comment',l:'Comment'}
       ], fields:[
         {k:'name',l:'Name',req:true,def:'bgp-instance1'},{k:'as',l:'AS',req:true,def:'65001'},{k:'router-id',l:'Router ID',placeholder:'10.255.0.1'},{k:'cluster-id',l:'Cluster ID'},{k:'comment',l:'Comment'}
       ]},
       { id:'templates', label:'Templates', endpoint:'/rest/generic/routing/bgp/template', cols:[
-        {k:'name',l:'Name'},{k:'as',l:'AS'},{k:'hold-time',l:'Hold Time'},{k:'use-bfd',l:'Use BFD'}
+        {k:'name',l:'Name'},{k:'as',l:'AS'},{k:'hold-time',l:'Hold Time'},{k:'use-bfd',l:'Use BFD'},{k:'input-filter',l:'In Filter'},{k:'output-filter',l:'Out Filter'}
       ], fields:[
-        {k:'name',l:'Name',req:true,def:'template1'},{k:'as',l:'AS',def:'65001'},{k:'hold-time',l:'Hold Time',def:'180'},{k:'use-bfd',l:'Use BFD',type:'select',opts:['no','yes']},{k:'input-filter',l:'Input Filter'},{k:'output-filter',l:'Output Filter'}
-      ]},
-      { id:'conns', label:'Connections', endpoint:'/rest/generic/routing/bgp/connection', cols:[
-        {k:'name',l:'Name'},{k:'instance',l:'Instance'},{k:'local-as',l:'Local AS'},{k:'remote-address',l:'Remote Address'},{k:'remote-as',l:'Remote AS'},{k:'router-id',l:'Router ID'}
-      ], fields:[
-        {k:'name',l:'Name',req:true,def:'peer1'},{k:'instance',l:'Instance'},{k:'local-as',l:'Local AS',def:'65001'},{k:'router-id',l:'Router ID',placeholder:'10.255.0.1'},{k:'remote-address',l:'Remote Address',req:true},{k:'remote-as',l:'Remote AS',req:true},{k:'input-filter',l:'Input Filter'},{k:'output-filter',l:'Output Filter'}
+        {k:'name',l:'Name',req:true,def:'template1'},{k:'as',l:'AS',def:'65001'},{k:'hold-time',l:'Hold Time (s)',def:'180'},{k:'use-bfd',l:'Use BFD',type:'select',opts:['no','yes']},{k:'multihop',l:'Multihop',type:'select',opts:['no','yes']},{k:'input-filter',l:'Input Filter'},{k:'output-filter',l:'Output Filter'}
       ]},
       { id:'vpn', label:'VPN', endpoint:'/rest/generic/routing/bgp/vpn', cols:[
         {k:'route-distinguisher',l:'Route Distinguisher'},{k:'vrf-id',l:'VRF'},{k:'comment',l:'Comment'}
       ], fields:[
         {k:'route-distinguisher',l:'Route Distinguisher',req:true,placeholder:'65001:100'},{k:'comment',l:'Comment'}
-      ]}
+      ]},
+      { id:'bird_routes', label:'BIRD 3 Routes', kind:'bird_routes' },
+      { id:'bird_config', label:'BIRD 3 Config', kind:'bird_config' }
+    ],
+    actions:[
+      { label:'Apply & Reload BIRD 3', fn:()=>runBirdAction('configure') },
+      { label:'Soft Reload All BGP', fn:()=>runBirdAction('reload') },
+      { label:'Restart All BGP', danger:true, fn:()=>runBirdAction('restart') }
     ]
   },
   'routing/mpls': {
-    title:'MPLS / LDP', icon:'routing',
+    title:'MPLS / LDP (FRR)', icon:'routing',
     tabs:[
       { id:'ldp', label:'LDP Instance', endpoint:'/rest/generic/mpls/ldp', cols:[
         {k:'lsr-id',l:'LSR ID'},{k:'transport-addresses',l:'Transport Addresses'},{k:'hop-limit',l:'Hop Limit'},{k:'loop-detect',l:'Loop Detect'},{k:'comment',l:'Comment'}
@@ -882,20 +903,67 @@ const VIEWS = {
         {k:'interface',l:'Interface'},{k:'mpls-mtu',l:'MPLS MTU'},{k:'input',l:'Input'}
       ], fields:[
         {k:'interface',l:'Interface',req:true,def:'ether1'},{k:'mpls-mtu',l:'MPLS MTU',def:'1508'},{k:'input',l:'Input',type:'select',opts:['yes','no']}
-      ]}
+      ]},
+      { id:'ldp_neigh', label:'LDP Neighbors (Live)', kind:'frr_ldp_neighbors' },
+      { id:'mpls_fib', label:'Forwarding Table', kind:'frr_mpls_fib' },
+      { id:'accept_flt', label:'Accept Filters', endpoint:'/rest/generic/mpls/ldp/accept-filter', cols:[
+        {k:'prefix',l:'Prefix'},{k:'neighbor',l:'Neighbor'},{k:'accept',l:'Accept'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'prefix',l:'Prefix',req:true,def:'0.0.0.0/0'},{k:'neighbor',l:'Neighbor',def:'any'},{k:'accept',l:'Accept',type:'select',opts:['yes','no']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'adv_flt', label:'Advertise Filters', endpoint:'/rest/generic/mpls/ldp/advertise-filter', cols:[
+        {k:'prefix',l:'Prefix'},{k:'neighbor',l:'Neighbor'},{k:'advertise',l:'Advertise'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'prefix',l:'Prefix',req:true,def:'0.0.0.0/0'},{k:'neighbor',l:'Neighbor',def:'any'},{k:'advertise',l:'Advertise',type:'select',opts:['yes','no']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'frr_config', label:'FRR Daemons & Config', kind:'frr_config' }
+    ],
+    actions:[
+      { label:'Apply & Reload FRR', fn:()=>runFrrAction('reload') },
+      { label:'Clear LDP Neighbors', danger:true, fn:()=>runFrrAction('clear_ldp') }
     ]
   },
   'routing/ospf': {
-    title:'OSPF', icon:'routing',
+    title:'OSPF (FRR)', icon:'routing',
     tabs:[
       { id:'inst', label:'Instances', endpoint:'/rest/routing/ospf/instance', cols:[{k:'name',l:'Name'},{k:'router-id',l:'Router ID'},{k:'version',l:'Version'}], fields:[{k:'name',l:'Name',req:true,def:'default-v2'},{k:'router-id',l:'Router ID',req:true},{k:'version',l:'Version',def:'2'}]},
       { id:'areas', label:'Areas', endpoint:'/rest/routing/ospf/area', cols:[{k:'name',l:'Name'},{k:'area-id',l:'Area ID'},{k:'instance',l:'Instance'}], fields:[{k:'name',l:'Name',req:true,def:'backbone'},{k:'area-id',l:'Area ID',def:'0.0.0.0'},{k:'instance',l:'Instance',def:'default-v2'}]},
-      { id:'tpl', label:'Interface Templates', endpoint:'/rest/routing/ospf/interface-template', cols:[{k:'area',l:'Area'},{k:'interfaces',l:'Interfaces'},{k:'networks',l:'Networks'}], fields:[{k:'area',l:'Area',def:'backbone'},{k:'interfaces',l:'Interfaces',def:'ether1'},{k:'networks',l:'Networks'}]}
+      { id:'tpl', label:'Interface Templates', endpoint:'/rest/routing/ospf/interface-template', cols:[{k:'area',l:'Area'},{k:'interfaces',l:'Interfaces'},{k:'networks',l:'Networks'}], fields:[{k:'area',l:'Area',def:'backbone'},{k:'interfaces',l:'Interfaces',def:'ether1'},{k:'networks',l:'Networks'}]},
+      { id:'ospf_neigh', label:'OSPF Neighbors (Live)', kind:'frr_ospf_neighbors' }
+    ],
+    actions:[
+      { label:'Apply & Reload FRR', fn:()=>runFrrAction('reload') },
+      { label:'Clear OSPF Process', danger:true, fn:()=>runFrrAction('clear_ospf') }
     ]
   },
   'routing/filters': {
-    title:'Routing Filters', icon:'routing',
-    tabs:[{ id:'rules', label:'Rules', endpoint:'/rest/routing/filter/rule', cols:[{k:'chain',l:'Chain'},{k:'rule',l:'Rule'},{k:'comment',l:'Comment'}], fields:[{k:'chain',l:'Chain',req:true},{k:'rule',l:'Rule',req:true},{k:'comment',l:'Comment'}]}]
+    title:'Routing Filters (BIRD 3)', icon:'routing',
+    tabs:[{ id:'rules', label:'Filter Rules', endpoint:'/rest/generic/routing/filter/rule', cols:[
+      {k:'chain',l:'Chain'},{k:'prefix',l:'Prefix'},{k:'action',l:'Action'},{k:'local-pref',l:'Local Pref'},{k:'med',l:'MED'},{k:'as-path-prepend',l:'Prepend'},{k:'community',l:'Community'},{k:'rule',l:'Rule Text'},{k:'comment',l:'Comment'}
+    ], fields:[
+      {k:'chain',l:'Chain Name',req:true,placeholder:'isp-in'},{k:'prefix',l:'Prefix (CIDR)',req:true,def:'0.0.0.0/0'},{k:'action',l:'Action',type:'select',opts:['accept','reject']},{k:'local-pref',l:'BGP Local Pref',placeholder:'200'},{k:'med',l:'BGP MED',placeholder:'50'},{k:'as-path-prepend',l:'AS-Path Prepend (0-10)',placeholder:'0'},{k:'community',l:'BGP Community (AS:VAL)',placeholder:'65001:100'},{k:'rule',l:'RouterOS v7 Rule (optional)',placeholder:'if (dst in 10.0.0.0/8) { set bgp-local-pref 200; accept }'},{k:'comment',l:'Comment'}
+    ]}],
+    actions:[
+      { label:'Apply Filters to BIRD 3', fn:()=>runBirdAction('configure') }
+    ]
+  },
+  'routing/bfd-rpki': {
+    title:'BFD & RPKI (BIRD 3 + FRR)', icon:'routing',
+    tabs:[
+      { id:'bfd', label:'BFD Profiles', endpoint:'/rest/generic/routing/bfd/configuration', cols:[
+        {k:'interfaces',l:'Interfaces'},{k:'min-tx',l:'Min TX (ms)'},{k:'min-rx',l:'Min RX (ms)'},{k:'multiplier',l:'Multiplier'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'interfaces',l:'Interfaces (CSV)',req:true,def:'ether1'},{k:'min-tx',l:'Min TX (ms)',def:'300'},{k:'min-rx',l:'Min RX (ms)',def:'300'},{k:'multiplier',l:'Detect Multiplier',def:'3'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'rpki', label:'RPKI Caches (BIRD 3)', endpoint:'/rest/generic/routing/rpki', cols:[
+        {k:'address',l:'Cache Address'},{k:'port',l:'Port'},{k:'preference',l:'Preference'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'address',l:'RPKI Cache IP',req:true,placeholder:'10.0.0.53'},{k:'port',l:'RTR Port',def:'3323'},{k:'preference',l:'Preference',def:'1'},{k:'comment',l:'Comment'}
+      ]}
+    ],
+    actions:[
+      { label:'Apply to BIRD 3 & FRR', fn:()=>runBirdAction('configure') }
+    ]
   },
   'routing/tables': {
     title:'Routing Tables', icon:'routing',
@@ -1384,6 +1452,22 @@ async function refreshCurrent(){
       await renderQuickSetView();
     }else if(tab.kind === 'proxylb_raw'){
       await renderProxyLbRaw();
+    }else if(tab.kind === 'routing_overview'){
+      await renderRoutingOverview();
+    }else if(tab.kind === 'bird_sessions'){
+      await renderBirdSessions();
+    }else if(tab.kind === 'bird_routes'){
+      await renderBirdRoutes();
+    }else if(tab.kind === 'bird_config'){
+      await renderBirdConfig();
+    }else if(tab.kind === 'frr_ldp_neighbors'){
+      await renderFrrLdpNeighbors();
+    }else if(tab.kind === 'frr_mpls_fib'){
+      await renderFrrMplsFib();
+    }else if(tab.kind === 'frr_ospf_neighbors'){
+      await renderFrrOspfNeighbors();
+    }else if(tab.kind === 'frr_config'){
+      await renderFrrConfig();
     }else if(tab.kind === 'files'){
       await renderFilesView();
     }else if(tab.kind === 'tool_cmd'){
@@ -1796,6 +1880,293 @@ async function saveProxyLbRaw(){
     toast(r.message || 'Saved & reloaded HAProxy');
     renderProxyLbRaw();
   }catch(e){ toast(e.message, true); }
+}
+
+// ======================== Hybrid Routing (BIRD 3 BGP + FRR MPLS/OSPF) Views ========================
+async function runBirdAction(action, protocol){
+  try{
+    const payload = protocol ? {action, protocol} : {action};
+    const r = await api('POST','/rest/routing/bird/action', payload);
+    toast(r.message || `BIRD 3 '${action}' completed`);
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function runFrrAction(action){
+  try{
+    const r = await api('POST','/rest/routing/frr/action', {action});
+    toast(r.message || `FRR '${action}' completed`);
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function renderRoutingOverview(){
+  const pane = document.getElementById('content-pane');
+  const [bird, frr] = await Promise.all([
+    api('GET','/rest/routing/bird/status'),
+    api('GET','/rest/routing/frr/status')
+  ]);
+  const sess = bird.sessions || [];
+  const estCount = sess.filter(s => (s.bgp_state||'').toLowerCase()==='established' || (s.info||'').toLowerCase()==='established').length;
+  const totalIn = sess.reduce((a,s)=>a+(s.imported_routes||0),0);
+  const totalOut = sess.reduce((a,s)=>a+(s.exported_routes||0),0);
+  const daemons = frr.daemons || {};
+  const dBadges = Object.keys(daemons).map(d =>
+    `<span class="badge ${daemons[d]?'ok':''}" style="margin-right:6px">${esc(d)}: ${daemons[d]?'running':'stopped'}</span>`
+  ).join('');
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px">
+        <div class="card">
+          <h3>BIRD 3 — BGP, Filters &amp; RPKI Engine
+            <span class="badge ${bird.running?'ok':''}">${bird.running?'running':'stopped'}</span>
+          </h3>
+          <div style="font-size:12px;line-height:1.8;color:var(--text-muted);margin-bottom:10px">
+            <div><b>Version:</b> ${esc(bird.version || (bird.installed?'BIRD 3 (installed)':'not running'))}</div>
+            <div><b>Router ID:</b> <code>${esc(bird.router_id || '-')}</code></div>
+            <div><b>Last Reconfig:</b> ${esc(bird.last_reconfiguration || '-')}</div>
+            <div><b>BGP Sessions:</b> <b>${estCount}</b> / ${sess.length} Established &nbsp;|&nbsp; <b>Prefixes:</b> ${totalIn} in / ${totalOut} out</div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" onclick="navigate('routing/bgp','sessions')">Open BGP (BIRD 3)</button>
+            <button class="btn" onclick="navigate('routing/filters')">Filters</button>
+            <button class="btn" onclick="navigate('routing/bfd-rpki')">BFD &amp; RPKI</button>
+            <button class="btn" onclick="runBirdAction('configure')">Reload BIRD 3</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>FRR — MPLS LDP, OSPF &amp; BFD Engine
+            <span class="badge ${daemons.ldpd||daemons.zebra?'ok':''}">${daemons.zebra?'active':'stopped'}</span>
+          </h3>
+          <div style="font-size:12px;line-height:1.8;color:var(--text-muted);margin-bottom:10px">
+            <div style="margin-bottom:6px">${dBadges || '<span class="badge">daemons unknown</span>'}</div>
+            <div><b>MPLS LDP Neighbors:</b> <b>${(frr.ldp_neighbors||[]).length}</b></div>
+            <div><b>MPLS Forwarding Entries:</b> <b>${(frr.mpls_forwarding||[]).length}</b></div>
+            <div><b>OSPF Neighbors:</b> <b>${(frr.ospf_neighbors||[]).length}</b></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" onclick="navigate('routing/mpls','ldp')">Open MPLS / LDP</button>
+            <button class="btn" onclick="navigate('routing/ospf','inst')">Open OSPF</button>
+            <button class="btn" onclick="runFrrAction('reload')">Reload FRR</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Hybrid Routing Architecture</h3>
+        <p style="font-size:12px;color:var(--text-muted);margin:0;line-height:1.6">
+          OpenROS-Rust uses <b>BIRD 3 (Stable, multithreaded)</b> for BGP peering, full-table routing filters, and RPKI ROA validation,
+          paired with <b>FRR (<code>zebra</code>, <code>ldpd</code>, <code>ospfd</code>, <code>bfdd</code>)</b> for MPLS LDP label distribution and OSPF.
+          All configuration changes made in <b>WinBox 4</b>, <b>WebFig</b>, or <b>CLI</b> automatically synchronize to both engines and Linux Kernel FIB.
+        </p>
+      </div>
+    </div>`;
+}
+
+async function renderBirdSessions(){
+  const pane = document.getElementById('content-pane');
+  const bird = await api('GET','/rest/routing/bird/status');
+  const sess = bird.sessions || [];
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+        <div>
+          <b>BIRD 3 Engine:</b> <span class="badge ${bird.running?'ok':''}">${bird.running?'running':'stopped'}</span>
+          <span style="margin-left:8px;color:var(--text-muted);font-size:12px">${esc(bird.version||'')} &nbsp;|&nbsp; Router ID: <code>${esc(bird.router_id||'-')}</code></span>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="btn" onclick="renderBirdSessions()">Refresh</button>
+          <button class="btn primary" onclick="runBirdAction('configure')">Apply &amp; Configure</button>
+        </div>
+      </div>
+      <div class="card" style="padding:0;overflow:auto">
+        <table class="ros-table">
+          <thead><tr>
+            <th>Protocol</th><th>Name</th><th>State</th><th>Remote Address</th><th>Remote AS</th><th>Local AS</th><th>AFI</th><th>Routes (In/Out/Pref)</th><th>Filters (In / Out)</th><th>Since</th><th>Actions</th>
+          </tr></thead>
+          <tbody>
+            ${sess.map(s=>{
+              const st = s.bgp_state || s.info || s.state || 'unknown';
+              const ok = st.toLowerCase()==='established';
+              return `<tr>
+                <td><code>${esc(s.protocol)}</code></td>
+                <td>${esc(s.description||s.protocol)}</td>
+                <td><span class="badge ${ok?'ok':''}">${esc(st)}</span></td>
+                <td><code>${esc(s.neighbor_address||'-')}</code></td>
+                <td>${esc(s.neighbor_as||'')}</td>
+                <td>${esc(s.local_as||'')}</td>
+                <td>${esc(s.address_family||'ipv4')}</td>
+                <td><b>${s.imported_routes||0}</b> / ${s.exported_routes||0} / ${s.preferred_routes||0}</td>
+                <td style="font-size:11px"><code>${esc(s.input_filter||'-')}</code> / <code>${esc(s.output_filter||'-')}</code></td>
+                <td>${esc(s.since||'')}</td>
+                <td style="white-space:nowrap">
+                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="runBirdAction('reload','${esc(s.protocol)}')">Reload</button>
+                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="runBirdAction('restart','${esc(s.protocol)}')">Restart</button>
+                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="window._birdRouteProto='${esc(s.protocol)}';switchSubTab('bird_routes')">Routes</button>
+                </td>
+              </tr>`;
+            }).join('') || '<tr><td colspan="11" style="padding:20px;text-align:center;color:var(--text-muted)">No active BIRD 3 BGP sessions. Add a peer in the <b>Connections</b> tab.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+async function renderBirdRoutes(){
+  const pane = document.getElementById('content-pane');
+  const proto = window._birdRouteProto || '';
+  const q = proto ? `?protocol=${encodeURIComponent(proto)}` : '';
+  const [bird, rt] = await Promise.all([
+    api('GET','/rest/routing/bird/status'),
+    api('GET','/rest/routing/bird/routes' + q)
+  ]);
+  const protos = (bird.sessions || []).map(s => s.protocol);
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+          <label style="font-size:12px;font-weight:600">Protocol Filter:</label>
+          <select id="bird-rt-proto" style="padding:5px 8px;border:1px solid var(--border);border-radius:4px;font-size:12px" onchange="window._birdRouteProto=this.value;renderBirdRoutes()">
+            <option value="">All Protocols (master4/master6)</option>
+            ${protos.map(p=>`<option value="${esc(p)}" ${p===proto?'selected':''}>${esc(p)}</option>`).join('')}
+          </select>
+          <button class="btn" onclick="renderBirdRoutes()">Refresh Table</button>
+        </div>
+        <pre class="code-area" style="height:420px;overflow:auto;margin:0;white-space:pre">${esc(rt.output || 'No routes.')}</pre>
+      </div>
+    </div>`;
+}
+
+async function renderBirdConfig(){
+  const pane = document.getElementById('content-pane');
+  const bird = await api('GET','/rest/routing/bird/status');
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3>Custom BIRD 3 Configuration (${esc(bird.custom_path||'/rw/etc/bird-custom.conf')})
+          <span class="badge ${bird.running?'ok':''}">${bird.running?'running':'stopped'}</span>
+        </h3>
+        <p style="font-size:12px;color:var(--text-muted);margin:0 0 8px">
+          Included at the end of <code>${esc(bird.config_path||'/etc/bird/bird.conf')}</code>. Validated via <code>bird -p</code> before reload — syntax errors automatically roll back.
+        </p>
+        <textarea id="bird-custom-raw" class="code-area" style="height:200px">${esc(bird.custom_config||'')}</textarea>
+        <div class="form-actions">
+          <button class="btn primary" onclick="saveBirdCustomConfig()">Validate (bird -p), Save &amp; Reload BIRD 3</button>
+          <button class="btn" onclick="runBirdAction('configure')">Regenerate &amp; Reload</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Generated Active Configuration (${esc(bird.config_path||'/etc/bird/bird.conf')})</h3>
+        <pre class="code-area" style="height:300px;overflow:auto;margin:0;white-space:pre">${esc(bird.rendered_config||'')}</pre>
+      </div>
+    </div>`;
+}
+
+async function saveBirdCustomConfig(){
+  try{
+    const content = document.getElementById('bird-custom-raw').value;
+    const r = await api('POST','/rest/routing/bird/custom-config',{content});
+    toast(r.message || 'Saved & reloaded BIRD 3');
+    renderBirdConfig();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function renderFrrLdpNeighbors(){
+  const pane = document.getElementById('content-pane');
+  const frr = await api('GET','/rest/routing/frr/status');
+  const rows = frr.ldp_neighbors || [];
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card" style="padding:0;overflow:auto">
+        <table class="ros-table">
+          <thead><tr><th>Peer ID</th><th>Transport Address</th><th>State</th><th>AFI</th><th>Uptime</th></tr></thead>
+          <tbody>
+            ${rows.map(r=>`<tr>
+              <td><code>${esc(r['peer-id']||'')}</code></td>
+              <td><code>${esc(r['transport-address']||'')}</code></td>
+              <td><span class="badge ${(r.state||'').toLowerCase()==='operational'?'ok':''}">${esc(r.state||'')}</span></td>
+              <td>${esc(r.afi||'ipv4')}</td>
+              <td>${esc(r.uptime||'')}</td>
+            </tr>`).join('') || '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-muted)">No live FRR MPLS LDP neighbors.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+async function renderFrrMplsFib(){
+  const pane = document.getElementById('content-pane');
+  const frr = await api('GET','/rest/routing/frr/status');
+  const rows = frr.mpls_forwarding || [];
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card" style="padding:0;overflow:auto">
+        <table class="ros-table">
+          <thead><tr><th>In Label</th><th>Out Label</th><th>Nexthop</th><th>Interface</th><th>Raw Kernel Entry</th></tr></thead>
+          <tbody>
+            ${rows.map(r=>`<tr>
+              <td><code>${esc(r['in-label']||'')}</code></td>
+              <td><code>${esc(r['out-label']||'pop')}</code></td>
+              <td><code>${esc(r.nexthop||'')}</code></td>
+              <td>${esc(r.interface||'')}</td>
+              <td style="font-size:11px"><code>${esc(r.raw||'')}</code></td>
+            </tr>`).join('') || '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-muted)">MPLS forwarding table is empty (<code>ip -M route show</code>).</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+async function renderFrrOspfNeighbors(){
+  const pane = document.getElementById('content-pane');
+  const frr = await api('GET','/rest/routing/frr/status');
+  const rows = frr.ospf_neighbors || [];
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card" style="padding:0;overflow:auto">
+        <table class="ros-table">
+          <thead><tr><th>Router ID</th><th>Address</th><th>Interface</th><th>State</th><th>Priority</th><th>Dead Time (ms)</th></tr></thead>
+          <tbody>
+            ${rows.map(r=>`<tr>
+              <td><code>${esc(r['router-id']||'')}</code></td>
+              <td><code>${esc(r.address||'')}</code></td>
+              <td>${esc(r.interface||'')}</td>
+              <td><span class="badge ${(r.state||'').toLowerCase().includes('full')?'ok':''}">${esc(r.state||'')}</span></td>
+              <td>${esc(r.priority||'')}</td>
+              <td>${esc(r['dead-time-ms']||'')}</td>
+            </tr>`).join('') || '<tr><td colspan="6" style="padding:20px;text-align:center;color:var(--text-muted)">No live FRR OSPF neighbors.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+async function renderFrrConfig(){
+  const pane = document.getElementById('content-pane');
+  const frr = await api('GET','/rest/routing/frr/status');
+  const daemons = frr.daemons || {};
+  const dBadges = Object.keys(daemons).map(d =>
+    `<span class="badge ${daemons[d]?'ok':''}" style="margin-right:6px">${esc(d)}: ${daemons[d]?'running':'stopped'}</span>`
+  ).join('');
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3>FRR Daemons (MPLS LDP, OSPF &amp; BFD)</h3>
+        <div style="margin-bottom:10px">${dBadges}</div>
+        <div class="form-actions">
+          <button class="btn primary" onclick="runFrrAction('reload')">Apply &amp; Reload FRR (vtysh -b)</button>
+          <button class="btn" onclick="runFrrAction('clear_ldp')">Clear LDP Neighbors</button>
+          <button class="btn" onclick="runFrrAction('clear_ospf')">Clear OSPF Process</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Active FRR Configuration (/etc/frr/frr.conf)</h3>
+        <pre class="code-area" style="height:240px;overflow:auto;margin:0;white-space:pre">${esc(frr.rendered_config||'')}</pre>
+      </div>
+      <div class="card">
+        <h3>Live MPLS LDP Label Bindings (<code>show mpls ldp binding</code>)</h3>
+        <pre class="code-area" style="height:200px;overflow:auto;margin:0;white-space:pre">${esc(frr.ldp_bindings_raw||'No LDP label bindings.')}</pre>
+      </div>
+    </div>`;
 }
 
 async function renderFilesView(){

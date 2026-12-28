@@ -9,6 +9,7 @@ base64 = { workspace = true }
 openros-auth = { path = "../openros-auth" }
 openros-daemons = { path = "../openros-daemons" }
 openros-engine = { path = "../openros-engine" }
+openros-routing = { path = "../openros-routing" }
 openros-sys = { path = "../openros-sys" }
 rustls = { workspace = true }
 serde_json = { workspace = true }

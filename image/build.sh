@@ -176,11 +176,12 @@ if command -v wg >/dev/null 2>&1; then
     bundle_bin_with_libs "$WG_BIN" "$ROOTFS_DIR/bin/wg"
 fi
 
-# Bundle FRR dynamic routing daemons (mgmtd, zebra, bgpd, ospfd, bfdd, ldpd, vtysh) + YANG models
+# Bundle FRR dynamic routing daemons (mgmtd, zebra, ospfd, bfdd, ldpd, vtysh) + YANG models
+# Note: BGP is handled by BIRD 3 (multithreaded) in OpenROS-Rust's Hybrid Routing architecture.
 if [ -x /usr/lib/frr/zebra ] && [ -x /usr/bin/vtysh ]; then
-    log "Bundling FRR routing daemons (mgmtd, zebra, bgpd, ospfd, bfdd, ldpd, vtysh)..."
+    log "Bundling FRR routing daemons (mgmtd, zebra, ospfd, bfdd, ldpd, vtysh)..."
     mkdir -p "$ROOTFS_DIR/usr/lib/frr" "$ROOTFS_DIR/usr/bin" "$ROOTFS_DIR/etc/frr" "$ROOTFS_DIR/var/run/frr"
-    for d in mgmtd zebra bgpd ospfd bfdd ldpd; do
+    for d in mgmtd zebra ospfd bfdd ldpd; do
         if [ -x "/usr/lib/frr/$d" ]; then
             bundle_bin_with_libs "/usr/lib/frr/$d" "$ROOTFS_DIR/usr/lib/frr/$d"
         fi
@@ -209,6 +210,47 @@ EOF
         cp -L /lib/x86_64-linux-gnu/security/pam_permit.so "$ROOTFS_DIR/lib/x86_64-linux-gnu/security/pam_permit.so"
         cp -L /lib/x86_64-linux-gnu/security/pam_permit.so "$ROOTFS_DIR/usr/lib/x86_64-linux-gnu/security/pam_permit.so"
     fi
+fi
+
+# Bundle BIRD 3 (Stable, multithreaded) for BGP, Routing Filters, RPKI, and BFD
+if [ -x /usr/sbin/bird ]; then
+    log "Bundling BIRD 3 BGP daemon (/usr/sbin/bird, birdc, birdcl) into SquashFS rootfs..."
+    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/etc/bird" "$ROOTFS_DIR/run/bird"
+    bundle_bin_with_libs /usr/sbin/bird "$ROOTFS_DIR/usr/sbin/bird"
+    [ -x /usr/sbin/birdc ] && bundle_bin_with_libs /usr/sbin/birdc "$ROOTFS_DIR/usr/sbin/birdc"
+    [ -x /usr/sbin/birdcl ] && bundle_bin_with_libs /usr/sbin/birdcl "$ROOTFS_DIR/usr/sbin/birdcl"
+    cat > "$ROOTFS_DIR/etc/bird/bird.conf" <<'EOF'
+# Managed by OpenROS-Rust (BIRD 3 BGP Engine)
+log "/run/openros-bird.log" { info, warning, error, fatal };
+router id 10.255.0.1;
+
+protocol device {
+    scan time 10;
+}
+
+protocol direct {
+    ipv4;
+    ipv6;
+}
+
+protocol kernel {
+    learn;
+    ipv4 {
+        import all;
+        export all;
+    };
+}
+
+protocol kernel {
+    learn;
+    ipv6 {
+        import all;
+        export all;
+    };
+}
+
+include "/rw/etc/bird-custom.conf";
+EOF
 fi
 
 # Bundle strongSwan swanctl, charon daemon & plugins, pppd, and mkfs.ext4
@@ -515,11 +557,12 @@ export HOME=/root
 export OPENROS_CONFIG=/rw/etc/openros/config.json
 export OPENROS_IPC_SOCKET=/run/openrosd.sock
 
-mkdir -p /dev/pts /rw/etc/openros /rw/etc/dropbear /rw/files /rw/packages /rw/upgrade /etc/openros/packages.d /run/frr /var/run/frr /var/tmp/frr /var/lib/frr /etc/frr /etc/swanctl/conf.d /etc/ppp/peers
+mkdir -p /dev/pts /rw/etc/openros /rw/etc/dropbear /rw/files /rw/packages /rw/upgrade /etc/openros/packages.d /run/bird /etc/bird /run/frr /var/run/frr /var/tmp/frr /var/lib/frr /etc/frr /etc/swanctl/conf.d /etc/ppp/peers
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 hostname OpenROS 2>/dev/null || true
 ip link set lo up 2>/dev/null || true
 dmesg -n 1 2>/dev/null || true
+[ -f /rw/etc/bird-custom.conf ] || printf '# OpenROS-Rust custom BIRD 3 configuration (preserved across reloads)\n' > /rw/etc/bird-custom.conf
 
 # Start local syslogd so no daemon syslog() call ever falls back to /dev/console (tty1)
 syslogd -O /run/openros-syslog.log -s 256 2>/dev/null || true
@@ -530,14 +573,18 @@ echo "Booting OpenROS-Rust (Linux 7.3 LTS)..."
 # Enable Linux kernel MPLS label table when kernel MPLS is compiled in
 [ -w /proc/sys/net/mpls/platform_labels ] && echo 1048575 > /proc/sys/net/mpls/platform_labels 2>/dev/null || true
 
-# Start FRR routing daemons (mgmtd first, then zebra, bgpd, ospfd, bfdd, ldpd, then vtysh -b)
+# Start BIRD 3 (BGP, Routing Filters, RPKI, BFD)
+if [ -x /usr/sbin/bird ]; then
+    /usr/sbin/bird -c /etc/bird/bird.conf -s /run/bird/bird.ctl -P /run/bird/bird.pid >/dev/null 2>&1 || true
+fi
+
+# Start FRR routing daemons (mgmtd, zebra, ospfd, bfdd, ldpd — BGP is owned by BIRD 3)
 if [ -x /usr/lib/frr/zebra ]; then
     if [ -x /usr/lib/frr/mgmtd ]; then
         /usr/lib/frr/mgmtd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
         sleep 1 2>/dev/null || true
     fi
     /usr/lib/frr/zebra -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
-    [ -x /usr/lib/frr/bgpd ] && /usr/lib/frr/bgpd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
     [ -x /usr/lib/frr/ospfd ] && /usr/lib/frr/ospfd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
     [ -x /usr/lib/frr/bfdd ] && /usr/lib/frr/bfdd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
     [ -x /usr/lib/frr/ldpd ] && /usr/lib/frr/ldpd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true

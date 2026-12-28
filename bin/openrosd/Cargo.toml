@@ -16,6 +16,7 @@ openros-model = { path = "../../crates/openros-model" }
 openros-proto-rest = { path = "../../crates/openros-proto-rest" }
 openros-proto-rosapi = { path = "../../crates/openros-proto-rosapi" }
 openros-proto-winbox = { path = "../../crates/openros-proto-winbox" }
+openros-routing = { path = "../../crates/openros-routing" }
 openros-script = { path = "../../crates/openros-script" }
 openros-store = { path = "../../crates/openros-store" }
 openros-sys = { path = "../../crates/openros-sys" }

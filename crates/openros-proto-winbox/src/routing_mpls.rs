@@ -1,15 +1,15 @@
-//! Complete WinBox 4 backend handlers for **BGP**, **MPLS / LDP**, and **Routing Filters**,
-//! wired directly to FRR (`bgpd`, `ldpd`, `zebra`, `vtysh`) and Linux kernel MPLS forwarding.
+//! Complete WinBox 4 backend handlers for **BGP (BIRD 3)**, **MPLS / LDP (FRR)**, and **Routing Filters (BIRD 3)**,
+//! wired directly to **BIRD 3** (`bird`, `birdc`), **FRR** (`ldpd`, `ospfd`, `zebra`, `vtysh`), and Linux kernel MPLS forwarding.
 //!
-//! - **BGP**:
+//! - **BGP (BIRD 3)**:
 //!   - `[44, 48]` Instances (`routing/bgp/instance`)
 //!   - `[44, 32]` Templates (`routing/bgp/template`)
 //!   - `[44, 34]` Connections (`routing/bgp/connection`)
-//!   - `[44, 33]` Sessions (live `vtysh -c "show bgp summary json"`)
+//!   - `[44, 33]` Sessions (live `birdc show protocols all`)
 //!   - `[44, 44]` VPN (`routing/bgp/vpn`)
-//! - **Routing Filters**:
+//! - **Routing Filters (BIRD 3)**:
 //!   - `[44, 81]` Filter Rules (`routing/filter/rule`)
-//! - **MPLS / LDP**:
+//! - **MPLS / LDP (FRR)**:
 //!   - `[44, 144]` LDP Instance (`mpls/ldp`)
 //!   - `[44, 145]` LDP Interface (`mpls/ldp/interface`)
 //!   - `[44, 146]` LDP Neighbor (`mpls/ldp/neighbor` + live `vtysh`)
@@ -62,7 +62,7 @@ fn sync_frr_if_live<B: SystemBackend>(engine: &Engine<B>) {
         return;
     }
     let snap = engine.backend().snapshot();
-    let _ = openros_routing::apply_frr_from_tables(&snap.generic_tables);
+    let _ = openros_routing::apply_routing_from_tables(&snap.generic_tables);
 }
 
 fn row_obj_id(row: &BTreeMap<String, String>, idx: usize) -> u32 {
@@ -894,7 +894,7 @@ pub(crate) fn handle_bgp_connections<B: SystemBackend>(
 }
 
 // ============================================================================
-// 4. BGP Sessions ([44, 33]) — Live FRR `vtysh -c "show bgp summary json"`
+// 4. BGP Sessions ([44, 33]) — Live BIRD 3 `birdc show protocols all`
 // ============================================================================
 
 pub(crate) fn handle_bgp_sessions<B: SystemBackend>(
@@ -906,54 +906,53 @@ pub(crate) fn handle_bgp_sessions<B: SystemBackend>(
     match cmd {
         STD_LIST => {
             let mut objs = Vec::new();
-            if live
-                && Path::new("/usr/bin/vtysh").exists()
-                && let Ok(out) = Command::new("/usr/bin/vtysh")
-                    .args(["-c", "show bgp summary json"])
-                    .output()
-                && out.status.success()
-                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-            {
-                let mut seq = 1u32;
-                if let Some(peers) = val
-                    .get("ipv4Unicast")
-                    .and_then(|u| u.get("peers"))
-                    .and_then(|p| p.as_object())
+            if live {
+                for (idx, sess) in openros_routing::live_bird_bgp_sessions()
+                    .into_iter()
+                    .enumerate()
                 {
-                    for (peer_ip, info) in peers {
-                        let mut o = M2Message::new();
-                        o.add_u32(STD_ID, seq);
-                        o.add_string(STD_NAME, peer_ip);
-                        o.add_msg(0x2C2202, encode_addr_submsg(peer_ip));
-                        let ras = info
-                            .get("remoteAs")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as u32;
-                        o.add_u32(0x2C2011, ras);
-                        let pfx = info
-                            .get("pfxRcd")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as u32;
-                        o.add_u32(0x2C210A, pfx);
-                        let up_ms = info
-                            .get("peerUptimeMsec")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        o.add_u32(0x2C2109, (up_ms / 1000) as u32);
-                        o.add_u32(0x2C200E, 1);
-                        objs.push(o);
-                        seq = seq.saturating_add(1);
+                    let mut o = M2Message::new();
+                    o.add_u32(STD_ID, (idx + 1) as u32);
+                    let display_name = if !sess.description.is_empty() {
+                        sess.description.clone()
+                    } else {
+                        sess.protocol.clone()
+                    };
+                    o.add_string(STD_NAME, &display_name);
+                    if !sess.neighbor_address.is_empty() {
+                        o.add_msg(0x2C2202, encode_addr_submsg(&sess.neighbor_address));
                     }
+                    o.add_u32(0x2C2011, sess.neighbor_as);
+                    o.add_u32(0x2C3005, sess.local_as);
+                    o.add_u32(0x2C210A, sess.imported_routes);
+                    if let Ok(rid) = Ipv4Addr::from_str(&sess.neighbor_id) {
+                        o.add_u32(0x2C3004, ipv4_to_le_u32(rid));
+                    }
+                    // Established flag
+                    let established = sess.bgp_state.eq_ignore_ascii_case("established")
+                        || sess.info.eq_ignore_ascii_case("established");
+                    o.add_u32(0x2C200E, if established { 1 } else { 0 });
+                    let status_note = format!(
+                        "BIRD3 {} | in={} out={} pref={}",
+                        if !sess.bgp_state.is_empty() {
+                            &sess.bgp_state
+                        } else {
+                            &sess.state
+                        },
+                        sess.imported_routes,
+                        sess.exported_routes,
+                        sess.preferred_routes
+                    );
+                    o.add_string(STD_COMMENT, &status_note);
+                    objs.push(o);
                 }
             }
             list_reply(msg, objs)
         }
         1..=5 => {
-            // Resend / Refresh / Clear session
-            if live && Path::new("/usr/bin/vtysh").exists() {
-                let _ = Command::new("/usr/bin/vtysh")
-                    .args(["-c", "clear bgp * soft"])
-                    .status();
+            // Resend / Refresh / Clear session in BIRD 3
+            if live {
+                let _ = openros_routing::bird_action("reload", None);
             }
             base_reply(msg)
         }

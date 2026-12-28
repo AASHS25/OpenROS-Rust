@@ -115,11 +115,12 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            // Replay saved configuration (hostname, bridges, VLANs, IPs, routes, firewall, QoS)
+            // Replay saved configuration (hostname, bridges, VLANs, IPs, routes, firewall, QoS, BIRD 3 + FRR routing)
             if let Err(err) = make_engine(config_path).and_then(|e| {
                 let snap = e.backend().snapshot();
                 let _ = openros_firewall::apply_nftables(&snap);
                 let _ = openros_engine::apply_qos_from_snapshot(&snap);
+                let _ = openros_routing::apply_routing_from_tables(&snap.generic_tables);
                 Ok(())
             }) {
                 eprintln!("warning: boot config replay skipped ({err})");

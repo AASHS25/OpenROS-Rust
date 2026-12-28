@@ -1,19 +1,33 @@
-//! Dynamic routing (FRR: BGP, OSPF, BFD, Routing Filters, RPKI) and MPLS orchestration.
+//! Hybrid dynamic routing orchestration for OpenROS-Rust:
 //!
-//! Mirrors OpenROS `openros_routing.py` & `openros_mpls.py`:
-//! - Renders a managed block (`! BEGIN OpenROS managed routing` … `! END OpenROS managed routing`)
-//!   inside `/etc/frr/frr.conf`, preserving any manual administrator lines outside the block.
-//! - Referencing a non-existent routing filter chain explicitly emits a deny-all `route-map`
-//!   so routes are never accidentally leaked.
+//! - **BIRD 3 (Stable, multithreaded)** handles **BGP**, **Routing Filters**, **RPKI**, and BGP **BFD**
+//!   via `/etc/bird/bird.conf` (+ optional user `/rw/etc/bird-custom.conf`) and live `birdc` control.
+//! - **FRR (`mgmtd`, `zebra`, `ospfd`, `bfdd`, `ldpd`, `vtysh`)** handles **MPLS LDP**, **OSPF**,
+//!   and IGP **BFD** via a managed block inside `/etc/frr/frr.conf`.
+//! - **Linux Kernel MPLS** sysctls (`net.mpls.platform_labels`, `net.mpls.conf.<iface>.input`) are
+//!   synchronized automatically whenever MPLS/LDP tables are updated.
+//!
+//! Security & safety policy:
+//! - Referencing a non-existent routing filter chain explicitly emits a deny-all filter (`reject;`)
+//!   so BGP prefixes are never accidentally leaked.
+//! - Custom BIRD 3 config edits are syntax-checked with `bird -p` before live `birdc configure`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::process::Command;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
 pub const BEGIN_MARKER: &str = "! BEGIN OpenROS managed routing\n";
 pub const END_MARKER: &str = "! END OpenROS managed routing\n";
+
+pub const BIRD_CONF_PATH: &str = "/etc/bird/bird.conf";
+pub const BIRD_CUSTOM_CONF_PATH: &str = "/rw/etc/bird-custom.conf";
+pub const BIRD_CTL_SOCKET: &str = "/run/bird/bird.ctl";
+pub const BIRD_BIN: &str = "/usr/sbin/bird";
+pub const BIRDC_BIN: &str = "/usr/sbin/birdc";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BgpConnection {
@@ -22,11 +36,27 @@ pub struct BgpConnection {
     pub remote_as: u32,
     pub remote_address: String,
     #[serde(default)]
+    pub local_address: String,
+    #[serde(default)]
     pub router_id: String,
+    #[serde(default)]
+    pub cluster_id: String,
     #[serde(default)]
     pub input_filter: String,
     #[serde(default)]
     pub output_filter: String,
+    #[serde(default)]
+    pub hold_time: Option<u32>,
+    #[serde(default)]
+    pub multihop: bool,
+    #[serde(default)]
+    pub passive: bool,
+    #[serde(default)]
+    pub next_hop_self: bool,
+    #[serde(default)]
+    pub route_reflector_client: bool,
+    #[serde(default)]
+    pub password: String,
     #[serde(default)]
     pub use_bfd: bool,
     #[serde(default)]
@@ -59,6 +89,14 @@ pub struct RoutingFilterRule {
     pub action: String, // "accept" | "reject"
     #[serde(default)]
     pub local_pref: Option<u32>,
+    #[serde(default)]
+    pub med: Option<u32>,
+    #[serde(default)]
+    pub as_path_prepend: Option<u8>,
+    #[serde(default)]
+    pub community: Option<String>,
+    #[serde(default)]
+    pub rule: String,
     #[serde(default)]
     pub disabled: bool,
 }
@@ -103,6 +141,51 @@ pub struct RoutingConfig {
     pub mpls_ldp: Option<MplsLdpConfig>,
 }
 
+/// Live parsed BIRD 3 BGP protocol session (from `birdc show protocols all`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BirdBgpSession {
+    pub protocol: String,
+    pub description: String,
+    pub state: String,
+    pub bgp_state: String,
+    pub since: String,
+    pub info: String,
+    pub neighbor_address: String,
+    pub neighbor_as: u32,
+    pub local_as: u32,
+    pub neighbor_id: String,
+    pub hold_timer: String,
+    pub address_family: String,
+    pub imported_routes: u32,
+    pub exported_routes: u32,
+    pub preferred_routes: u32,
+    pub input_filter: String,
+    pub output_filter: String,
+}
+
+/// Live BIRD 3 daemon status summary.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BirdStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub version: String,
+    pub router_id: String,
+    pub last_reconfiguration: String,
+    pub raw_status: String,
+    pub sessions: Vec<BirdBgpSession>,
+}
+
+/// Live FRR daemon status summary (MPLS LDP + OSPF + BFD).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FrrStatus {
+    pub installed: bool,
+    pub daemons: BTreeMap<String, bool>,
+    pub ldp_neighbors: Vec<BTreeMap<String, String>>,
+    pub ospf_neighbors: Vec<BTreeMap<String, String>>,
+    pub mpls_forwarding: Vec<BTreeMap<String, String>>,
+    pub ldp_bindings_raw: String,
+}
+
 fn validate_label(name: &str, what: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 64
@@ -115,15 +198,135 @@ fn validate_label(name: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Render the managed FRR configuration block (`frr.conf` syntax).
-pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
-    let mut out = String::new();
-    out.push_str(BEGIN_MARKER);
+/// Convert an OpenROS name into a valid BIRD 3 identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn bird_ident(prefix: &str, raw: &str) -> String {
+    let mut s = String::from(prefix);
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            s.push(ch);
+        } else {
+            s.push('_');
+        }
+    }
+    if s.len() > 60 {
+        s.truncate(60);
+    }
+    s
+}
 
-    // 1. Collect all filter chains (both defined and referenced by BGP)
+fn escape_bird_string(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn validate_cidr(cidr: &str) -> Result<(IpAddr, u8), String> {
+    let trimmed = cidr.trim();
+    if let Some((ip_s, plen_s)) = trimmed.split_once('/') {
+        let ip = IpAddr::from_str(ip_s.trim())
+            .map_err(|_| format!("invalid prefix IP '{trimmed}'"))?;
+        let plen: u8 = plen_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid prefix length '{trimmed}'"))?;
+        let max = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if plen > max {
+            return Err(format!("prefix length out of range '{trimmed}'"));
+        }
+        Ok((ip, plen))
+    } else {
+        let ip =
+            IpAddr::from_str(trimmed).map_err(|_| format!("invalid prefix '{trimmed}'"))?;
+        let plen = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        Ok((ip, plen))
+    }
+}
+
+fn pick_bird_router_id(cfg: &RoutingConfig) -> Result<String, String> {
+    for b in &cfg.bgp {
+        if !b.router_id.trim().is_empty() {
+            Ipv4Addr::from_str(b.router_id.trim())
+                .map_err(|_| format!("invalid BGP router-id '{}'", b.router_id))?;
+            return Ok(b.router_id.trim().to_string());
+        }
+    }
+    if let Some(ldp) = &cfg.mpls_ldp
+        && !ldp.router_id.trim().is_empty()
+        && Ipv4Addr::from_str(ldp.router_id.trim()).is_ok()
+    {
+        return Ok(ldp.router_id.trim().to_string());
+    }
+    for o in &cfg.ospf {
+        if !o.router_id.trim().is_empty() && Ipv4Addr::from_str(o.router_id.trim()).is_ok() {
+            return Ok(o.router_id.trim().to_string());
+        }
+    }
+    Ok("10.255.0.1".into())
+}
+
+/// Render a complete, syntax-valid **BIRD 3** configuration for BGP, Routing Filters, RPKI, and BFD.
+///
+/// Optionally appends `include "<custom_include>";` when `custom_include` is `Some(...)`.
+pub fn render_bird_config(
+    cfg: &RoutingConfig,
+    custom_include: Option<&str>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let router_id = pick_bird_router_id(cfg)?;
+
+    out.push_str("# Managed by OpenROS-Rust (BIRD 3 BGP Engine)\n");
+    out.push_str("# Edit via WinBox 4, WebFig, CLI, or custom include file.\n\n");
+    out.push_str("log \"/run/openros-bird.log\" { info, warning, error, fatal };\n");
+    out.push_str(&format!("router id {router_id};\n\n"));
+
+    out.push_str("protocol device {\n    scan time 10;\n}\n\n");
+    out.push_str("protocol direct {\n    ipv4;\n    ipv6;\n}\n\n");
+    out.push_str(
+        "protocol kernel {\n    learn;\n    ipv4 {\n        import all;\n        export all;\n    };\n}\n\n",
+    );
+    out.push_str(
+        "protocol kernel {\n    learn;\n    ipv6 {\n        import all;\n        export all;\n    };\n}\n\n",
+    );
+
+    // Emit BFD whenever BFD profiles exist or any enabled BGP peer requests BFD
+    let any_bgp_bfd = cfg.bgp.iter().any(|b| !b.disabled && b.use_bfd);
+    if !cfg.bfd.is_empty() || any_bgp_bfd {
+        out.push_str("protocol bfd {\n");
+        for b in &cfg.bfd {
+            let iface = escape_bird_string(&b.interface);
+            let interval = b.min_tx_ms.max(b.min_rx_ms).max(50);
+            let mult = b.multiplier.max(1);
+            out.push_str(&format!(
+                "    interface \"{iface}\" {{\n        interval {interval} ms;\n        multiplier {mult};\n    }};\n"
+            ));
+        }
+        out.push_str("}\n\n");
+    }
+
+    // Emit RPKI caches + ROA tables
+    if !cfg.rpki.is_empty() {
+        out.push_str("roa4 table rpki4;\nroa6 table rpki6;\n\n");
+        for (idx, r) in cfg.rpki.iter().enumerate() {
+            IpAddr::from_str(r.address.trim())
+                .map_err(|_| format!("invalid RPKI cache address '{}'", r.address))?;
+            let port = if r.port == 0 { 3323 } else { r.port };
+            out.push_str(&format!(
+                "protocol rpki rpki_{} {{\n    roa4 {{ table rpki4; }};\n    roa6 {{ table rpki6; }};\n    remote {} port {};\n    retry keep 90;\n    refresh keep 900;\n    expire keep 172800;\n}}\n\n",
+                idx + 1,
+                r.address.trim(),
+                port
+            ));
+        }
+    }
+
+    // Collect all filter chains (both defined and referenced by BGP)
     let mut chains: BTreeSet<String> = BTreeSet::new();
     for f in &cfg.filters {
-        if !f.disabled {
+        if !f.disabled && !f.chain.is_empty() {
             validate_label(&f.chain, "routing filter chain")?;
             chains.insert(f.chain.clone());
         }
@@ -142,9 +345,10 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
         }
     }
 
-    // 2. Emit prefix-lists & route-maps (non-existent chain => explicit deny-all)
+    // Emit BIRD 3 filter blocks (non-existent referenced chain => explicit reject;)
     for chain in &chains {
-        let mut seq = 10u32;
+        let fname = bird_ident("oros_chain_", chain);
+        out.push_str(&format!("filter {fname} {{\n"));
         let mut has_rules = false;
         for r in cfg
             .filters
@@ -152,31 +356,144 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
             .filter(|r| !r.disabled && r.chain == *chain)
         {
             has_rules = true;
-            let pl_name = format!("OROS_PL_{chain}_{seq}");
-            out.push_str(&format!(
-                "ip prefix-list {pl_name} seq 5 permit {}\n",
-                r.prefix
-            ));
-            let perm = match r.action.as_str() {
-                "accept" => "permit",
-                "reject" => "deny",
+            let (ip, plen) = validate_cidr(&r.prefix)?;
+            let is_v6 = matches!(ip, IpAddr::V6(_));
+            let net_type = if is_v6 { "NET_IP6" } else { "NET_IP4" };
+            let act = match r.action.as_str() {
+                "accept" => "accept",
+                "reject" => "reject",
                 other => return Err(format!("invalid routing filter action '{other}'")),
             };
-            out.push_str(&format!("route-map {chain} {perm} {seq}\n"));
-            out.push_str(&format!(" match ip address prefix-list {pl_name}\n"));
+            out.push_str(&format!(
+                "    if (net.type = {net_type} && net ~ [ {ip}/{plen}+ ]) then {{\n"
+            ));
             if let Some(lp) = r.local_pref {
-                out.push_str(&format!(" set local-preference {lp}\n"));
+                out.push_str(&format!("        bgp_local_pref = {lp};\n"));
             }
-            out.push_str("exit\n");
-            seq += 10;
+            if let Some(med) = r.med {
+                out.push_str(&format!("        bgp_med = {med};\n"));
+            }
+            if let Some(prep) = r.as_path_prepend {
+                for _ in 0..prep.min(10) {
+                    out.push_str("        bgp_path.prepend(bgp_path.first);\n");
+                }
+            }
+            if let Some(comm) = &r.community
+                && let Some((a, b)) = comm.trim().split_once(':')
+                && let (Ok(ca), Ok(cb)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+            {
+                out.push_str(&format!("        bgp_community.add(({ca}, {cb}));\n"));
+            }
+            out.push_str(&format!("        {act};\n    }}\n"));
         }
         if !has_rules {
-            // OpenROS policy: a referenced chain that does not exist rejects every route
-            out.push_str(&format!("route-map {chain} deny 10\nexit\n"));
+            out.push_str("    # Referenced chain has no rules — explicit deny-all\n");
+            out.push_str("    reject;\n");
+        } else {
+            out.push_str("    reject;\n");
         }
+        out.push_str("}\n\n");
     }
 
-    // 3. BFD
+    // Emit BIRD 3 BGP protocols
+    let mut used_proto_names = BTreeSet::new();
+    for (idx, b) in cfg.bgp.iter().enumerate() {
+        if b.local_as == 0 || b.remote_as == 0 || b.remote_address.trim().is_empty() {
+            continue;
+        }
+        let remote_ip = IpAddr::from_str(b.remote_address.trim())
+            .map_err(|_| format!("invalid BGP remote-address '{}'", b.remote_address))?;
+        let mut proto_name = bird_ident("bgp_", &b.name);
+        if !used_proto_names.insert(proto_name.clone()) {
+            proto_name = format!("{proto_name}_{}", idx + 1);
+            used_proto_names.insert(proto_name.clone());
+        }
+        let afi = match remote_ip {
+            IpAddr::V4(_) => "ipv4",
+            IpAddr::V6(_) => "ipv6",
+        };
+        let desc = escape_bird_string(&b.name);
+
+        out.push_str(&format!("protocol bgp {proto_name} {{\n"));
+        out.push_str(&format!("    description \"{desc}\";\n"));
+        if b.disabled {
+            out.push_str("    disabled;\n");
+        }
+        if !b.local_address.trim().is_empty() {
+            let local_ip = IpAddr::from_str(b.local_address.trim())
+                .map_err(|_| format!("invalid BGP local-address '{}'", b.local_address))?;
+            out.push_str(&format!("    local {local_ip} as {};\n", b.local_as));
+        } else {
+            out.push_str(&format!("    local as {};\n", b.local_as));
+        }
+        out.push_str(&format!("    neighbor {remote_ip} as {};\n", b.remote_as));
+        if let Some(ht) = b.hold_time
+            && ht >= 3
+        {
+            out.push_str(&format!("    hold time {ht};\n"));
+        }
+        if b.passive {
+            out.push_str("    passive on;\n");
+        }
+        if b.multihop {
+            out.push_str("    multihop 255;\n");
+        }
+        if b.use_bfd {
+            out.push_str("    bfd on;\n");
+        }
+        if b.route_reflector_client {
+            out.push_str("    rr client;\n");
+            if !b.cluster_id.trim().is_empty()
+                && let Ok(cid) = Ipv4Addr::from_str(b.cluster_id.trim())
+            {
+                out.push_str(&format!("    rr cluster id {cid};\n"));
+            }
+        }
+        if !b.password.is_empty() {
+            out.push_str(&format!(
+                "    password \"{}\";\n",
+                escape_bird_string(&b.password)
+            ));
+        }
+
+        out.push_str(&format!("    {afi} {{\n"));
+        if b.next_hop_self {
+            out.push_str("        next hop self;\n");
+        }
+        if !b.input_filter.is_empty() {
+            let fname = bird_ident("oros_chain_", &b.input_filter);
+            out.push_str(&format!("        import filter {fname};\n"));
+        } else {
+            out.push_str("        import all;\n");
+        }
+        if !b.output_filter.is_empty() {
+            let fname = bird_ident("oros_chain_", &b.output_filter);
+            out.push_str(&format!("        export filter {fname};\n"));
+        } else if b.redistribute_static || b.redistribute_connected {
+            out.push_str("        export where source ~ [ RTS_STATIC, RTS_DEVICE, RTS_INHERIT, RTS_BGP ];\n");
+        } else {
+            out.push_str("        export none;\n");
+        }
+        out.push_str("    };\n");
+        out.push_str("}\n\n");
+    }
+
+    if let Some(inc) = custom_include {
+        out.push_str(&format!("include \"{}\";\n", escape_bird_string(inc)));
+    }
+
+    Ok(out)
+}
+
+/// Render the managed FRR configuration block (`frr.conf` syntax) for **MPLS LDP**, **OSPF**, and **BFD**.
+///
+/// Note: BGP is intentionally owned by **BIRD 3** in OpenROS-Rust's Hybrid Routing architecture so
+/// `bgpd` never collides on TCP port 179.
+pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
+    let mut out = String::new();
+    out.push_str(BEGIN_MARKER);
+
+    // 1. BFD (for OSPF / MPLS)
     if !cfg.bfd.is_empty() {
         out.push_str("bfd\n");
         for b in &cfg.bfd {
@@ -189,65 +506,7 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
         out.push_str("exit\n");
     }
 
-    // 4. RPKI
-    if !cfg.rpki.is_empty() {
-        out.push_str("rpki\n");
-        for r in &cfg.rpki {
-            IpAddr::from_str(&r.address)
-                .map_err(|_| format!("invalid RPKI cache address '{}'", r.address))?;
-            out.push_str(&format!(
-                " rpki cache {} {} preference {}\n",
-                r.address, r.port, r.preference
-            ));
-        }
-        out.push_str("exit\n");
-    }
-
-    // 5. BGP
-    for b in cfg.bgp.iter().filter(|b| !b.disabled) {
-        if b.local_as == 0 || b.remote_as == 0 || b.remote_address.trim().is_empty() {
-            continue;
-        }
-        if IpAddr::from_str(&b.remote_address).is_err() {
-            return Err(format!("invalid BGP remote-address '{}'", b.remote_address));
-        }
-        out.push_str(&format!("router bgp {}\n", b.local_as));
-        if !b.router_id.is_empty() {
-            Ipv4Addr::from_str(&b.router_id)
-                .map_err(|_| format!("invalid BGP router-id '{}'", b.router_id))?;
-            out.push_str(&format!(" bgp router-id {}\n", b.router_id));
-        }
-        out.push_str(&format!(
-            " neighbor {} remote-as {}\n",
-            b.remote_address, b.remote_as
-        ));
-        if b.use_bfd {
-            out.push_str(&format!(" neighbor {} bfd\n", b.remote_address));
-        }
-        out.push_str(" address-family ipv4 unicast\n");
-        if b.redistribute_static {
-            out.push_str("  redistribute static\n");
-        }
-        if b.redistribute_connected {
-            out.push_str("  redistribute connected\n");
-        }
-        if !b.input_filter.is_empty() {
-            out.push_str(&format!(
-                "  neighbor {} route-map {} in\n",
-                b.remote_address, b.input_filter
-            ));
-        }
-        if !b.output_filter.is_empty() {
-            out.push_str(&format!(
-                "  neighbor {} route-map {} out\n",
-                b.remote_address, b.output_filter
-            ));
-        }
-        out.push_str(" exit-address-family\n");
-        out.push_str("exit\n");
-    }
-
-    // 6. OSPF
+    // 2. OSPF
     for o in cfg.ospf.iter().filter(|o| !o.disabled) {
         Ipv4Addr::from_str(&o.area_id)
             .map_err(|_| format!("invalid OSPF area-id '{}'", o.area_id))?;
@@ -269,7 +528,7 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
         out.push_str("exit\n");
     }
 
-    // 7. MPLS LDP
+    // 3. MPLS LDP
     if let Some(ldp) = &cfg.mpls_ldp
         && !ldp.disabled
         && !ldp.router_id.trim().is_empty()
@@ -320,11 +579,81 @@ pub fn merge_managed_frr_block(existing: &str, managed_block: &str) -> String {
     out
 }
 
+/// Extract optional prefix / action / local-pref from a RouterOS v7 `rule` string when structured
+/// fields are not explicitly set (e.g. `if (dst in 10.0.0.0/8) { set bgp-local-pref 200; accept }`).
+fn parse_ros_filter_rule_fallback(
+    row: &BTreeMap<String, String>,
+) -> (String, String, Option<u32>, Option<u32>) {
+    let rule_txt = row.get("rule").map(String::as_str).unwrap_or("");
+    let mut prefix = row
+        .get("prefix")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "0.0.0.0/0".into());
+    let mut action = row
+        .get("action")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_default();
+    let mut local_pref = row.get("local-pref").and_then(|s| s.parse::<u32>().ok());
+    let mut med = row.get("med").and_then(|s| s.parse::<u32>().ok());
+
+    if !rule_txt.is_empty() {
+        let lower = rule_txt.to_ascii_lowercase();
+        if action.is_empty() {
+            if lower.contains("reject") || lower.contains("drop") {
+                action = "reject".into();
+            } else {
+                action = "accept".into();
+            }
+        }
+        // Extract first CIDR token if prefix was defaulted
+        if !row.contains_key("prefix") {
+            for tok in rule_txt.split(|c: char| {
+                c.is_whitespace() || matches!(c, '(' | ')' | '{' | '}' | ';' | ',')
+            }) {
+                if tok.contains('/') && validate_cidr(tok).is_ok() {
+                    prefix = tok.to_string();
+                    break;
+                }
+            }
+        }
+        if local_pref.is_none()
+            && let Some(pos) = lower.find("bgp-local-pref")
+        {
+            let rest = &rule_txt[pos + "bgp-local-pref".len()..];
+            if let Some(num) = rest
+                .split(|c: char| !c.is_ascii_digit())
+                .find(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                local_pref = Some(num);
+            }
+        }
+        if med.is_none()
+            && let Some(pos) = lower.find("bgp-med")
+        {
+            let rest = &rule_txt[pos + "bgp-med".len()..];
+            if let Some(num) = rest
+                .split(|c: char| !c.is_ascii_digit())
+                .find(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                med = Some(num);
+            }
+        }
+    }
+    if action.is_empty() {
+        action = "accept".into();
+    }
+    (prefix, action, local_pref, med)
+}
+
 /// Build a [`RoutingConfig`] from the engine's generic tables (`routing/*` and `mpls/ldp`).
 pub fn routing_config_from_tables(
-    tables: &std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
 ) -> RoutingConfig {
-    let is_yes = |row: &std::collections::BTreeMap<String, String>, k: &str| {
+    let is_yes = |row: &BTreeMap<String, String>, k: &str| {
         row.get(k)
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "yes" | "true" | "1"))
             .unwrap_or(false)
@@ -344,12 +673,14 @@ pub fn routing_config_from_tables(
             let inst_name = r.get("instance").map(String::as_str).unwrap_or("");
             let inst = bgp_instances
                 .iter()
-                .find(|i| !inst_name.is_empty() && i.get("name").map(String::as_str) == Some(inst_name))
+                .find(|i| {
+                    !inst_name.is_empty() && i.get("name").map(String::as_str) == Some(inst_name)
+                })
                 .or_else(|| bgp_instances.first());
             let tmpl_name = r.get("templates").map(String::as_str).unwrap_or("");
-            let tmpl = bgp_templates
-                .iter()
-                .find(|t| !tmpl_name.is_empty() && t.get("name").map(String::as_str) == Some(tmpl_name));
+            let tmpl = bgp_templates.iter().find(|t| {
+                !tmpl_name.is_empty() && t.get("name").map(String::as_str) == Some(tmpl_name)
+            });
 
             let local_as: u32 = r
                 .get("local-as")
@@ -369,18 +700,44 @@ pub fn routing_config_from_tables(
                 .or_else(|| r.get("remote.address"))
                 .cloned()
                 .unwrap_or_default();
+            let local_address = r
+                .get("local-address")
+                .or_else(|| r.get("local.address"))
+                .cloned()
+                .unwrap_or_default();
             let router_id = r
                 .get("router-id")
                 .filter(|s| !s.is_empty())
                 .cloned()
-                .or_else(|| inst.and_then(|i| i.get("router-id")).filter(|s| !s.is_empty()).cloned())
+                .or_else(|| {
+                    inst.and_then(|i| i.get("router-id"))
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                })
                 .unwrap_or_default();
+            let cluster_id = r
+                .get("cluster-id")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| {
+                    inst.and_then(|i| i.get("cluster-id"))
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                })
+                .unwrap_or_default();
+            let hold_time = r
+                .get("hold-time")
+                .or_else(|| tmpl.and_then(|t| t.get("hold-time")))
+                .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+                .filter(|&v| v > 0);
             cfg.bgp.push(BgpConnection {
                 name: r.get("name").cloned().unwrap_or_else(|| "bgp".into()),
                 local_as,
                 remote_as,
                 remote_address,
+                local_address,
                 router_id,
+                cluster_id,
                 input_filter: r
                     .get("input-filter")
                     .or_else(|| tmpl.and_then(|t| t.get("input-filter")))
@@ -391,6 +748,16 @@ pub fn routing_config_from_tables(
                     .or_else(|| tmpl.and_then(|t| t.get("output-filter")))
                     .cloned()
                     .unwrap_or_default(),
+                hold_time,
+                multihop: is_yes(r, "multihop") || tmpl.is_some_and(|t| is_yes(t, "multihop")),
+                passive: is_yes(r, "passive")
+                    || r.get("local-role").map(String::as_str) == Some("passive"),
+                next_hop_self: is_yes(r, "nexthop-choice")
+                    || is_yes(r, "next-hop-self")
+                    || r.get("nexthop-choice").map(String::as_str) == Some("force-self"),
+                route_reflector_client: is_yes(r, "route-reflector-client")
+                    || is_yes(r, "rr-client"),
+                password: r.get("tcp-md5-key").or_else(|| r.get("password")).cloned().unwrap_or_default(),
                 use_bfd: is_yes(r, "use-bfd") || tmpl.is_some_and(|t| is_yes(t, "use-bfd")),
                 redistribute_static: is_yes(r, "redistribute-static")
                     || r.get("output-redistribute")
@@ -459,7 +826,9 @@ pub fn routing_config_from_tables(
                     .unwrap_or_else(|| "0.0.0.0".into()),
                 networks,
                 passive_interfaces,
-                redistribute_static: inst.map(|i| is_yes(i, "redistribute-static")).unwrap_or(false),
+                redistribute_static: inst
+                    .map(|i| is_yes(i, "redistribute-static"))
+                    .unwrap_or(false),
                 router_id: inst
                     .and_then(|i| i.get("router-id").cloned())
                     .or_else(|| r.get("router-id").cloned())
@@ -471,17 +840,16 @@ pub fn routing_config_from_tables(
 
     if let Some(rows) = tables.get("routing/filter/rule") {
         for r in rows {
+            let (prefix, action, local_pref, med) = parse_ros_filter_rule_fallback(r);
             cfg.filters.push(RoutingFilterRule {
                 chain: r.get("chain").cloned().unwrap_or_default(),
-                prefix: r
-                    .get("prefix")
-                    .cloned()
-                    .unwrap_or_else(|| "0.0.0.0/0".into()),
-                action: r
-                    .get("action")
-                    .cloned()
-                    .unwrap_or_else(|| "accept".into()),
-                local_pref: r.get("local-pref").and_then(|s| s.parse().ok()),
+                prefix,
+                action,
+                local_pref,
+                med,
+                as_path_prepend: r.get("as-path-prepend").and_then(|s| s.parse().ok()),
+                community: r.get("community").filter(|s| !s.trim().is_empty()).cloned(),
+                rule: r.get("rule").cloned().unwrap_or_default(),
                 disabled: is_yes(r, "disabled"),
             });
         }
@@ -519,10 +887,33 @@ pub fn routing_config_from_tables(
         }
     }
 
-    if let Some(row) = tables
-        .get("mpls/ldp")
-        .and_then(|v| v.iter().find(|r| !is_yes(r, "disabled")).or_else(|| v.first()))
-    {
+    if let Some(rows) = tables.get("routing/rpki") {
+        for r in rows {
+            if is_yes(r, "disabled") {
+                continue;
+            }
+            let address = r.get("address").cloned().unwrap_or_default();
+            if address.trim().is_empty() {
+                continue;
+            }
+            let port = r.get("port").and_then(|s| s.parse().ok()).unwrap_or(3323);
+            let preference = r
+                .get("preference")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            cfg.rpki.push(RpkiCache {
+                address,
+                port,
+                preference,
+            });
+        }
+    }
+
+    if let Some(row) = tables.get("mpls/ldp").and_then(|v| {
+        v.iter()
+            .find(|r| !is_yes(r, "disabled"))
+            .or_else(|| v.first())
+    }) {
         let mut ifaces: Vec<String> = row
             .get("interfaces")
             .map(|s| {
@@ -538,7 +929,9 @@ pub fn routing_config_from_tables(
                 if is_yes(li, "disabled") {
                     continue;
                 }
-                if let Some(name) = li.get("interface").filter(|s| !s.is_empty() && *s != "all")
+                if let Some(name) = li
+                    .get("interface")
+                    .filter(|s| !s.is_empty() && *s != "all")
                     && !ifaces.contains(name)
                 {
                     ifaces.push(name.clone());
@@ -566,12 +959,12 @@ pub fn routing_config_from_tables(
 /// Enable Linux kernel MPLS label table and per-interface MPLS input sysctls when configured.
 fn sync_kernel_mpls_sysctls(
     cfg: &RoutingConfig,
-    tables: &std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
 ) {
     let mpls_ifaces = tables.get("mpls/interface");
     let has_mpls = cfg.mpls_ldp.as_ref().is_some_and(|l| !l.disabled)
         || mpls_ifaces.is_some_and(|v| !v.is_empty());
-    if !has_mpls || !std::path::Path::new("/proc/sys/net/mpls/platform_labels").exists() {
+    if !has_mpls || !Path::new("/proc/sys/net/mpls/platform_labels").exists() {
         return;
     }
     let _ = std::fs::write("/proc/sys/net/mpls/platform_labels", "1048575\n");
@@ -581,7 +974,7 @@ fn sync_kernel_mpls_sysctls(
     {
         for iface in &ldp.interfaces {
             let p = format!("/proc/sys/net/mpls/conf/{iface}/input");
-            if std::path::Path::new(&p).exists() {
+            if Path::new(&p).exists() {
                 let _ = std::fs::write(&p, "1\n");
             }
         }
@@ -593,7 +986,7 @@ fn sync_kernel_mpls_sysctls(
             let val = if enabled { "1\n" } else { "0\n" };
             if let Some(iface) = r.get("interface").filter(|s| !s.is_empty() && *s != "all") {
                 let p = format!("/proc/sys/net/mpls/conf/{iface}/input");
-                if std::path::Path::new(&p).exists() {
+                if Path::new(&p).exists() {
                     let _ = std::fs::write(&p, val);
                 }
             }
@@ -601,15 +994,89 @@ fn sync_kernel_mpls_sysctls(
     }
 }
 
-/// Render and apply the managed FRR configuration block to `/etc/frr/frr.conf` (and reload via `vtysh -b`).
-pub fn apply_frr_from_tables(
-    tables: &std::collections::BTreeMap<String, Vec<std::collections::BTreeMap<String, String>>>,
-) -> Result<String, String> {
+fn ensure_bird_custom_file() -> Option<&'static str> {
+    let p = Path::new(BIRD_CUSTOM_CONF_PATH);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if !p.exists() {
+        let _ = std::fs::write(
+            p,
+            "# OpenROS-Rust custom BIRD 3 configuration (preserved across reloads)\n",
+        );
+    }
+    p.exists().then_some(BIRD_CUSTOM_CONF_PATH)
+}
+
+/// Validate a BIRD 3 configuration file using `bird -p -c <path>`.
+pub fn validate_bird_config_file(path: &Path) -> Result<(), String> {
+    if !Path::new(BIRD_BIN).exists() {
+        return Ok(());
+    }
+    let out = Command::new(BIRD_BIN)
+        .args(["-p", "-c"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to run bird -p: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(if !msg.is_empty() { msg } else { stdout })
+    }
+}
+
+/// Apply BOTH **BIRD 3** (BGP, Routing Filters, RPKI, BFD) and **FRR** (MPLS LDP, OSPF, BFD) +
+/// Linux kernel MPLS sysctls from the engine's generic tables.
+pub fn apply_routing_from_tables(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+) -> Result<(String, String), String> {
     let cfg = routing_config_from_tables(tables);
-    let block = render_frr_config(&cfg)?;
+    let custom_inc = ensure_bird_custom_file();
+    let bird_conf = render_bird_config(&cfg, custom_inc)?;
+    let frr_block = render_frr_config(&cfg)?;
     sync_kernel_mpls_sysctls(&cfg, tables);
 
-    let frr_path = std::path::Path::new("/etc/frr/frr.conf");
+    // 1. Write & reload BIRD 3
+    let bird_path = Path::new(BIRD_CONF_PATH);
+    if let Some(parent) = bird_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write("/run/openros-bird.conf", &bird_conf);
+    if bird_path.parent().is_some_and(Path::exists) {
+        let tmp_path = Path::new("/run/openros-bird.conf.tmp");
+        let _ = std::fs::write(tmp_path, &bird_conf);
+        validate_bird_config_file(tmp_path)?;
+        let _ = std::fs::write(bird_path, &bird_conf);
+        let _ = std::fs::remove_file(tmp_path);
+        if Path::new(BIRDC_BIN).exists() && Path::new(BIRD_CTL_SOCKET).exists() {
+            let _ = Command::new(BIRDC_BIN)
+                .args(["-s", BIRD_CTL_SOCKET, "configure"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        } else if Path::new(BIRD_BIN).exists() {
+            let _ = std::fs::create_dir_all("/run/bird");
+            let _ = Command::new(BIRD_BIN)
+                .args([
+                    "-c",
+                    BIRD_CONF_PATH,
+                    "-s",
+                    BIRD_CTL_SOCKET,
+                    "-P",
+                    "/run/bird/bird.pid",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    // 2. Write & reload FRR (MPLS LDP + OSPF + BFD)
+    let frr_path = Path::new("/etc/frr/frr.conf");
     if let Some(parent) = frr_path.parent()
         && parent.exists()
     {
@@ -617,18 +1084,435 @@ pub fn apply_frr_from_tables(
             "frr defaults traditional\nhostname OpenROS\nlog file /run/openros-frr.log informational\n"
                 .into()
         });
-        let merged = merge_managed_frr_block(&existing, &block);
+        let merged = merge_managed_frr_block(&existing, &frr_block);
         let _ = std::fs::write(frr_path, &merged);
-        // Apply live via vtysh -b if FRR is running
-        let _ = std::process::Command::new("/usr/bin/vtysh")
+        let _ = Command::new("/usr/bin/vtysh")
             .arg("-b")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
     }
-    let _ = std::fs::write("/run/openros-frr.conf", &block);
-    Ok(block)
+    let _ = std::fs::write("/run/openros-frr.conf", &frr_block);
+
+    Ok((bird_conf, frr_block))
+}
+
+/// Backwards-compatible alias that applies the full Hybrid routing stack (BIRD 3 + FRR + kernel MPLS).
+pub fn apply_frr_from_tables(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+) -> Result<String, String> {
+    let (_bird, frr) = apply_routing_from_tables(tables)?;
+    Ok(frr)
+}
+
+/// Save custom BIRD 3 configuration (`/rw/etc/bird-custom.conf`), validate with `bird -p`, and
+/// reload live via `birdc configure`. Rolls back automatically on syntax error.
+pub fn save_and_reload_bird_custom(
+    content: &str,
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+) -> Result<String, String> {
+    let p = Path::new(BIRD_CUSTOM_CONF_PATH);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let prev = std::fs::read_to_string(p).unwrap_or_default();
+    std::fs::write(p, content).map_err(|e| format!("failed to write custom config: {e}"))?;
+    match apply_routing_from_tables(tables) {
+        Ok(_) => Ok(format!(
+            "Validated & reloaded BIRD 3 ({} bytes custom config)",
+            content.len()
+        )),
+        Err(e) => {
+            let _ = std::fs::write(p, prev);
+            Err(format!("BIRD 3 syntax error (rolled back): {e}"))
+        }
+    }
+}
+
+/// Parse the output of `birdc show protocols all` into structured BGP session records.
+pub fn parse_bird_protocols(output: &str) -> Vec<BirdBgpSession> {
+    let mut sessions = Vec::new();
+    let mut current: Option<BirdBgpSession> = None;
+
+    let flush = |cur: &mut Option<BirdBgpSession>, out: &mut Vec<BirdBgpSession>| {
+        if let Some(s) = cur.take() {
+            out.push(s);
+        }
+    };
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("BIRD ")
+            || trimmed.starts_with("Name ")
+            || trimmed.starts_with("Name\t")
+        {
+            continue;
+        }
+        if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') {
+            flush(&mut current, &mut sessions);
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.len() >= 4 && cols[1].eq_ignore_ascii_case("BGP") {
+                let info = if cols.len() > 5 {
+                    cols[5..].join(" ")
+                } else {
+                    String::new()
+                };
+                current = Some(BirdBgpSession {
+                    protocol: cols[0].to_string(),
+                    state: cols[3].to_string(),
+                    since: cols.get(4).copied().unwrap_or("").to_string(),
+                    info,
+                    ..Default::default()
+                });
+            }
+            continue;
+        }
+
+        let Some(ref mut s) = current else {
+            continue;
+        };
+        if let Some(rest) = trimmed.strip_prefix("Description:") {
+            s.description = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("BGP state:") {
+            s.bgp_state = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("Neighbor address:") {
+            s.neighbor_address = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("Neighbor AS:") {
+            s.neighbor_as = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = trimmed.strip_prefix("Local AS:") {
+            s.local_as = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = trimmed.strip_prefix("Neighbor ID:") {
+            s.neighbor_id = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("Hold timer:") {
+            s.hold_timer = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("Channel ") {
+            s.address_family = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("Input filter:") {
+            s.input_filter = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("Output filter:") {
+            s.output_filter = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("Routes:") {
+            for part in rest.split(',') {
+                let p = part.trim();
+                let mut it = p.split_whitespace();
+                let num = it.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+                let kind = it.next().unwrap_or("");
+                match kind {
+                    "imported" => s.imported_routes = num,
+                    "exported" => s.exported_routes = num,
+                    "preferred" => s.preferred_routes = num,
+                    _ => {}
+                }
+            }
+        }
+    }
+    flush(&mut current, &mut sessions);
+    sessions
+}
+
+fn run_birdc(args: &[&str]) -> Result<String, String> {
+    if !Path::new(BIRDC_BIN).exists() {
+        return Err("birdc is not installed".into());
+    }
+    let mut cmd = Command::new(BIRDC_BIN);
+    if Path::new(BIRD_CTL_SOCKET).exists() {
+        cmd.args(["-s", BIRD_CTL_SOCKET]);
+    }
+    cmd.args(args);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run birdc: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if out.status.success() {
+        Ok(text)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if !err.is_empty() { err } else { text })
+    }
+}
+
+/// Query live BIRD 3 BGP sessions via `birdc show protocols all`.
+pub fn live_bird_bgp_sessions() -> Vec<BirdBgpSession> {
+    if !Path::new(BIRD_CTL_SOCKET).exists() {
+        return Vec::new();
+    }
+    run_birdc(&["show", "protocols", "all"])
+        .map(|out| parse_bird_protocols(&out))
+        .unwrap_or_default()
+}
+
+/// Query live BIRD 3 daemon status + BGP sessions.
+pub fn live_bird_status() -> BirdStatus {
+    let installed = Path::new(BIRD_BIN).exists();
+    let mut st = BirdStatus {
+        installed,
+        ..Default::default()
+    };
+    if !installed || !Path::new(BIRD_CTL_SOCKET).exists() {
+        return st;
+    }
+    if let Ok(raw) = run_birdc(&["show", "status"]) {
+        st.running = raw.contains("Daemon is up and running") || raw.contains("BIRD ");
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.starts_with("BIRD ") && !t.ends_with("ready.") && st.version.is_empty() {
+                st.version = t.to_string();
+            } else if let Some(rid) = t.strip_prefix("Router ID is ") {
+                st.router_id = rid.trim().to_string();
+            } else if let Some(rec) = t.strip_prefix("Last reconfiguration on ") {
+                st.last_reconfiguration = rec.trim().to_string();
+            }
+        }
+        st.raw_status = raw;
+    }
+    st.sessions = live_bird_bgp_sessions();
+    st
+}
+
+/// Query live BIRD 3 routing table (optionally filtered by protocol name).
+pub fn live_bird_routes(protocol: Option<&str>, limit: usize) -> String {
+    if !Path::new(BIRD_CTL_SOCKET).exists() {
+        return "BIRD 3 daemon is not running (no control socket /run/bird/bird.ctl).".into();
+    }
+    let out = if let Some(p) = protocol.filter(|s| {
+        !s.trim().is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    }) {
+        run_birdc(&["show", "route", "protocol", p])
+    } else {
+        run_birdc(&["show", "route"])
+    };
+    match out {
+        Ok(txt) => txt
+            .lines()
+            .take(limit.max(20))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => format!("birdc error: {e}"),
+    }
+}
+
+/// Execute a controlled BIRD 3 management action (`configure`, `reload`, `restart`, `enable`, `disable`).
+pub fn bird_action(action: &str, protocol: Option<&str>) -> Result<String, String> {
+    let proto_ok = protocol
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
+                Ok(s)
+            } else {
+                Err(format!("invalid protocol name '{s}'"))
+            }
+        })
+        .transpose()?;
+
+    match action {
+        "configure" => run_birdc(&["configure"]),
+        "reload" => match proto_ok {
+            Some(p) => run_birdc(&["reload", p]),
+            None => run_birdc(&["reload", "all"]),
+        },
+        "restart" => match proto_ok {
+            Some(p) => run_birdc(&["restart", p]),
+            None => run_birdc(&["restart", "all"]),
+        },
+        "enable" => {
+            let p = proto_ok.ok_or_else(|| "protocol name required for enable".to_string())?;
+            run_birdc(&["enable", p])
+        }
+        "disable" => {
+            let p = proto_ok.ok_or_else(|| "protocol name required for disable".to_string())?;
+            run_birdc(&["disable", p])
+        }
+        "memory" => run_birdc(&["show", "memory"]),
+        other => Err(format!("unsupported BIRD 3 action '{other}'")),
+    }
+}
+
+fn is_process_running(name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let Some(s) = fname.to_str() else {
+            continue;
+        };
+        if !s.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(comm) = std::fs::read_to_string(ent.path().join("comm"))
+            && comm.trim() == name
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Query live FRR daemon status, MPLS LDP neighbors/bindings, OSPF neighbors, and kernel MPLS FIB.
+pub fn live_frr_status() -> FrrStatus {
+    let installed = Path::new("/usr/bin/vtysh").exists();
+    let mut daemons = BTreeMap::new();
+    for d in ["mgmtd", "zebra", "ospfd", "bfdd", "ldpd"] {
+        daemons.insert(d.to_string(), is_process_running(d));
+    }
+
+    let mut ldp_neighbors = Vec::new();
+    let mut ospf_neighbors = Vec::new();
+    let mut mpls_forwarding = Vec::new();
+    let mut ldp_bindings_raw = String::new();
+
+    if installed {
+        if let Ok(out) = Command::new("/usr/bin/vtysh")
+            .args(["-c", "show mpls ldp neighbor json"])
+            .output()
+            && out.status.success()
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            && let Some(arr) = val.get("neighbors").and_then(|v| v.as_array())
+        {
+            for item in arr {
+                let mut m = BTreeMap::new();
+                for (k, dst) in [
+                    ("peerId", "peer-id"),
+                    ("transportAddress", "transport-address"),
+                    ("state", "state"),
+                    ("uptime", "uptime"),
+                    ("afi", "afi"),
+                ] {
+                    if let Some(v) = item.get(k).and_then(|v| v.as_str()) {
+                        m.insert(dst.into(), v.to_string());
+                    }
+                }
+                ldp_neighbors.push(m);
+            }
+        }
+
+        if let Ok(out) = Command::new("/usr/bin/vtysh")
+            .args(["-c", "show ip ospf neighbor json"])
+            .output()
+            && out.status.success()
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            && let Some(neighs) = val.get("neighbors").and_then(|v| v.as_object())
+        {
+            for (rid, arr_val) in neighs {
+                if let Some(arr) = arr_val.as_array() {
+                    for item in arr {
+                        let mut m = BTreeMap::new();
+                        m.insert("router-id".into(), rid.clone());
+                        for (k, dst) in [
+                            ("address", "address"),
+                            ("ifaceName", "interface"),
+                            ("state", "state"),
+                            ("priority", "priority"),
+                            ("deadTimeMsecs", "dead-time-ms"),
+                        ] {
+                            if let Some(v) = item.get(k) {
+                                let s = v
+                                    .as_str()
+                                    .map(String::from)
+                                    .unwrap_or_else(|| v.to_string());
+                                m.insert(dst.into(), s);
+                            }
+                        }
+                        ospf_neighbors.push(m);
+                    }
+                }
+            }
+        }
+
+        if let Ok(out) = Command::new("/usr/bin/vtysh")
+            .args(["-c", "show mpls ldp binding"])
+            .output()
+            && out.status.success()
+        {
+            ldp_bindings_raw = String::from_utf8_lossy(&out.stdout).to_string();
+        }
+    }
+
+    if let Ok(out) = Command::new("/sbin/ip")
+        .args(["-M", "route", "show"])
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            let mut m = BTreeMap::new();
+            m.insert("in-label".into(), parts.first().copied().unwrap_or("").into());
+            let mut nh = String::new();
+            let mut dev = String::new();
+            let mut out_label = String::new();
+            let mut i = 1;
+            while i < parts.len() {
+                match parts[i] {
+                    "via" if i + 2 < parts.len() => {
+                        nh = parts[i + 2].to_string();
+                        i += 3;
+                    }
+                    "dev" if i + 1 < parts.len() => {
+                        dev = parts[i + 1].to_string();
+                        i += 2;
+                    }
+                    "as" if i + 1 < parts.len() => {
+                        out_label = parts[i + 1].to_string();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            m.insert("nexthop".into(), nh);
+            m.insert("interface".into(), dev);
+            m.insert("out-label".into(), out_label);
+            m.insert("raw".into(), t.to_string());
+            mpls_forwarding.push(m);
+        }
+    }
+
+    FrrStatus {
+        installed,
+        daemons,
+        ldp_neighbors,
+        ospf_neighbors,
+        mpls_forwarding,
+        ldp_bindings_raw,
+    }
+}
+
+/// Execute a controlled FRR action (`reload`, `clear_ospf`, `clear_ldp`).
+pub fn frr_action(action: &str) -> Result<String, String> {
+    if !Path::new("/usr/bin/vtysh").exists() {
+        return Err("FRR vtysh is not installed".into());
+    }
+    let args: &[&str] = match action {
+        "reload" => &["-b"],
+        "clear_ospf" => &["-c", "clear ip ospf process"],
+        "clear_ldp" => &["-c", "clear mpls ldp neighbor"],
+        other => return Err(format!("unsupported FRR action '{other}'")),
+    };
+    let out = Command::new("/usr/bin/vtysh")
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run vtysh: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        Ok(if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("FRR action '{action}' completed")
+        })
+    } else {
+        Err(if !stderr.is_empty() { stderr } else { stdout })
+    }
 }
 
 #[cfg(test)]
@@ -636,16 +1520,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_bgp_ospf_mpls_and_denies_missing_filter_chain() {
+    fn renders_hybrid_bird3_bgp_and_frr_mpls_and_denies_missing_filter_chain() {
         let cfg = RoutingConfig {
             bgp: vec![BgpConnection {
                 name: "isp1".into(),
                 local_as: 65001,
                 remote_as: 65002,
                 remote_address: "198.51.100.1".into(),
+                local_address: String::new(),
                 router_id: "10.255.0.1".into(),
+                cluster_id: String::new(),
                 input_filter: "isp-in".into(),
                 output_filter: "missing-out".into(),
+                hold_time: Some(180),
+                multihop: false,
+                passive: false,
+                next_hop_self: true,
+                route_reflector_client: false,
+                password: String::new(),
                 use_bfd: true,
                 redistribute_static: true,
                 redistribute_connected: false,
@@ -665,6 +1557,10 @@ mod tests {
                 prefix: "0.0.0.0/0".into(),
                 action: "accept".into(),
                 local_pref: Some(200),
+                med: Some(50),
+                as_path_prepend: None,
+                community: Some("65001:100".into()),
+                rule: String::new(),
                 disabled: false,
             }],
             bfd: vec![BfdConfig {
@@ -686,26 +1582,83 @@ mod tests {
             }),
         };
 
-        let block = render_frr_config(&cfg).unwrap();
-        assert!(block.contains("router bgp 65001"));
-        assert!(block.contains("neighbor 198.51.100.1 remote-as 65002"));
-        assert!(block.contains("neighbor 198.51.100.1 bfd"));
-        assert!(block.contains("redistribute static"));
-        assert!(block.contains("route-map isp-in permit 10"));
-        assert!(block.contains("set local-preference 200"));
-        // Referenced non-existent chain must explicitly deny all
-        assert!(block.contains("route-map missing-out deny 10"));
-        assert!(block.contains("router ospf"));
-        assert!(block.contains("mpls ldp"));
+        let bird = render_bird_config(&cfg, None).unwrap();
+        assert!(bird.contains("router id 10.255.0.1;"));
+        assert!(bird.contains("protocol bgp bgp_isp1"));
+        assert!(bird.contains("local as 65001;"));
+        assert!(bird.contains("neighbor 198.51.100.1 as 65002;"));
+        assert!(bird.contains("bfd on;"));
+        assert!(bird.contains("next hop self;"));
+        assert!(bird.contains("filter oros_chain_isp_in"));
+        assert!(bird.contains("bgp_local_pref = 200;"));
+        assert!(bird.contains("bgp_med = 50;"));
+        assert!(bird.contains("bgp_community.add((65001, 100));"));
+        // Referenced non-existent chain must explicitly reject all
+        assert!(bird.contains("filter oros_chain_missing_out {\n    # Referenced chain has no rules"));
+        assert!(bird.contains("protocol rpki rpki_1"));
+
+        // If real BIRD 3 binary is installed on the test host, validate syntax with `bird -p`!
+        if Path::new(BIRD_BIN).exists() {
+            let tmp = std::env::temp_dir().join("openros-test-bird3.conf");
+            std::fs::write(&tmp, &bird).unwrap();
+            let check = validate_bird_config_file(&tmp);
+            let _ = std::fs::remove_file(&tmp);
+            assert!(check.is_ok(), "bird -p rejected generated config: {check:?}\n{bird}");
+        }
+
+        // FRR owns OSPF + BFD + MPLS LDP (no router bgp collision!)
+        let frr = render_frr_config(&cfg).unwrap();
+        assert!(!frr.contains("router bgp"));
+        assert!(frr.contains("router ospf"));
+        assert!(frr.contains("mpls ldp"));
+        assert!(frr.contains("profile oros_ether1"));
 
         let existing = "hostname custom-rtr\n! manual note\n";
-        let merged = merge_managed_frr_block(existing, &block);
+        let merged = merge_managed_frr_block(existing, &frr);
         assert!(merged.starts_with("hostname custom-rtr\n! manual note\n"));
         let replaced = merge_managed_frr_block(
             &merged,
             "! BEGIN OpenROS managed routing\n! END OpenROS managed routing\n",
         );
         assert!(replaced.contains("hostname custom-rtr"));
-        assert!(!replaced.contains("router bgp 65001"));
+        assert!(!replaced.contains("mpls ldp"));
+    }
+
+    #[test]
+    fn parses_bird3_show_protocols_all() {
+        let sample = "\
+BIRD 3.1.8 ready.
+Name       Proto      Table      State  Since         Info
+device1    Device     ---        up     03:39:19.118  
+  Created:            03:39:19.118
+
+bgp_isp1   BGP        ---        up     03:39:19.118  Established
+  Description:        isp1
+  BGP state:          Established
+    Neighbor address: 198.51.100.1
+    Neighbor AS:      65002
+    Local AS:         65001
+    Neighbor ID:      10.255.0.2
+    Hold timer:       150.1/180
+  Channel ipv4
+    State:          UP
+    Routes:         142 imported, 3 exported, 140 preferred
+    Input filter:   oros_chain_isp_in
+    Output filter:  REJECT
+";
+        let parsed = parse_bird_protocols(sample);
+        assert_eq!(parsed.len(), 1);
+        let s = &parsed[0];
+        assert_eq!(s.protocol, "bgp_isp1");
+        assert_eq!(s.description, "isp1");
+        assert_eq!(s.bgp_state, "Established");
+        assert_eq!(s.neighbor_address, "198.51.100.1");
+        assert_eq!(s.neighbor_as, 65002);
+        assert_eq!(s.local_as, 65001);
+        assert_eq!(s.neighbor_id, "10.255.0.2");
+        assert_eq!(s.imported_routes, 142);
+        assert_eq!(s.exported_routes, 3);
+        assert_eq!(s.preferred_routes, 140);
+        assert_eq!(s.input_filter, "oros_chain_isp_in");
     }
 }

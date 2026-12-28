@@ -6337,11 +6337,17 @@ mod tests {
         ldp_if.add_u32(0x2C9101, 1); // ether1
         assert!(dispatch_message(&mut session, &ldp_if, &engine)[0].get_u32(SYS_ERRNO).is_none());
 
-        // 4. Verify rendered FRR config contains BOTH router bgp 65001 (inherited from instance!) and mpls ldp
+        // 4. Verify Hybrid routing configs: BIRD 3 owns BGP (inherited from instance!), FRR owns MPLS LDP
         let snap = engine.lock().unwrap().backend().snapshot();
         let cfg = openros_routing::routing_config_from_tables(&snap.generic_tables);
+        let bird = openros_routing::render_bird_config(&cfg, None).unwrap();
+        assert!(
+            bird.contains("protocol bgp bgp_peer_isp")
+                && bird.contains("local as 65001;")
+                && bird.contains("neighbor 192.168.200.254 as 65000;")
+        );
         let frr = openros_routing::render_frr_config(&cfg).unwrap();
-        assert!(frr.contains("router bgp 65001") && frr.contains("neighbor 192.168.200.254 remote-as 65000"));
+        assert!(!frr.contains("router bgp"));
         assert!(frr.contains("mpls ldp") && frr.contains("router-id 10.255.0.1") && frr.contains("interface ether1"));
     }
 }

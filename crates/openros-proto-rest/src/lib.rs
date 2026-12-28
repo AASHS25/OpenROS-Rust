@@ -456,6 +456,218 @@ pub fn handle_http_request<B: SystemBackend>(
         return handle_generic_rest(&req.method, rest_table, &req.body, engine);
     }
 
+    // Hybrid Routing (BIRD 3 BGP + FRR MPLS/OSPF) live telemetry & control endpoints for WebFig
+    if menu_path == "routing/bird/status" && req.method == "GET" {
+        let (live, tables) = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            (
+                guard.files_dir() == std::path::Path::new("/rw/files"),
+                guard.backend().snapshot().generic_tables,
+            )
+        };
+        let cfg = openros_routing::routing_config_from_tables(&tables);
+        let rendered = openros_routing::render_bird_config(
+            &cfg,
+            Some(openros_routing::BIRD_CUSTOM_CONF_PATH),
+        )
+        .unwrap_or_else(|e| format!("# render error: {e}\n"));
+        let active_conf = if live {
+            std::fs::read_to_string(openros_routing::BIRD_CONF_PATH).unwrap_or(rendered)
+        } else {
+            rendered
+        };
+        let custom_conf = if live {
+            std::fs::read_to_string(openros_routing::BIRD_CUSTOM_CONF_PATH).unwrap_or_else(|_| {
+                "# OpenROS-Rust custom BIRD 3 configuration (preserved across reloads)\n".into()
+            })
+        } else {
+            "# OpenROS-Rust custom BIRD 3 configuration (preserved across reloads)\n".into()
+        };
+        let st = if live {
+            openros_routing::live_bird_status()
+        } else {
+            openros_routing::BirdStatus::default()
+        };
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "installed": st.installed,
+                "running": st.running,
+                "version": st.version,
+                "router_id": st.router_id,
+                "last_reconfiguration": st.last_reconfiguration,
+                "raw_status": st.raw_status,
+                "sessions": st.sessions,
+                "rendered_config": active_conf,
+                "custom_config": custom_conf,
+                "config_path": openros_routing::BIRD_CONF_PATH,
+                "custom_path": openros_routing::BIRD_CUSTOM_CONF_PATH,
+            }),
+        );
+    }
+
+    if menu_path == "routing/bird/routes" && req.method == "GET" {
+        let proto = parse_query_param(&req.path, "protocol");
+        let live = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            guard.files_dir() == std::path::Path::new("/rw/files")
+        };
+        let output = if live {
+            openros_routing::live_bird_routes(proto.as_deref(), 400)
+        } else {
+            "BIRD 3 live routing table is available on a running OpenROS-Rust router.".into()
+        };
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "protocol": proto.unwrap_or_default(),
+                "output": output,
+            }),
+        );
+    }
+
+    if menu_path == "routing/bird/action" && req.method == "POST" {
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON {\"action\":\"configure|reload|restart|enable|disable|memory\"}"}),
+            );
+        };
+        let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let proto = val.get("protocol").and_then(|v| v.as_str());
+        let (live, tables) = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            (
+                guard.files_dir() == std::path::Path::new("/rw/files"),
+                guard.backend().snapshot().generic_tables,
+            )
+        };
+        if !live {
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({"ok": true, "message": format!("Simulated BIRD 3 action '{action}'")}),
+            );
+        }
+        let res = if action == "configure" {
+            openros_routing::apply_routing_from_tables(&tables)
+                .map(|_| "BIRD 3 & FRR configuration rendered, validated, and reloaded.".into())
+        } else {
+            openros_routing::bird_action(action, proto)
+        };
+        return match res {
+            Ok(msg) => HttpResponse::json(200, "OK", &json!({"ok": true, "message": msg})),
+            Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),
+        };
+    }
+
+    if menu_path == "routing/bird/custom-config" && req.method == "POST" {
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON {\"content\": \"...\"}"}),
+            );
+        };
+        let Some(content) = val.get("content").and_then(|v| v.as_str()) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "missing 'content' string"}),
+            );
+        };
+        let (live, tables) = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            (
+                guard.files_dir() == std::path::Path::new("/rw/files"),
+                guard.backend().snapshot().generic_tables,
+            )
+        };
+        let res = if live {
+            openros_routing::save_and_reload_bird_custom(content, &tables)
+        } else {
+            Ok(format!("Validated {} bytes custom BIRD 3 config (mock)", content.len()))
+        };
+        return match res {
+            Ok(msg) => HttpResponse::json(200, "OK", &json!({"ok": true, "message": msg})),
+            Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),
+        };
+    }
+
+    if menu_path == "routing/frr/status" && req.method == "GET" {
+        let (live, tables) = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            (
+                guard.files_dir() == std::path::Path::new("/rw/files"),
+                guard.backend().snapshot().generic_tables,
+            )
+        };
+        let cfg = openros_routing::routing_config_from_tables(&tables);
+        let rendered = openros_routing::render_frr_config(&cfg)
+            .unwrap_or_else(|e| format!("! render error: {e}\n"));
+        let active_conf = if live {
+            std::fs::read_to_string("/etc/frr/frr.conf").unwrap_or(rendered)
+        } else {
+            rendered
+        };
+        let st = if live {
+            openros_routing::live_frr_status()
+        } else {
+            openros_routing::FrrStatus::default()
+        };
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "installed": st.installed,
+                "daemons": st.daemons,
+                "ldp_neighbors": st.ldp_neighbors,
+                "ospf_neighbors": st.ospf_neighbors,
+                "mpls_forwarding": st.mpls_forwarding,
+                "ldp_bindings_raw": st.ldp_bindings_raw,
+                "rendered_config": active_conf,
+            }),
+        );
+    }
+
+    if menu_path == "routing/frr/action" && req.method == "POST" {
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON {\"action\":\"reload|clear_ospf|clear_ldp\"}"}),
+            );
+        };
+        let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let (live, tables) = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            (
+                guard.files_dir() == std::path::Path::new("/rw/files"),
+                guard.backend().snapshot().generic_tables,
+            )
+        };
+        if !live {
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({"ok": true, "message": format!("Simulated FRR action '{action}'")}),
+            );
+        }
+        let res = if action == "reload" {
+            openros_routing::apply_routing_from_tables(&tables)
+                .map(|_| "FRR (MPLS LDP / OSPF / BFD) configuration reloaded.".into())
+        } else {
+            openros_routing::frr_action(action)
+        };
+        return match res {
+            Ok(msg) => HttpResponse::json(200, "OK", &json!({"ok": true, "message": msg})),
+            Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),
+        };
+    }
+
     // Proxy-LB raw haproxy.cfg GET/POST endpoint for WebFig editor
     if menu_path == "tool/proxy-lb/raw-config" {
         if req.method == "GET" {
@@ -646,6 +858,16 @@ pub fn handle_http_request<B: SystemBackend>(
     }
 }
 
+fn sync_routing_if_generic<B: SystemBackend>(engine: &Engine<B>, table: &str) {
+    if engine.files_dir() != std::path::Path::new("/rw/files") {
+        return;
+    }
+    if table.starts_with("routing/") || table.starts_with("mpls/") {
+        let snap = engine.backend().snapshot();
+        let _ = openros_routing::apply_routing_from_tables(&snap.generic_tables);
+    }
+}
+
 fn handle_generic_rest<B: SystemBackend>(
     method: &str,
     rest_table: &str,
@@ -687,7 +909,10 @@ fn handle_generic_rest<B: SystemBackend>(
             };
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.add_generic_entry(rest_table, fields) {
-                Ok(id) => HttpResponse::json(201, "Created", &json!({"ret": id})),
+                Ok(id) => {
+                    sync_routing_if_generic(&guard, rest_table);
+                    HttpResponse::json(201, "Created", &json!({"ret": id}))
+                }
                 Err(e) => {
                     HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e}))
                 }
@@ -714,7 +939,10 @@ fn handle_generic_rest<B: SystemBackend>(
                 merged.insert(k, v);
             }
             match guard.set_generic_singleton(rest_table, merged) {
-                Ok(()) => HttpResponse::json(200, "OK", &json!({"ok": true})),
+                Ok(()) => {
+                    sync_routing_if_generic(&guard, rest_table);
+                    HttpResponse::json(200, "OK", &json!({"ok": true}))
+                }
                 Err(e) => {
                     HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e}))
                 }
@@ -738,7 +966,10 @@ fn handle_generic_rest<B: SystemBackend>(
             let id = percent_decode(raw_id);
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.set_generic_entry(table, &id, fields) {
-                Ok(()) => HttpResponse::json(200, "OK", &json!({"ok": true})),
+                Ok(()) => {
+                    sync_routing_if_generic(&guard, table);
+                    HttpResponse::json(200, "OK", &json!({"ok": true}))
+                }
                 Err(e) => {
                     HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e}))
                 }
@@ -755,7 +986,10 @@ fn handle_generic_rest<B: SystemBackend>(
             let id = percent_decode(raw_id);
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.remove_generic_entry(table, &id) {
-                Ok(()) => HttpResponse::json(200, "OK", &json!({"ok": true})),
+                Ok(()) => {
+                    sync_routing_if_generic(&guard, table);
+                    HttpResponse::json(200, "OK", &json!({"ok": true}))
+                }
                 Err(e) => {
                     HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e}))
                 }
@@ -1183,6 +1417,86 @@ mod tests {
         let ui_html =
             String::from_utf8_lossy(&handle_http_request(&req_ui, &engine, &auth).body).to_string();
         assert!(ui_html.contains("Proxy-LB (HAProxy)"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rest_hybrid_bird3_bgp_and_frr_mpls_status() {
+        let mut eng = Engine::new(MockBackend::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "openros-routing-rest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        eng.set_files_dir(tmp_dir.clone());
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("admin", "pw123"));
+        hdrs.insert("origin".into(), "https://localhost".into());
+        hdrs.insert("x-openros-request".into(), "1".into());
+
+        // 1. Add BGP instance, connection, and MPLS LDP instance via generic REST
+        let req_bi = HttpRequest {
+            method: "PUT".into(),
+            path: "/rest/generic/routing/bgp/instance".into(),
+            headers: hdrs.clone(),
+            body: br#"{"name":"core-bgp","as":"65001","router-id":"10.255.0.1"}"#.to_vec(),
+        };
+        assert_eq!(handle_http_request(&req_bi, &engine, &auth).status, 201);
+
+        let req_bc = HttpRequest {
+            method: "PUT".into(),
+            path: "/rest/generic/routing/bgp/connection".into(),
+            headers: hdrs.clone(),
+            body: br#"{"name":"isp-up","instance":"core-bgp","remote-address":"198.51.100.1","remote-as":"65002"}"#.to_vec(),
+        };
+        assert_eq!(handle_http_request(&req_bc, &engine, &auth).status, 201);
+
+        let req_ldp = HttpRequest {
+            method: "PUT".into(),
+            path: "/rest/generic/mpls/ldp".into(),
+            headers: hdrs.clone(),
+            body: br#"{"lsr-id":"10.255.0.1","transport-addresses":"10.255.0.1"}"#.to_vec(),
+        };
+        assert_eq!(handle_http_request(&req_ldp, &engine, &auth).status, 201);
+
+        // 2. GET /rest/routing/bird/status renders BIRD 3 BGP config
+        let req_bird = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/routing/bird/status".into(),
+            headers: hdrs.clone(),
+            body: Vec::new(),
+        };
+        let resp_bird = handle_http_request(&req_bird, &engine, &auth);
+        assert_eq!(resp_bird.status, 200);
+        let bird_body = String::from_utf8_lossy(&resp_bird.body);
+        assert!(bird_body.contains("protocol bgp bgp_isp_up") && bird_body.contains("local as 65001;"));
+
+        // 3. GET /rest/routing/frr/status renders FRR MPLS LDP config without router bgp
+        let req_frr = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/routing/frr/status".into(),
+            headers: hdrs.clone(),
+            body: Vec::new(),
+        };
+        let resp_frr = handle_http_request(&req_frr, &engine, &auth);
+        assert_eq!(resp_frr.status, 200);
+        let frr_body = String::from_utf8_lossy(&resp_frr.body);
+        assert!(frr_body.contains("mpls ldp") && !frr_body.contains("router bgp"));
+
+        // 4. WebFig HTML includes BIRD 3 & FRR panels
+        let req_ui = HttpRequest {
+            method: "GET".into(),
+            path: "/webfig/".into(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let ui_html =
+            String::from_utf8_lossy(&handle_http_request(&req_ui, &engine, &auth).body).to_string();
+        assert!(ui_html.contains("BGP (BIRD 3)") && ui_html.contains("MPLS / LDP (FRR)"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
