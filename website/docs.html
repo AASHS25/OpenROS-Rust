@@ -371,7 +371,7 @@
           </svg>
           <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
         </a>
-        <span class="doc-badge">Docs v0.4.1</span>
+        <span class="doc-badge">Docs v0.4.8</span>
       </div>
       <nav class="nav-links" aria-label="Navigasi utama">
         <a href="index.html">Beranda</a>
@@ -396,11 +396,13 @@
 
       <div class="sb-group">
         <div class="sb-group-title">Jaringan &amp; Keamanan</div>
-        <a class="sb-link" href="#jaringan-dasar">Interface, Bridge, VLAN &amp; IP</a>
-        <a class="sb-link" href="#dhcp-dns">DHCP Server &amp; DNS</a>
-        <a class="sb-link" href="#firewall-qos">Firewall (nftables) &amp; Queues</a>
+        <a class="sb-link" href="#jaringan-dasar">Interface, SFP NIC, Bridge &amp; VLAN</a>
+        <a class="sb-link" href="#dhcp-dns">DHCP Server, Relay &amp; DNS</a>
+        <a class="sb-link" href="#hotspot">Hotspot (Captive Portal)</a>
+        <a class="sb-link" href="#firewall-qos">Firewall, CGNAT, Conntrack &amp; Queues</a>
         <a class="sb-link" href="#routing">Routing Hybrid (BIRD 3 &amp; FRR)</a>
-        <a class="sb-link" href="#vpn-cert">VPN, PPPoE &amp; Certificates</a>
+        <a class="sb-link" href="#vpn-cert">Accel-PPP BRAS, VPN &amp; Certificates</a>
+        <a class="sb-link" href="#capsman">CAPsMAN Wireless Controller</a>
       </div>
 
       <div class="sb-group">
@@ -453,6 +455,8 @@
               <tr><td><strong>WinBox 4</strong></td><td><code>8291/tcp</code></td><td>Protokol EC-SRP5 + M2 TLV kompatibel dengan aplikasi WinBox 4</td></tr>
               <tr><td><strong>RouterOS Binary API</strong></td><td><code>8728/tcp</code>, <code>8729/tcp</code></td><td>Sentence API plaintext dan TLS untuk otomasi eksternal</td></tr>
               <tr><td><strong>SNMP Agent</strong></td><td><code>161/udp</code></td><td>SNMPv1/v2c (IF-MIB, ifXTable 64-bit, HOST-RESOURCES-MIB, MIKROTIK-MIB)</td></tr>
+              <tr><td><strong>CAPsMAN (CAPWAP)</strong></td><td><code>5246/udp</code>, <code>5247/udp</code></td><td>Control &amp; Data listener saat <code>CAPsMAN → Manager</code> aktif</td></tr>
+              <tr><td><strong>Accel-PPP RADIUS CoA/DM</strong></td><td><code>3799/udp</code></td><td>Disconnect-Message / Change-of-Authorization untuk BRAS PPPoE</td></tr>
             </tbody>
           </table>
         </div>
@@ -468,7 +472,7 @@
         <h2>Instalasi ISO &amp; Disk (BIOS / UEFI)</h2>
         <p>
           Unduh file ISO dari halaman <a href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>
-          (mis. <code>openros-rust-0.4.1-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
+          (mis. <code>openros-rust-0.4.8-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
           OpenROS-Rust mendukung boot <strong>Legacy BIOS (ISOLINUX)</strong> maupun <strong>UEFI (GRUB2)</strong>.
         </p>
 
@@ -558,13 +562,26 @@
           <code>/interface eoip</code>, <code>/interface vxlan</code>, <code>/interface bonding</code>,
           dan <code>/interface vrrp</code>.
         </p>
+        <h3>Dukungan Hardware NIC SFP / 10G–100G (Linux 7.3 LTS)</h3>
+        <p>
+          Kernel OpenROS-Rust v0.4.8 menyertakan driver built-in dan firmware resmi (<code>/lib/firmware</code> di initramfs &amp; rootfs) untuk kartu jaringan enterprise:
+        </p>
+        <ul>
+          <li><strong>Chelsio Communications (<code>0x1425</code>)</strong>: T1/T3/T4/T5/T6 SFP+/SFP28/QSFP (<code>cxgb3</code>, <code>cxgb4</code>, <code>cxgb4vf</code> + firmware <code>t3fw</code>/<code>t4fw</code>/<code>t5fw</code>/<code>t6fw</code>).</li>
+          <li><strong>Intel</strong>: 1G/2.5G/10G/25G/40G/100G (<code>e1000</code>, <code>e1000e</code>, <code>igb</code>, <code>igc</code>, <code>ixgbe</code>, <code>i40e</code>, <code>ice</code>).</li>
+          <li><strong>Mellanox / NVIDIA</strong>: ConnectX-3/4/5/6/7 (<code>mlx4_en</code>, <code>mlx5_core_en</code>).</li>
+          <li><strong>Broadcom, Realtek, Solarflare, QLogic, Emulex, Aquantia &amp; VM</strong>: <code>tg3</code>, <code>bnx2</code>, <code>bnx2x</code>, <code>bnxt_en</code>, <code>r8169</code>, <code>sfc</code>, <code>qede</code>, <code>qlcnic</code>, <code>be2net</code>, <code>aqtion</code>, <code>vmxnet3</code>, <code>virtio_net</code>, USB Ethernet, plus <code>CONFIG_SFP</code> &amp; <code>CONFIG_PHYLINK</code>.</li>
+        </ul>
       </section>
 
       <!-- 5. DHCP & DNS -->
       <section id="dhcp-dns">
-        <h2>DHCP Server &amp; DNS</h2>
+        <h2>DHCP Server, DHCP Relay &amp; DNS</h2>
 
         <h3>DHCP Client (WAN Otomatis)</h3>
+        <p>
+          DHCP Client mempertahankan IP statis yang sudah terpasang pada interface yang sama (tidak menghapus IP statis saat <code>deconfig</code>/renew).
+        </p>
         <div class="code-wrap">
           <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
           <pre><code>/ip dhcp-client add interface=ether1 add-default-route=yes use-peer-dns=yes</code></pre>
@@ -583,6 +600,17 @@
 /ip dhcp-server lease print</code></pre>
         </div>
 
+        <h3>DHCP Relay (RFC 2131 / RFC 3046 Option 82)</h3>
+        <p>
+          Aktifkan <strong>IP → DHCP Relay</strong> dari WinBox 4 maupun WebFig untuk meneruskan broadcast DHCP klien ke satu atau lebih DHCP Server terpusat.
+          Mendukung multi-server, <strong>Local Address / Local Address as Source IP</strong>, <strong>Delay Threshold</strong>,
+          <strong>Add Relay Info (Option 82 Circuit-ID &amp; Remote-ID)</strong>, serta penghitung live <code>Requests</code> &amp; <code>Responses</code>.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/ip dhcp-relay add name=relay1 interface=ether2 dhcp-server=10.10.0.2 local-address=192.168.50.1 add-relay-info=yes relay-info-remote-id=router-core-1</code></pre>
+        </div>
+
         <h3>DNS Resolver &amp; Static Entry</h3>
         <p>
           Pengaturan <code>/ip dns set servers=...</code> otomatis disinkronkan ke <code>/etc/resolv.conf</code>
@@ -596,12 +624,29 @@
         </div>
       </section>
 
+      <!-- 5b. Hotspot Captive Portal -->
+      <section id="hotspot">
+        <h2>Hotspot (Captive Portal)</h2>
+        <p>
+          OpenROS-Rust menyertakan engine <strong>IP → Hotspot</strong> lengkap dengan intersepsi <code>nftables</code>
+          (<code>table ip openros_hotspot</code>), halaman login mobile-friendly di <code>/hotspot/login</code> (plus
+          <code>/hotspot/status</code> &amp; <code>/hotspot/logout</code>), auto-redirect OS Captive Portal probe
+          (<code>/generate_204</code>, <code>/hotspot-detect.html</code>, <code>/connecttest.txt</code>, <code>/ncsi.txt</code>),
+          serta integrasi opsional ke <strong>RADIUS User Manager</strong>.
+        </p>
+        <ul>
+          <li><strong>WinBox 4</strong>: Gunakan wizard 9 langkah <strong>IP → Hotspot → Hotspot Setup</strong>, serta seluruh 11 tab (<strong>Servers</strong>, <strong>Server Profiles</strong>, <strong>Users</strong>, <strong>User Profiles</strong>, <strong>Active</strong>, <strong>Hosts</strong>, <strong>IP Bindings</strong>, <strong>Service Ports</strong>, <strong>Walled Garden</strong>, <strong>Walled Garden IP List</strong>, <strong>Cookies</strong>).</li>
+          <li><strong>WebFig</strong>: Buka <strong>IP → Hotspot → Hotspot Setup</strong> untuk konfigurasi otomatis 1-klik (IP, Pool, Masquerade, DNS, Profile, Server, User pertama, dan aturan <code>nftables</code>).</li>
+        </ul>
+      </section>
+
       <!-- 6. Firewall & QoS -->
       <section id="firewall-qos">
-        <h2>Firewall (nftables) &amp; Queues (QoS)</h2>
+        <h2>Firewall (nftables), Conntrack/CGNAT &amp; Queues (QoS)</h2>
         <p>
           Seluruh aturan <code>filter</code>, <code>nat</code>, <code>mangle</code>, <code>raw</code>, dan
           <code>address-list</code> (IPv4 &amp; IPv6) diterjemahkan secara atomik ke Linux <code>nftables</code>.
+          OpenROS-Rust juga melakukan <strong>auto-tuning <code>nf_conntrack_max</code> berbasis kapasitas RAM</strong> (serta konfigurasi manual di <strong>IP → Firewall → Connections → Tracking</strong>) dan mendukung aksi <strong>CGNAT</strong> (<code>netmap</code>, <code>same</code>, dan <code>masquerade to-ports</code>).
         </p>
 
         <h3>Masquerade NAT &amp; Filter Dasar</h3>
@@ -692,7 +737,7 @@
 
       <!-- 8. VPN & Certificates -->
       <section id="vpn-cert">
-        <h2>VPN, PPPoE &amp; Certificates</h2>
+        <h2>Accel-PPP BRAS, VPN &amp; Certificates</h2>
 
         <h3>WireGuard</h3>
         <div class="code-wrap">
@@ -718,14 +763,43 @@
           sertifikat, dan klik <strong>Export .ovpn</strong> di <strong>PPP → OVPN Server</strong> untuk mengunduh profil klien ke <code>Files</code>.
         </p>
 
-        <h3>PPP Secrets, Profiles &amp; PPPoE Server</h3>
+        <h3>PPPoE Server Carrier-Grade (Accel-PPP BRAS)</h3>
+        <p>
+          Mulai <strong>v0.4.8</strong>, <strong>PPPoE Server</strong> dijalankan oleh <strong>Accel-PPP</strong>
+          (<code>accel-pppd</code> + <code>accel-cmd</code>) — daemon BRAS multithreaded berperforma tinggi untuk ribuan sesi PPPoE.
+          Konfigurasi dari <strong>WinBox 4</strong>, <strong>WebFig</strong>, maupun <strong>CLI</strong> otomatis dirender ke
+          <code>/etc/accel-ppp.conf</code> &amp; <code>/etc/ppp/accel-chap-secrets</code> dengan <em>graceful reload</em> tanpa memutus pelanggan aktif.
+        </p>
+        <ul>
+          <li><strong>Shaper Kernel</strong>: <code>Mikrotik-Rate-Limit</code> (dari RADIUS User Manager maupun <code>rate-limit</code> di <code>/ppp/profile</code>) otomatis diterapkan via Linux <code>tc</code> HTB + Police + FQ-CoDel.</li>
+          <li><strong>RADIUS &amp; CoA/DM</strong>: Mendukung autentikasi/accounting RADIUS (<code>/ppp aaa set use-radius=yes</code>) serta <code>dae-server</code> pada UDP <code>3799</code>.</li>
+          <li><strong>Live Monitoring</strong>: Sesi aktif langsung tampil di <strong>PPP → Active</strong> (WinBox 4 &amp; WebFig) dan panel khusus <strong>PPP → Accel-PPP (BRAS)</strong> di WebFig (statistik live <code>accel-cmd show stat</code>, tabel subscriber + tombol <strong>Kick</strong>, serta preview <code>/etc/accel-ppp.conf</code>).</li>
+        </ul>
         <div class="code-wrap">
           <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
-          <pre><code>/ip pool add name=ppp-pool ranges=10.50.0.10-10.50.0.250
-/ppp profile add name=ppp-prof local-address=10.50.0.1 remote-address=ppp-pool dns-server=1.1.1.1
-/ppp secret add name=user1 password=rahasia service=any profile=ppp-prof
-/interface pppoe-server server add service-name=isp-pppoe interface=ether2 default-profile=ppp-prof</code></pre>
+          <pre><code>/ip pool add name=ppp-pool ranges=100.64.0.10-100.64.0.250
+/ppp profile add name=paket-50m local-address=100.64.0.1 remote-address=ppp-pool dns-server=1.1.1.1,8.8.8.8 rate-limit=20M/50M
+/ppp secret add name=cust01 password=rahasia service=pppoe profile=paket-50m
+/interface pppoe-server server add service-name=isp-fiber interface=ether2 default-profile=paket-50m one-session-per-host=yes</code></pre>
         </div>
+      </section>
+
+      <!-- 8b. CAPsMAN -->
+      <section id="capsman">
+        <h2>CAPsMAN Wireless Controller</h2>
+        <p>
+          OpenROS-Rust menyertakan daemon kontroler <strong>CAPsMAN / CAPWAP</strong> (UDP <code>5246</code> Control &amp; <code>5247</code> Data)
+          yang terintegrasi penuh dengan seluruh tab <strong>CAPsMAN</strong> di WinBox 4 (termasuk <strong>CAP Interface</strong>,
+          <strong>Provisioning</strong>, <strong>Configurations</strong>, <strong>Channels</strong>, <strong>Datapaths</strong>,
+          <strong>Security Cfg.</strong>, <strong>Access List</strong>, <strong>Rates</strong>, <strong>Remote CAP</strong>,
+          <strong>Radio</strong>, <strong>Registration Table</strong>, <strong>Manager</strong>, dan <strong>AAA</strong>)
+          serta menu <strong>CAPsMAN</strong> 13-tab di WebFig.
+        </p>
+        <ol>
+          <li>Aktifkan kontroler di <strong>CAPsMAN → Manager → Enabled = yes</strong> (WinBox 4 atau WebFig).</li>
+          <li>Buat profil <strong>Channels</strong>, <strong>Datapaths</strong>, <strong>Security Cfg.</strong>, dan <strong>Configurations</strong> (SSID).</li>
+          <li>Tambahkan aturan <strong>Provisioning</strong> (<code>action=create-dynamic-enabled</code>) agar Remote CAP &amp; Radio yang terdeteksi otomatis dibuatkan <strong>CAP Interface</strong>.</li>
+        </ol>
       </section>
 
       <!-- 9. Monitoring & Tools -->
@@ -924,7 +998,12 @@ curl -u admin: http://192.168.88.1/rest/routing/frr/status
 curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"action":"configure"}' http://192.168.88.1/rest/routing/bird/action
 curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
-  -d '{"action":"reload"}' http://192.168.88.1/rest/routing/frr/action</code></pre>
+  -d '{"action":"reload"}' http://192.168.88.1/rest/routing/frr/action
+
+# Status live Accel-PPP (BRAS), CAPsMAN &amp; User Manager
+curl -u admin: http://192.168.88.1/rest/ppp/accel/status
+curl -u admin: http://192.168.88.1/rest/caps-man/status
+curl -u admin: http://192.168.88.1/rest/user-manager/status</code></pre>
         </div>
       </section>
 

@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.4.1-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.4.8-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -20,9 +20,23 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (v0.4.x)
+## What's New (v0.4.x — up to v0.4.8)
 
-- **Hybrid Dynamic Routing — BIRD 3 Stable (BGP) + FRR (MPLS/LDP & OSPF)**:
+- **Accel-PPP Carrier-Grade BRAS PPPoE Server (`v0.4.8`)**:
+  - Bundled `accel-pppd`, `accel-cmd`, full plugin suite (`libpppoe`, `libshaper`, `libradius`, `libippool`, `libchap-secrets`, `libvlan-mon`, `libconnlimit`), and `dictionary.mikrotik`.
+  - Auto-generates `/etc/accel-ppp.conf` and `/etc/ppp/accel-chap-secrets` from WinBox 4, WebFig, and CLI (`/interface/pppoe-server/server`, `/ppp/profile`, `/ppp/secret`, `/ppp/aaa`, `/radius`, `/ip/pool`) with graceful `accel-cmd reload`, RADIUS CoA/DM (UDP 3799), Kernel HTB + Police + FQ-CoDel shaping (`Mikrotik-Rate-Limit`), live `PPP → Active` + Kick, and the WebFig **PPP → Accel-PPP (BRAS)** dashboard.
+- **Enterprise SFP / SFP+ / SFP28 / QSFP & Multi-Gigabit NIC Drivers + Firmware (`v0.4.7`)**:
+  - Built-in Linux 7.3 LTS drivers & official `linux-firmware` blobs (bundled in initramfs + rootfs) for **Chelsio T1/T3/T4/T5/T6 (`0x1425`)**, **Intel (`igc`, `ixgbe`, `i40e`, `ice`)**, **Mellanox/NVIDIA ConnectX (`mlx4_en`, `mlx5_core_en`)**, **Broadcom (`tg3`, `bnx2`, `bnx2x`, `bnxt_en`)**, **Realtek (`r8169`)**, **Solarflare (`sfc`)**, **QLogic (`qede`, `qlcnic`)**, **Emulex (`be2net`)**, **Aquantia (`aqtion`)**, **VMware (`vmxnet3`)**, USB Ethernet, plus `CONFIG_SFP` & `CONFIG_PHYLINK`.
+- **Full CAPsMAN Wireless Controller (`v0.4.6`)**:
+  - Async RFC 5415 CAPWAP/CAPsMAN daemon on UDP `5246`/`5247`, all 16 WinBox 4 Classic CAPsMAN paths (`[88, *]`), CAP Interface (`[20, 0]` type `61`), WiFi Wave2 CAPsMAN (`[138, 16..=19]`), and a 13-tab WebFig **CAPsMAN** UI.
+- **Full IP → DHCP Relay (RFC 2131 / RFC 3046 Option 82) (`v0.4.5`)**:
+  - Native DHCPv4 Relay Agent coexisting with DHCP Server on UDP 67 with multi-server forwarding, `Delay Threshold`, `Local Address as Source IP`, Option 82 Circuit-ID/Remote-ID inject & reply stripping, live `Requests`/`Responses` counters, WinBox 4 `[23, 4]`, and WebFig UI.
+- **Full IP → Hotspot Captive Portal & DHCP Client Static-IP Fix (`v0.4.4`)**:
+  - Embedded Captive Portal (`/hotspot/login`, `/hotspot/status`, `/hotspot/logout`) with OS CNA auto-redirects, live `nftables` enforcement (`table ip openros_hotspot`, `@hs_authorized`, Walled Garden IP, IP Bindings), optional RADIUS User Manager auth, 9-step WinBox 4 **Hotspot Setup Wizard** + all 11 tabs, and 9-tab WebFig **IP → Hotspot**.
+  - Fixed DHCP Client (`udhcpc deconfig`) to preserve existing static IP addresses on the interface.
+- **WebFig User Manager, Live Check For Updates, RAM-Aware Conntrack & CGNAT (`v0.4.3`)**:
+  - Shared FreeRADIUS engine + 11-tab WebFig **User Manager** with live `radtest`, `radwho`, and logs; instant WinBox 4 **Check For Updates** refresh; RAM-aware `nf_conntrack` auto-tuning + CGNAT (`netmap`, `same`, `masquerade to-ports`).
+- **Hybrid Dynamic Routing — BIRD 3 Stable (BGP) + FRR (MPLS/LDP & OSPF) (`v0.4.1`)**:
   - **BIRD 3.1.8 (Multithreaded)** powers **BGP** (IPv4 & IPv6, Route Reflector, Multihop, Passive, Next-Hop-Self, TCP MD5, BFD, static/connected redistribution), **Routing Filters** (`local-pref`, `med`, `as-path-prepend`, `community`, explicit deny-all on missing chains), and **RPKI ROA** (`roa4`/`roa6`) with automatic `bird -p` syntax validation before `birdc configure`.
   - **FRR (`mgmtd`, `zebra`, `ospfd`, `bfdd`, `ldpd`, `vtysh`)** handles **MPLS LDP**, **OSPF**, and IGP **BFD** paired with Linux kernel MPLS dataplane sysctls (`net.mpls.platform_labels`, per-interface `input`).
   - Automatic boot replay of saved BIRD 3, FRR, and MPLS configurations during `openrosd boot-init`.
@@ -61,7 +75,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.4.1)
+├── Cargo.toml                    # Cargo workspace (v0.4.8)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend

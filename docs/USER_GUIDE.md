@@ -16,6 +16,8 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 | **WinBox 4** | `8291/tcp` | Protokol EC-SRP5 + M2 TLV kompatibel WinBox 4 |
 | **RouterOS Binary API** | `8728/tcp`, `8729/tcp` | Sentence API plaintext & TLS |
 | **SNMP Agent** | `161/udp` | SNMPv1/v2c (`IF-MIB`, `ifXTable`, `HOST-RESOURCES-MIB`, `MIKROTIK-MIB`) |
+| **CAPsMAN (CAPWAP)** | `5246/udp`, `5247/udp` | Control & Data listener saat `CAPsMAN → Manager` aktif |
+| **Accel-PPP CoA/DM** | `3799/udp` | RADIUS Disconnect-Message / Change-of-Authorization untuk BRAS PPPoE |
 
 - **Login default**: username `admin`, password kosong. Ubah segera dengan:
   ```text
@@ -54,12 +56,19 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 /ip address add address=10.10.10.1/24 interface=vlan10
 ```
 
+### Dukungan Hardware NIC SFP / 10G–100G (v0.4.8)
+Kernel Linux 7.3 LTS menyertakan driver built-in + firmware resmi (`/lib/firmware` di initramfs & rootfs):
+- **Chelsio (`0x1425`)**: T1/T3/T4/T5/T6 (`cxgb3`, `cxgb4`, `cxgb4vf` + firmware `t3fw`/`t4fw`/`t5fw`/`t6fw`)
+- **Intel**: `e1000`, `e1000e`, `igb`, `igc` (2.5G), `ixgbe` (10G SFP+), `i40e` (X710/XL710), `ice` (E810 25G/100G)
+- **Mellanox / NVIDIA**: ConnectX-3/4/5/6/7 (`mlx4_en`, `mlx5_core_en`)
+- **Broadcom, Realtek, Solarflare, QLogic, Emulex, Aquantia, VMware**: `tg3`, `bnx2`, `bnx2x`, `bnxt_en`, `r8169`, `sfc`, `qede`, `qlcnic`, `be2net`, `aqtion`, `vmxnet3`, USB Ethernet, plus `CONFIG_SFP` & `CONFIG_PHYLINK`.
+
 ---
 
-## 4. DHCP & DNS
+## 4. DHCP Server, DHCP Relay, Hotspot & DNS
 
 ```text
-# DHCP Client (WAN)
+# DHCP Client (WAN — otomatis mempertahankan IP statis pada interface yang sama)
 /ip dhcp-client add interface=ether1 add-default-route=yes use-peer-dns=yes
 
 # DHCP Server (LAN) — atau gunakan WinBox: IP -> DHCP Server -> DHCP Setup
@@ -67,18 +76,26 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 /ip dhcp-server network add address=192.168.88.0/24 gateway=192.168.88.1 dns-server=192.168.88.1,1.1.1.1
 /ip dhcp-server add name=dhcp-lan interface=ether2 address-pool=lan-pool lease-time=10m
 
+# DHCP Relay (RFC 2131 / RFC 3046 Option 82)
+/ip dhcp-relay add name=relay1 interface=ether2 dhcp-server=10.10.0.2 local-address=192.168.50.1 add-relay-info=yes relay-info-remote-id=router-core-1
+
 # DNS Resolver & Static Entry (otomatis sinkron ke /etc/resolv.conf)
 /ip dns set servers=1.1.1.1,8.8.8.8 allow-remote-requests=yes
 /ip dns static add name=router.lan address=192.168.88.1
 ```
 
+### Hotspot (Captive Portal)
+- **WinBox 4**: Gunakan **IP → Hotspot → Hotspot Setup** (wizard 9 langkah) serta seluruh 11 tab (`Servers`, `Server Profiles`, `Users`, `User Profiles`, `Active`, `Hosts`, `IP Bindings`, `Service Ports`, `Walled Garden`, `Walled Garden IP List`, `Cookies`).
+- **WebFig**: Buka **IP → Hotspot → Hotspot Setup** untuk setup 1-klik. Halaman login tersedia di `/hotspot/login` dengan auto-redirect OS CNA (`/generate_204`, `/hotspot-detect.html`, `/connecttest.txt`, `/ncsi.txt`), enforcing `nftables` (`table ip openros_hotspot`), dan integrasi opsional ke **RADIUS User Manager**.
+
 ---
 
-## 5. Firewall (nftables) & Queues (QoS)
+## 5. Firewall (nftables), Conntrack/CGNAT & Queues (QoS)
 
 ```text
-# NAT Masquerade & Filter dasar
+# NAT Masquerade, CGNAT (netmap / same / masquerade to-ports) & Filter dasar
 /ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade
+/ip firewall nat add chain=srcnat src-address=100.64.0.0/24 action=netmap to-addresses=203.0.113.0/24
 /ip firewall filter add chain=input connection-state=established,related action=accept
 /ip firewall filter add chain=forward action=fasttrack-connection connection-state=established,related
 
@@ -87,6 +104,7 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 /queue type add name=cake-wan kind=cake
 /queue tree add name=wan-down parent=global packet-mark=down-pkt queue=default-small max-limit=100M
 ```
+- **RAM-aware Conntrack**: OpenROS-Rust otomatis menyetel `nf_conntrack_max` sesuai kapasitas RAM router dan dapat disesuaikan secara live lewat **IP → Firewall → Connections → Tracking** (WinBox 4 & WebFig).
 
 ---
 
@@ -130,12 +148,16 @@ Seluruh menu ini juga dapat dikelola dari **WinBox 4** (`Routing → BGP`, `Rout
 /certificate sign vpn-cert
 /interface ovpn-server server add name=ovpn1 port=1194 mode=ip protocol=tcp default-profile=default certificate=vpn-cert
 
-# PPP & PPPoE Server
-/ip pool add name=ppp-pool ranges=10.50.0.10-10.50.0.250
-/ppp profile add name=ppp-prof local-address=10.50.0.1 remote-address=ppp-pool dns-server=1.1.1.1
-/ppp secret add name=user1 password=rahasia service=any profile=ppp-prof
-/interface pppoe-server server add service-name=isp-pppoe interface=ether2 default-profile=ppp-prof
+# PPP & Accel-PPP BRAS PPPoE Server (accel-pppd + shaper HTB/Police/FQ-CoDel + RADIUS CoA/DM)
+/ip pool add name=ppp-pool ranges=100.64.0.10-100.64.0.250
+/ppp profile add name=paket-50m local-address=100.64.0.1 remote-address=ppp-pool dns-server=1.1.1.1,8.8.8.8 rate-limit=20M/50M
+/ppp secret add name=cust01 password=rahasia service=pppoe profile=paket-50m
+/interface pppoe-server server add service-name=isp-fiber interface=ether2 default-profile=paket-50m one-session-per-host=yes
 ```
+Pantau sesi live, statistik `accel-cmd show stat`, preview `/etc/accel-ppp.conf`, serta tombol **Kick** melalui **WebFig → PPP → Accel-PPP (BRAS)** atau **WinBox 4 → PPP → Active**.
+
+### CAPsMAN Wireless Controller (UDP 5246/5247)
+Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk menjalankan listener CAPWAP UDP `5246`/`5247` serta mengelola seluruh profil **CAP Interface**, **Provisioning**, **Configurations**, **Channels**, **Datapaths**, **Security Cfg.**, **Access List**, **Rates**, **Remote CAP**, **Radio**, dan **Registration Table**.
 
 ---
 
@@ -221,9 +243,12 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/j
   -d '{"command":"/system resource print"}' \
   http://192.168.88.1/rest/exec
 
-# Hybrid Routing live status & reload (BIRD 3 + FRR)
+# Hybrid Routing, Accel-PPP BRAS, CAPsMAN & User Manager live status
 curl -u admin: http://192.168.88.1/rest/routing/bird/status
 curl -u admin: http://192.168.88.1/rest/routing/frr/status
+curl -u admin: http://192.168.88.1/rest/ppp/accel/status
+curl -u admin: http://192.168.88.1/rest/caps-man/status
+curl -u admin: http://192.168.88.1/rest/user-manager/status
 ```
 
 ---

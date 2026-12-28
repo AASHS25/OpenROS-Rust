@@ -611,7 +611,7 @@
     <!-- Hero Section -->
     <section class="hero">
       <div class="wrap">
-        <a class="version-pill" id="hero-version-pill" href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">v0.4.1</a>
+        <a class="version-pill" id="hero-version-pill" href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">v0.4.8</a>
 
         <h1>
           Router OS open-source,<br />
@@ -620,11 +620,12 @@
 
         <p class="hero-sub">
           Kelola lewat WebFig, console, API, atau WinBox 4. Lengkap dengan
-          BGP BIRD 3, MPLS/LDP FRR, firewall, VPN, DHCP, SNMP, dan container OCI.
+          BGP BIRD 3, MPLS/LDP FRR, Accel-PPP BRAS, CAPsMAN, Hotspot, CGNAT,
+          driver SFP 10G–100G, SNMP, dan container OCI.
         </p>
 
         <div class="cta-row">
-          <a class="btn btn-primary" id="hero-dl-btn" href="#rilis">Unduh v0.4.1</a>
+          <a class="btn btn-primary" id="hero-dl-btn" href="#rilis">Unduh v0.4.8</a>
           <a class="btn btn-secondary" href="https://github.com/dionipe/OpenROS-Rust" target="_blank" rel="noopener">Lihat source code</a>
         </div>
 
@@ -640,28 +641,28 @@
         <h2 class="section-title">Yang ada di dalamnya</h2>
         <div class="feature-grid">
           <article class="feature-card">
-            <h3>WebFig</h3>
-            <p>Antarmuka web tema terang dan gelap, dashboard Hybrid Routing BIRD 3 &amp; FRR, Safe Mode, Undo/Redo, dan Web Terminal.</p>
-          </article>
-          <article class="feature-card">
             <h3>Routing Hybrid (BIRD 3 + FRR)</h3>
             <p>BGP multithreaded, Routing Filters, &amp; RPKI dengan BIRD 3; MPLS/LDP &amp; OSPF dengan FRR + kernel MPLS.</p>
           </article>
           <article class="feature-card">
-            <h3>Container OCI</h3>
-            <p>Tarik image dari Docker Hub atau GHCR, jalankan dengan crun.</p>
+            <h3>BRAS Accel-PPP &amp; VPN</h3>
+            <p>PPPoE Server carrier-grade (Accel-PPP, shaper HTB/FQ-CoDel, RADIUS CoA/DM), WireGuard, SSTP, L2TP, PPTP, &amp; OpenVPN.</p>
           </article>
           <article class="feature-card">
-            <h3>VPN</h3>
-            <p>WireGuard, SSTP, L2TP, PPTP, OpenVPN, dan PPPoE.</p>
+            <h3>CAPsMAN &amp; Hotspot</h3>
+            <p>Controller CAPsMAN (UDP 5246/5247 + semua tab WinBox/WebFig) dan Captive Portal Hotspot berbasis nftables + RADIUS.</p>
           </article>
           <article class="feature-card">
-            <h3>Monitoring &amp; Jaringan</h3>
-            <p>SNMPv1/v2c, Torch live, NetFlow v5/v9 &amp; IPFIX, DHCP Setup Wizard, Simple Queues, dan Queue Tree.</p>
+            <h3>Firewall, CGNAT &amp; DHCP</h3>
+            <p>nftables, RAM-aware Conntrack, CGNAT (netmap/same), DHCP Server Wizard, DHCP Relay Option 82, dan Queue Tree.</p>
           </article>
           <article class="feature-card">
-            <h3>Instalasi</h3>
-            <p>Installer disk dengan boot BIOS dan UEFI, serta upgrade atomik dengan rollback.</p>
+            <h3>WebFig, User Manager &amp; Container</h3>
+            <p>WebFig lengkap dengan Safe Mode &amp; Terminal, FreeRADIUS User Manager, Proxy-LB HAProxy, dan Container OCI (crun).</p>
+          </article>
+          <article class="feature-card">
+            <h3>Hardware SFP 10G–100G &amp; Upgrade</h3>
+            <p>Driver + firmware bawaan Chelsio, Intel, Mellanox, Broadcom, Realtek, installer BIOS/UEFI, serta upgrade atomik <code>.orospkg</code>.</p>
           </article>
         </div>
       </div>
@@ -673,8 +674,9 @@
         <div class="winbox-copy">
           <h2>Cocok dengan<br />WinBox 4</h2>
           <p>
-            Kelola BGP (BIRD 3), MPLS/LDP (FRR), Routing Filters, Resources,
-            Hardware, Disks, dan menu lainnya dari aplikasi yang sudah Anda kenal.
+            Kelola BGP (BIRD 3), MPLS/LDP (FRR), Accel-PPP PPPoE, CAPsMAN,
+            Hotspot Setup, DHCP Relay, User Manager, Conntrack, Resources,
+            Hardware PCI/SFP, dan menu lainnya dari aplikasi yang sudah Anda kenal.
           </p>
         </div>
         <div class="showcase-frame">
@@ -700,18 +702,18 @@
     <!-- Releases & Modular Extra Packages -->
     <section class="section" id="rilis">
       <div class="wrap">
-        <h2 class="section-title">Rilis &amp; Paket (<span id="release-ver-label">v0.4.1</span>)</h2>
+        <h2 class="section-title">Rilis &amp; Paket (<span id="release-ver-label">v0.4.8</span>)</h2>
         <div class="release-grid">
           <div class="release-card">
             <div>
               <h3>ISO Instalasi (BIOS &amp; UEFI)</h3>
-              <p>Image bootable x86_64 untuk mesin fisik maupun VM (Proxmox, KVM, QEMU, VMware). Mendukung <code>/system install</code> ke disk.</p>
+              <p>Image bootable x86_64 untuk mesin fisik (termasuk NIC SFP Chelsio/Intel/Mellanox/Broadcom) maupun VM (Proxmox, KVM, QEMU, VMware). Mendukung <code>/system install</code> ke disk.</p>
             </div>
             <div>
-              <div class="release-meta" id="iso-name">openros-rust-0.4.1-x86_64.iso</div>
+              <div class="release-meta" id="iso-name">openros-rust-0.4.8-x86_64.iso</div>
               <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
-                <a class="btn btn-primary" id="iso-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.1/openros-rust-0.4.1-x86_64.iso">Unduh ISO</a>
-                <a class="btn btn-secondary" id="sha-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.1/SHA256SUMS">SHA256SUMS</a>
+                <a class="btn btn-primary" id="iso-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.8/openros-rust-0.4.8-x86_64.iso">Unduh ISO</a>
+                <a class="btn btn-secondary" id="sha-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.8/SHA256SUMS">SHA256SUMS</a>
               </div>
             </div>
           </div>
@@ -719,13 +721,13 @@
           <div class="release-card">
             <div>
               <h3>Paket Upgrade Core (.orospkg)</h3>
-              <p>Arsip upgrade atomik untuk router yang sudah terinstal. Upload ke menu <strong>Files</strong> lalu reboot, atau jalankan update online via CLI/WinBox.</p>
+              <p>Arsip upgrade atomik untuk router yang sudah terinstal (memperbarui kernel, initramfs, dan rootfs). Upload ke menu <strong>Files</strong> lalu reboot, atau jalankan update online via CLI/WinBox.</p>
             </div>
             <div>
-              <div class="release-meta" id="pkg-name">openros-rust-0.4.1-x86_64.orospkg</div>
+              <div class="release-meta" id="pkg-name">openros-rust-0.4.8-x86_64.orospkg</div>
               <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">
-                <a class="btn btn-primary" id="pkg-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.1/openros-rust-0.4.1-x86_64.orospkg">Unduh .orospkg</a>
-                <a class="btn btn-secondary" id="rel-page" href="https://github.com/dionipe/OpenROS-Rust/releases/tag/v0.4.1" target="_blank" rel="noopener">Catatan rilis</a>
+                <a class="btn btn-primary" id="pkg-dl" href="https://github.com/dionipe/OpenROS-Rust/releases/download/v0.4.8/openros-rust-0.4.8-x86_64.orospkg">Unduh .orospkg</a>
+                <a class="btn btn-secondary" id="rel-page" href="https://github.com/dionipe/OpenROS-Rust/releases/tag/v0.4.8" target="_blank" rel="noopener">Catatan rilis</a>
               </div>
             </div>
           </div>
@@ -861,7 +863,7 @@
           }
         }
       } catch (_) {
-        // Keep static v0.4.1 fallback links silently
+        // Keep static v0.4.8 fallback links silently
       }
     })();
   </script>
