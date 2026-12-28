@@ -409,6 +409,7 @@
         <a class="sb-link" href="#upgrade">Upgrade Sistem &amp; Rollback</a>
         <a class="sb-link" href="#extra-packages">Paket Ekstra Modular (8 Paket)</a>
         <a class="sb-link" href="#container">Container OCI (crun)</a>
+        <a class="sb-link" href="#user-manager">User Manager (FreeRADIUS)</a>
         <a class="sb-link" href="#proxy-lb">Proxy-LB (HAProxy)</a>
       </div>
 
@@ -838,7 +839,33 @@
         </div>
       </section>
 
-      <!-- 13. Proxy-LB -->
+      <!-- 13. User Manager (FreeRADIUS) -->
+      <section id="user-manager">
+        <h2>User Manager (FreeRADIUS 3.x)</h2>
+        <p>
+          Paket ekstra <code>user-manager</code> menghadirkan server AAA <strong>FreeRADIUS 3.x</strong> lengkap dengan
+          kamus atribut <strong>MikroTik</strong> (<code>Mikrotik-Rate-Limit</code>, <code>Mikrotik-Group</code>,
+          <code>Session-Timeout</code>, <code>Framed-IP-Address</code>, <code>Framed-Pool</code>) pada port
+          <code>1812/udp</code> (Auth) dan <code>1813/udp</code> (Acct).
+        </p>
+
+        <h3>Langkah Konfigurasi di WebFig (<code>#user-manager</code>)</h3>
+        <ol>
+          <li>Pasang paket ekstra lalu reboot: <code>/system package update download package=user-manager</code> &amp; <code>/system reboot</code>.</li>
+          <li>Buka menu <strong>User Manager</strong> di sidebar kiri WebFig:
+            <ul>
+              <li><strong>Limitations</strong>: Buat batas bandwidth &amp; sesi (mis. <code>limit-10m</code>, Rx/Tx <code>10000000</code> bps, Session Limit <code>0</code>).</li>
+              <li><strong>Profiles</strong> &amp; <strong>Profile Limitations</strong>: Buat paket (mis. <code>paket-10m</code>) lalu hubungkan <code>paket-10m</code> → <code>limit-10m</code>.</li>
+              <li><strong>Routers (NAS)</strong>: Daftarkan IP router klien PPPoE/HotSpot + <code>Shared Secret</code> (entri <code>127.0.0.1</code> otomatis aktif).</li>
+              <li><strong>Users</strong>: Tambah akun pelanggan (isi kolom <strong>Profile</strong> secara langsung atau lewat tab <strong>User Profiles</strong>).</li>
+            </ul>
+          </li>
+          <li>Setiap perubahan di WebFig maupun WinBox 4 otomatis menulis <code>/rw/etc/freeradius/clients.conf</code> &amp; <code>/rw/etc/freeradius/users</code> lalu me-reload FreeRADIUS.</li>
+          <li>Buka tab <strong>Overview &amp; Test</strong> untuk menguji login langsung dengan <strong><code>radtest</code></strong>, tab <strong>Sessions (Live)</strong> untuk memantau sesi aktif (<code>radwho</code>), dan tab <strong>Config &amp; Logs</strong> untuk melihat log autentikasi real-time.</li>
+        </ol>
+      </section>
+
+      <!-- 14. Proxy-LB -->
       <section id="proxy-lb">
         <h2>Proxy-LB (HAProxy)</h2>
         <p>

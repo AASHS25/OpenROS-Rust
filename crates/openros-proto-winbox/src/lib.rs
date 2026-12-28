@@ -791,6 +791,36 @@ fn snapshot_objects(objs: &[M2Message]) -> BTreeMap<u32, Vec<u8>> {
     map
 }
 
+fn build_item_event_for_path<B: SystemBackend>(
+    path: &[u32],
+    target: &[u32],
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> Option<M2Message> {
+    if path == [24, 24] {
+        let st = engine
+            .lock()
+            .expect("engine mutex poisoned")
+            .package_update_state();
+        let mut ev = M2Message::new();
+        ev.add_u32_array(SYS_TO, target.to_vec());
+        ev.add_u32_array(SYS_FROM, path.to_vec());
+        ev.add_u32(SYS_TYPE, 1);
+        windows::encode_package_update_fields(&mut ev, &st);
+        return Some(ev);
+    }
+    None
+}
+
+fn item_snapshot_for_path<B: SystemBackend>(
+    path: &[u32],
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> Option<BTreeMap<u32, Vec<u8>>> {
+    let ev = build_item_event_for_path(path, &[0, 0], engine)?;
+    let mut m = BTreeMap::new();
+    m.insert(0, ev.encode());
+    Some(m)
+}
+
 fn list_objects_for_path<B: SystemBackend>(
     session: &mut SessionState,
     path: &[u32],
@@ -824,14 +854,35 @@ fn collect_subscription_events<B: SystemBackend>(
         keys.iter().map(|(p, _)| p.clone()).collect();
 
     let mut path_data: BTreeMap<Vec<u32>, Vec<M2Message>> = BTreeMap::new();
+    let mut item_paths: std::collections::BTreeSet<Vec<u32>> = std::collections::BTreeSet::new();
     for path in unique_paths {
-        if let Some(objs) = list_objects_for_path(session, &path, engine) {
+        if item_snapshot_for_path(&path, engine).is_some() {
+            item_paths.insert(path);
+        } else if let Some(objs) = list_objects_for_path(session, &path, engine) {
             path_data.insert(path, objs);
         }
     }
 
     let mut events = Vec::new();
     for (path, target) in keys {
+        if item_paths.contains(&path) {
+            if let Some(current) = item_snapshot_for_path(&path, engine) {
+                let old = session
+                    .subscriptions
+                    .get(&(path.clone(), target.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                if current != old {
+                    session
+                        .subscriptions
+                        .insert((path.clone(), target.clone()), current);
+                    if let Some(ev) = build_item_event_for_path(&path, &target, engine) {
+                        events.push(ev);
+                    }
+                }
+            }
+            continue;
+        }
         let Some(objs) = path_data.get(&path) else {
             continue;
         };
@@ -913,8 +964,11 @@ fn dispatch_message<B: SystemBackend>(
             let path = to.to_vec();
             let tgt = target.to_vec();
             if session.subscriptions.len() < 48 {
-                let snap = list_objects_for_path(session, &path, engine)
-                    .map(|objs| snapshot_objects(&objs))
+                let snap = item_snapshot_for_path(&path, engine)
+                    .or_else(|| {
+                        list_objects_for_path(session, &path, engine)
+                            .map(|objs| snapshot_objects(&objs))
+                    })
                     .unwrap_or_default();
                 session.subscriptions.insert((path, tgt), snap);
             }
@@ -1044,7 +1098,32 @@ fn dispatch_message<B: SystemBackend>(
         }
         // System -> Packages ([24, 23]) & Check For Updates ([24, 24])
         ([24, 23], _) => vec![windows::handle_system_packages(session, msg, cmd, engine)],
-        ([24, 24], _) => vec![windows::handle_system_package_update(session, msg, cmd, engine)],
+        ([24, 24], _) => {
+            let mut replies = vec![windows::handle_system_package_update(
+                session, msg, cmd, engine,
+            )];
+            // Immediately push updated Check For Updates item state to any subscribed [24, 24] window
+            // so WinBox 4 refreshes Latest Version, Changelog, Status, and Download buttons live!
+            if matches!(cmd, 1 | 2 | 3 | 4 | STD_ITEM_SET | STD_SET) {
+                let targets: Vec<Vec<u32>> = session
+                    .subscriptions
+                    .keys()
+                    .filter(|(p, _)| p.as_slice() == [24, 24])
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                if let Some(snap) = item_snapshot_for_path(&[24, 24], engine) {
+                    for tgt in targets {
+                        session
+                            .subscriptions
+                            .insert((vec![24, 24], tgt.clone()), snap.clone());
+                        if let Some(ev) = build_item_event_for_path(&[24, 24], &tgt, engine) {
+                            replies.push(ev);
+                        }
+                    }
+                }
+            }
+            replies
+        }
         // System Reboot ([24] cmd=5), Shutdown ([24] cmd=6), & Downgrade ([24] cmd=9)
         ([24], 5) => {
             let mut guard = engine.lock().expect("engine mutex poisoned");
@@ -5790,7 +5869,13 @@ mod tests {
         assert_eq!(chk_rep[0].get_bool(STD_FINISHED), Some(true));
         assert!(chk_rep[0].get_text(0x01).unwrap_or_default().contains("extra packages: 1"));
 
-        // 5. Check For Updates [24, 24] GET + SET channel=testing
+        // 5. Check For Updates [24, 24] STD_SUBSCRIBE + SET channel=testing pushes live item update
+        let mut upd_sub = M2Message::new();
+        upd_sub.add_u32_array(SYS_TO, vec![24, 24]);
+        upd_sub.add_u32_array(SYS_FROM, vec![7, 42]);
+        upd_sub.add_u32(SYS_CMD, STD_SUBSCRIBE);
+        assert!(dispatch_message(&mut session, &upd_sub, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
         let mut upd_set = M2Message::new();
         upd_set.add_u32_array(SYS_TO, vec![24, 24]);
         upd_set.add_u32(SYS_CMD, STD_ITEM_SET);
@@ -5801,6 +5886,23 @@ mod tests {
             upd_set_rep[0].get_text(0x01).as_deref(),
             Some(env!("CARGO_PKG_VERSION"))
         );
+        // Immediate live push event to subscribed [24, 24] client window [7, 42]
+        assert_eq!(upd_set_rep.len(), 2);
+        assert_eq!(upd_set_rep[1].get_u32_array(SYS_TO), Some(&[7, 42][..]));
+        assert_eq!(upd_set_rep[1].get_u32_array(SYS_FROM), Some(&[24, 24][..]));
+        assert_eq!(upd_set_rep[1].get_u32(SYS_TYPE), Some(1));
+        assert_eq!(upd_set_rep[1].get_u32(0x0A), Some(2));
+
+        // 6. Stale older cached latest-version is automatically cleared on reload
+        {
+            let mut stale = engine.lock().unwrap().package_update_state();
+            stale.latest_version = "0.1.0".into();
+            stale.changelog = "stale old changelog".into();
+            engine.lock().unwrap().save_package_update_state(&stale).unwrap();
+            let refreshed = engine.lock().unwrap().package_update_state();
+            assert_eq!(refreshed.latest_version, env!("CARGO_PKG_VERSION"));
+            assert!(refreshed.changelog.is_empty());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

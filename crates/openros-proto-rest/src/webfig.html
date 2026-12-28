@@ -676,7 +676,7 @@ const VIEWS = {
       { id:'nat', label:'NAT', endpoint:'/rest/ip/firewall/nat', cols:[
         {k:'chain',l:'Chain'},{k:'action',l:'Action'},{k:'protocol',l:'Protocol'},{k:'src-address',l:'Src. Address'},{k:'dst-port',l:'Dst. Port'},{k:'out-interface',l:'Out. Interface'},{k:'to-addresses',l:'To Addresses'},{k:'to-ports',l:'To Ports'}
       ], fields:[
-        {k:'chain',l:'Chain',type:'select',opts:['srcnat','dstnat']},{k:'action',l:'Action',type:'select',opts:['masquerade','dst-nat','src-nat','redirect','accept']},{k:'protocol',l:'Protocol',type:'select',opts:['','tcp','udp','icmp']},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'dst-port',l:'Dst. Port'},{k:'out-interface',l:'Out. Interface'},{k:'to-addresses',l:'To Addresses'},{k:'to-ports',l:'To Ports'},{k:'comment',l:'Comment'}
+        {k:'chain',l:'Chain',type:'select',opts:['srcnat','dstnat']},{k:'action',l:'Action',type:'select',opts:['masquerade','dst-nat','src-nat','netmap','same','redirect','accept']},{k:'protocol',l:'Protocol',type:'select',opts:['','tcp','udp','icmp']},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'dst-port',l:'Dst. Port'},{k:'out-interface',l:'Out. Interface'},{k:'to-addresses',l:'To Addresses'},{k:'to-ports',l:'To Ports'},{k:'comment',l:'Comment'}
       ]},
       { id:'mangle', label:'Mangle', endpoint:'/rest/ip/firewall/mangle', cols:[
         {k:'chain',l:'Chain'},{k:'action',l:'Action'},{k:'protocol',l:'Protocol'},{k:'new-packet-mark',l:'New Packet Mark'},{k:'new-routing-mark',l:'New Routing Mark'},{k:'comment',l:'Comment'}
@@ -695,7 +695,8 @@ const VIEWS = {
       ]},
       { id:'conns', label:'Connections', endpoint:'/rest/ip/firewall/connection', readonly:true, cols:[
         {k:'protocol',l:'Protocol'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'tcp-state',l:'State'},{k:'timeout',l:'Timeout'}
-      ]}
+      ]},
+      { id:'tracking', label:'Connection Tracking', kind:'conntrack_tracking' }
     ]
   },
 
@@ -1068,29 +1069,51 @@ const VIEWS = {
   'user-manager': {
     title:'User Manager (FreeRADIUS)', icon:'users',
     tabs:[
+      { id:'overview', label:'Overview & Test', kind:'userman_overview' },
       { id:'users', label:'Users', endpoint:'/rest/generic/user-manager/user', cols:[
-        {k:'name',l:'Name'},{k:'shared-users',l:'Shared Users'},{k:'caller-id',l:'Caller ID'},{k:'comment',l:'Comment'}
+        {k:'name',l:'Username'},{k:'profile',l:'Profile'},{k:'group',l:'Group'},{k:'shared-users',l:'Shared'},{k:'ip-address',l:'Static IP'},{k:'ip-pool',l:'IP Pool'},{k:'caller-id',l:'Caller ID'},{k:'comment',l:'Comment'}
       ], fields:[
-        {k:'name',l:'Username',req:true},{k:'password',l:'Password',req:true},{k:'shared-users',l:'Shared Users',def:'1'},{k:'caller-id',l:'Caller ID'},{k:'comment',l:'Comment'}
+        {k:'name',l:'Username',req:true},{k:'password',l:'Password',req:true},{k:'profile',l:'Profile (optional quick link)',placeholder:'paket-10m'},{k:'group',l:'Group',def:'default'},{k:'shared-users',l:'Shared Users',def:'1'},{k:'ip-address',l:'Static Framed-IP (optional)',placeholder:'10.50.0.10'},{k:'ip-pool',l:'Framed-Pool (optional)',placeholder:'ppp-pool'},{k:'caller-id',l:'Caller ID (MAC/IP lock)'},{k:'comment',l:'Comment'}
       ]},
-      { id:'routers', label:'Routers (NAS)', endpoint:'/rest/generic/user-manager/router', cols:[
-        {k:'name',l:'Name'},{k:'address',l:'Address'},{k:'shared-secret',l:'Shared Secret'},{k:'coa-port',l:'CoA Port'}
+      { id:'user_profiles', label:'User Profiles', endpoint:'/rest/generic/user-manager/user-profile', cols:[
+        {k:'user',l:'User'},{k:'profile',l:'Profile'},{k:'state',l:'State'},{k:'end-time',l:'End Time'}
       ], fields:[
-        {k:'name',l:'Name',req:true,def:'router1'},{k:'address',l:'IP Address',req:true,def:'127.0.0.1'},{k:'shared-secret',l:'Shared Secret',req:true,def:'openros-radius-secret'},{k:'coa-port',l:'CoA Port',def:'3799'}
+        {k:'user',l:'Username',req:true,placeholder:'user1'},{k:'profile',l:'Profile Name',req:true,placeholder:'paket-10m'},{k:'state',l:'State',type:'select',opts:['running-active','waiting','used']},{k:'end-time',l:'End Time (optional)'}
       ]},
       { id:'profiles', label:'Profiles', endpoint:'/rest/generic/user-manager/profile', cols:[
-        {k:'name',l:'Name'},{k:'name-for-users',l:'Display Name'},{k:'validity',l:'Validity (s)'},{k:'price',l:'Price'}
+        {k:'name',l:'Name'},{k:'name-for-users',l:'Display Name'},{k:'validity',l:'Validity (s)'},{k:'price',l:'Price'},{k:'starts-when',l:'Starts When'}
       ], fields:[
-        {k:'name',l:'Name',req:true},{k:'name-for-users',l:'Display Name'},{k:'validity',l:'Validity (s)',def:'2592000'},{k:'price',l:'Price',def:'0'}
+        {k:'name',l:'Name',req:true,placeholder:'paket-10m'},{k:'name-for-users',l:'Display Name',placeholder:'Paket 10 Mbps'},{k:'validity',l:'Validity (seconds)',def:'2592000'},{k:'price',l:'Price',def:'0'},{k:'starts-when',l:'Starts When',type:'select',opts:['assigned','first-auth']}
       ]},
       { id:'limits', label:'Limitations', endpoint:'/rest/generic/user-manager/limitation', cols:[
-        {k:'name',l:'Name'},{k:'rate-limit-rx',l:'Rate Rx (bps)'},{k:'rate-limit-tx',l:'Rate Tx (bps)'},{k:'session-limit',l:'Session Limit'}
+        {k:'name',l:'Name'},{k:'rate-limit-rx',l:'Rate Rx (bps)'},{k:'rate-limit-tx',l:'Rate Tx (bps)'},{k:'session-limit',l:'Session Limit (s)'},{k:'ip-pool',l:'IP Pool'}
       ], fields:[
-        {k:'name',l:'Name',req:true},{k:'rate-limit-rx',l:'Rate Rx (bps)',def:'10000000'},{k:'rate-limit-tx',l:'Rate Tx (bps)',def:'10000000'},{k:'session-limit',l:'Session Limit (s)',def:'0'}
+        {k:'name',l:'Name',req:true,placeholder:'limit-10m'},{k:'rate-limit-rx',l:'Rate Rx (bps)',def:'10000000'},{k:'rate-limit-tx',l:'Rate Tx (bps)',def:'10000000'},{k:'session-limit',l:'Session Limit (s, 0=unlimited)',def:'0'},{k:'download-limit',l:'Download Limit (bytes, 0=unlimited)',def:'0'},{k:'upload-limit',l:'Upload Limit (bytes, 0=unlimited)',def:'0'},{k:'ip-pool',l:'Framed-Pool (optional)',placeholder:'ppp-pool'}
       ]},
+      { id:'profile_limits', label:'Profile Limitations', endpoint:'/rest/generic/user-manager/profile-limitation', cols:[
+        {k:'profile',l:'Profile'},{k:'limitation',l:'Limitation'},{k:'from-time',l:'From Time'},{k:'till-time',l:'Till Time'}
+      ], fields:[
+        {k:'profile',l:'Profile Name',req:true,placeholder:'paket-10m'},{k:'limitation',l:'Limitation Name',req:true,placeholder:'limit-10m'},{k:'from-time',l:'From Time',def:'00:00:00'},{k:'till-time',l:'Till Time',def:'23:59:59'}
+      ]},
+      { id:'routers', label:'Routers (NAS)', endpoint:'/rest/generic/user-manager/router', cols:[
+        {k:'name',l:'Name'},{k:'address',l:'Address'},{k:'shared-secret',l:'Shared Secret'},{k:'coa-port',l:'CoA Port'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'router1'},{k:'address',l:'IP Address',req:true,def:'127.0.0.1'},{k:'shared-secret',l:'Shared Secret',req:true,def:'openros-radius-secret'},{k:'coa-port',l:'CoA Port',def:'3799'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'groups', label:'Groups', endpoint:'/rest/generic/user-manager/group', cols:[
+        {k:'name',l:'Name'},{k:'outer-auths',l:'Outer Auths'},{k:'inner-auths',l:'Inner Auths'}
+      ], fields:[
+        {k:'name',l:'Group Name',req:true,def:'default'},{k:'outer-auths',l:'Outer Auths',def:'pap,chap,mschap1,mschap2'},{k:'inner-auths',l:'Inner Auths',def:'ttls-pap,ttls-chap,ttls-mschap1,ttls-mschap2,peap-mschap2'}
+      ]},
+      { id:'sessions', label:'Sessions (Live)', kind:'userman_sessions' },
+      { id:'config_logs', label:'Config & Logs', kind:'userman_config' },
       { id:'settings', label:'Settings', kind:'singleton', endpoint:'/rest/generic/user-manager/settings', fields:[
         {k:'enabled',l:'Enabled',type:'select',opts:['yes','no']},{k:'auth-port',l:'Auth Port',def:'1812'},{k:'acct-port',l:'Acct Port',def:'1813'},{k:'use-profiles',l:'Use Profiles',type:'select',opts:['yes','no']}
       ]}
+    ],
+    actions:[
+      { label:'Apply & Reload FreeRADIUS', fn:()=>reloadUserManager() },
+      { label:'Open Test Auth (radtest)', fn:()=>switchSubTab('overview') }
     ]
   },
 
@@ -1468,6 +1491,14 @@ async function refreshCurrent(){
       await renderFrrOspfNeighbors();
     }else if(tab.kind === 'frr_config'){
       await renderFrrConfig();
+    }else if(tab.kind === 'userman_overview'){
+      await renderUsermanOverview();
+    }else if(tab.kind === 'userman_sessions'){
+      await renderUsermanSessions();
+    }else if(tab.kind === 'userman_config'){
+      await renderUsermanConfig();
+    }else if(tab.kind === 'conntrack_tracking'){
+      await renderConntrackTracking();
     }else if(tab.kind === 'files'){
       await renderFilesView();
     }else if(tab.kind === 'tool_cmd'){
@@ -2167,6 +2198,220 @@ async function renderFrrConfig(){
         <pre class="code-area" style="height:200px;overflow:auto;margin:0;white-space:pre">${esc(frr.ldp_bindings_raw||'No LDP label bindings.')}</pre>
       </div>
     </div>`;
+}
+
+// ======================== User Manager (FreeRADIUS 3.x) Views ========================
+async function reloadUserManager(){
+  try{
+    const r = await api('POST','/rest/user-manager/reload',{});
+    toast(r.message || 'FreeRADIUS reloaded');
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function renderUsermanOverview(){
+  const pane = document.getElementById('content-pane');
+  const st = await api('GET','/rest/user-manager/status');
+  const statusLabel = !st.installed ? 'package not installed' : (st.running ? 'running' : 'stopped');
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px">
+        <div class="card">
+          <h3>FreeRADIUS 3.x Engine
+            <span class="badge ${st.running?'ok':''}">${esc(statusLabel)}</span>
+          </h3>
+          <div style="font-size:12px;line-height:1.9;color:var(--text-muted);margin-bottom:10px">
+            <div><b>Ports:</b> Auth <code>${st.auth_port||1812}/udp</code> &nbsp;|&nbsp; Acct <code>${st.acct_port||1813}/udp</code></div>
+            <div><b>Users:</b> <b>${st.users_count||0}</b> &nbsp;|&nbsp; <b>Routers (NAS):</b> <b>${st.routers_count||0}</b></div>
+            <div><b>Profiles:</b> <b>${st.profiles_count||0}</b> &nbsp;|&nbsp; <b>Limitations:</b> <b>${st.limitations_count||0}</b> &nbsp;|&nbsp; <b>Active Sessions:</b> <b>${(st.sessions||[]).length}</b></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" onclick="reloadUserManager()">Apply &amp; Reload FreeRADIUS</button>
+            <button class="btn" onclick="switchSubTab('users')">Manage Users</button>
+            <button class="btn" onclick="switchSubTab('routers')">NAS Routers</button>
+            <button class="btn" onclick="switchSubTab('config_logs')">Config &amp; Logs</button>
+          </div>
+          ${!st.installed ? `<p style="font-size:11.5px;color:#b45309;margin:10px 0 0">Paket ekstra <code>user-manager</code> belum terpasang. Jalankan <code>/system package update download package=user-manager</code> lalu reboot.</p>` : ''}
+        </div>
+
+        <div class="card">
+          <h3>Quick Test RADIUS Authentication (<code>radtest</code>)</h3>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
+            <div><label style="font-size:11px;display:block;margin-bottom:2px">Username</label><input id="um-t-user" class="f-in" placeholder="user1"></div>
+            <div><label style="font-size:11px;display:block;margin-bottom:2px">Password</label><input id="um-t-pass" class="f-in" type="password" placeholder="password"></div>
+            <div><label style="font-size:11px;display:block;margin-bottom:2px">RADIUS Server IP</label><input id="um-t-addr" class="f-in" value="127.0.0.1"></div>
+            <div><label style="font-size:11px;display:block;margin-bottom:2px">Shared Secret</label><input id="um-t-sec" class="f-in" value="openros-radius-secret"></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" onclick="runUsermanTestAuth()">Run radtest</button>
+          </div>
+          <pre id="um-t-out" class="code-area" style="height:110px;overflow:auto;margin:10px 0 0;white-space:pre-wrap">Click "Run radtest" to verify Access-Accept &amp; MikroTik-Rate-Limit attributes.</pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Panduan Cepat Setup User Manager di WebFig</h3>
+        <ol style="font-size:12px;color:var(--text-muted);line-height:1.75;margin:0;padding-left:18px">
+          <li><b>Limitations</b>: Buat batas bandwidth &amp; sesi (mis. <code>limit-10m</code> dengan Rx/Tx <code>10000000</code> bps).</li>
+          <li><b>Profiles</b> &amp; <b>Profile Limitations</b>: Buat paket (mis. <code>paket-10m</code>), lalu hubungkan <code>paket-10m</code> → <code>limit-10m</code> di tab <b>Profile Limitations</b>.</li>
+          <li><b>Routers (NAS)</b>: Tambahkan IP router klien (PPPoE/HotSpot) beserta <b>Shared Secret</b> (localhost <code>127.0.0.1</code> otomatis tersedia).</li>
+          <li><b>Users</b>: Tambah akun pelanggan dan isi kolom <b>Profile</b> (atau hubungkan lewat tab <b>User Profiles</b>) — FreeRADIUS otomatis me-reload konfigurasi.</li>
+          <li>Uji login langsung dari kotak <b>radtest</b> di atas untuk memastikan balasan <code>Access-Accept</code> dan atribut <code>Mikrotik-Rate-Limit</code>.</li>
+        </ol>
+      </div>
+    </div>`;
+}
+
+async function runUsermanTestAuth(){
+  const outEl = document.getElementById('um-t-out');
+  const username = document.getElementById('um-t-user').value;
+  const password = document.getElementById('um-t-pass').value;
+  const address = document.getElementById('um-t-addr').value;
+  const secret = document.getElementById('um-t-sec').value;
+  outEl.textContent = 'Running radtest...';
+  try{
+    const r = await api('POST','/rest/user-manager/test-auth',{username,password,address,secret,port:1812});
+    outEl.textContent = r.output || 'Access-Accept';
+    toast('RADIUS Access-Accept');
+  }catch(e){
+    outEl.textContent = e.message || 'Access-Reject';
+    toast('RADIUS test failed', true);
+  }
+}
+
+async function renderUsermanSessions(){
+  const pane = document.getElementById('content-pane');
+  const st = await api('GET','/rest/user-manager/status');
+  const rows = st.sessions || [];
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card" style="display:flex;justify-content:space-between;align-items:center">
+        <div><b>Active RADIUS Sessions (<code>radwho</code>):</b> ${rows.length}</div>
+        <button class="btn" onclick="renderUsermanSessions()">Refresh</button>
+      </div>
+      <div class="card" style="padding:0;overflow:auto">
+        <table class="ros-table">
+          <thead><tr><th>Login</th><th>Name</th><th>NAS Port</th><th>Protocol</th><th>When</th><th>NAS Address</th><th>Framed IP</th></tr></thead>
+          <tbody>
+            ${rows.map(r=>`<tr>
+              <td><b>${esc(r.login)}</b></td><td>${esc(r.name)}</td><td>${esc(r.nas_port)}</td><td>${esc(r.protocol)}</td><td>${esc(r.when)}</td><td><code>${esc(r.nas_address)}</code></td><td><code>${esc(r.framed_ip)}</code></td>
+            </tr>`).join('') || '<tr><td colspan="7" style="padding:20px;text-align:center;color:var(--text-muted)">No active RADIUS sessions.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+async function renderUsermanConfig(){
+  const pane = document.getElementById('content-pane');
+  const st = await api('GET','/rest/user-manager/status');
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3>Generated <code>/rw/etc/freeradius/clients.conf</code>
+          <span class="badge ${st.running?'ok':''}">${st.running?'running':'stopped'}</span>
+        </h3>
+        <pre class="code-area" style="height:170px;overflow:auto;margin:0;white-space:pre">${esc(st.clients_conf||'')}</pre>
+      </div>
+      <div class="card">
+        <h3>Generated <code>/rw/etc/freeradius/users</code></h3>
+        <pre class="code-area" style="height:200px;overflow:auto;margin:0;white-space:pre">${esc(st.users_conf||'')}</pre>
+      </div>
+      <div class="card">
+        <h3>FreeRADIUS Live Log (<code>/run/openros-user-manager.log</code>)</h3>
+        <pre class="code-area" style="height:200px;overflow:auto;margin:0;white-space:pre-wrap">${esc(st.log_tail||'')}</pre>
+        <div class="form-actions">
+          <button class="btn primary" onclick="reloadUserManager()">Sync &amp; Reload FreeRADIUS</button>
+          <button class="btn" onclick="renderUsermanConfig()">Refresh Logs</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+// ======================== Firewall Connection Tracking (nf_conntrack) ========================
+async function renderConntrackTracking(){
+  const pane = document.getElementById('content-pane');
+  const ct = await api('GET','/rest/ip/firewall/connection/tracking');
+  const pct = ct.max_entries ? Math.min(100, ((ct.total_entries||0) / ct.max_entries * 100)).toFixed(1) : '0.0';
+  const maxVal = ct.configured_max_entries ? String(ct.configured_max_entries) : 'auto';
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3>Live Netfilter Connection Tracking (<code>nf_conntrack</code>)
+          <span class="badge ok">${ct.total_entries||0} / ${ct.max_entries||0} (${pct}%)</span>
+        </h3>
+        <div style="background:#e5e7eb;border-radius:6px;height:10px;overflow:hidden;margin:8px 0 12px">
+          <div style="background:var(--accent);height:100%;width:${pct}%"></div>
+        </div>
+        <div style="display:flex;gap:20px;flex-wrap:wrap;font-size:12px;color:var(--text-muted)">
+          <div><b>IPv4 Entries:</b> ${ct.total_ipv4_entries||0}</div>
+          <div><b>IPv6 Entries:</b> ${ct.total_ipv6_entries||0}</div>
+          <div><b>Hash Buckets:</b> ${ct.hash_buckets||0}</div>
+          <div><b>RAM Auto-Recommended Max:</b> <code>${ct.recommended_max_entries||0}</code></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Conntrack Limits &amp; Timeouts</h3>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">Enabled</label>
+            <select id="ct-en" class="f-in">${['auto','yes','no'].map(o=>`<option value="${o}" ${ct.enabled===o?'selected':''}>${o}</option>`).join('')}</select></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">Max Entries (<code>auto</code> or 4096..16777216)</label>
+            <input id="ct-max" class="f-in" value="${esc(maxVal)}" placeholder="auto"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">Loose TCP Tracking</label>
+            <select id="ct-loose" class="f-in"><option value="yes" ${ct.loose_tcp_tracking?'selected':''}>yes</option><option value="no" ${!ct.loose_tcp_tracking?'selected':''}>no</option></select></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">Liberal TCP Tracking</label>
+            <select id="ct-lib" class="f-in"><option value="yes" ${ct.liberal_tcp_tracking?'selected':''}>yes</option><option value="no" ${!ct.liberal_tcp_tracking?'selected':''}>no</option></select></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">TCP Established Timeout (s)</label>
+            <input id="ct-est" class="f-in" value="${ct.tcp_established_timeout||86400}"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">TCP Syn Sent Timeout (s)</label>
+            <input id="ct-syns" class="f-in" value="${ct.tcp_syn_sent_timeout||5}"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">TCP Syn Recv Timeout (s)</label>
+            <input id="ct-synr" class="f-in" value="${ct.tcp_syn_received_timeout||5}"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">TCP Fin Wait Timeout (s)</label>
+            <input id="ct-fin" class="f-in" value="${ct.tcp_fin_wait_timeout||10}"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">TCP Close Wait Timeout (s)</label>
+            <input id="ct-cw" class="f-in" value="${ct.tcp_close_wait_timeout||10}"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">TCP Time Wait Timeout (s)</label>
+            <input id="ct-tw" class="f-in" value="${ct.tcp_time_wait_timeout||10}"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">UDP Timeout (s)</label>
+            <input id="ct-udp" class="f-in" value="${ct.udp_timeout||10}"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">UDP Stream Timeout (s)</label>
+            <input id="ct-udps" class="f-in" value="${ct.udp_stream_timeout||180}"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">ICMP Timeout (s)</label>
+            <input id="ct-icmp" class="f-in" value="${ct.icmp_timeout||10}"></div>
+          <div><label style="font-size:11px;display:block;margin-bottom:2px">Generic Timeout (s)</label>
+            <input id="ct-gen" class="f-in" value="${ct.generic_timeout||600}"></div>
+        </div>
+        <div class="form-actions" style="margin-top:12px">
+          <button class="btn primary" onclick="saveConntrackTracking()">Apply &amp; Save Conntrack Settings</button>
+          <button class="btn" onclick="renderConntrackTracking()">Refresh Live Counters</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+async function saveConntrackTracking(){
+  try{
+    const payload = {
+      'enabled': document.getElementById('ct-en').value,
+      'max-entries': document.getElementById('ct-max').value.trim() || 'auto',
+      'loose-tcp-tracking': document.getElementById('ct-loose').value,
+      'liberal-tcp-tracking': document.getElementById('ct-lib').value,
+      'tcp-established-timeout': document.getElementById('ct-est').value.trim(),
+      'tcp-syn-sent-timeout': document.getElementById('ct-syns').value.trim(),
+      'tcp-syn-received-timeout': document.getElementById('ct-synr').value.trim(),
+      'tcp-fin-wait-timeout': document.getElementById('ct-fin').value.trim(),
+      'tcp-close-wait-timeout': document.getElementById('ct-cw').value.trim(),
+      'tcp-time-wait-timeout': document.getElementById('ct-tw').value.trim(),
+      'udp-timeout': document.getElementById('ct-udp').value.trim(),
+      'udp-stream-timeout': document.getElementById('ct-udps').value.trim(),
+      'icmp-timeout': document.getElementById('ct-icmp').value.trim(),
+      'generic-timeout': document.getElementById('ct-gen').value.trim()
+    };
+    await api('POST','/rest/ip/firewall/connection/tracking', payload);
+    toast('Connection Tracking applied to kernel');
+    renderConntrackTracking();
+  }catch(e){ toast(e.message, true); }
 }
 
 async function renderFilesView(){

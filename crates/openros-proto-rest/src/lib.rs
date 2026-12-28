@@ -456,6 +456,137 @@ pub fn handle_http_request<B: SystemBackend>(
         return handle_generic_rest(&req.method, rest_table, &req.body, engine);
     }
 
+    // Firewall Connection Tracking live sysctl status & tuning endpoint for WebFig
+    if menu_path == "ip/firewall/connection/tracking" {
+        if req.method == "GET" {
+            let (live, tables) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                (
+                    guard.files_dir() == std::path::Path::new("/rw/files"),
+                    guard.backend().snapshot().generic_tables,
+                )
+            };
+            let st = openros_firewall::conntrack::read_live_conntrack(&tables, live);
+            return HttpResponse::json(200, "OK", &json!(st));
+        }
+        if req.method == "POST" {
+            let Ok(fields) = parse_json_map(&req.body) else {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": 400, "message": "expected JSON object body"}),
+                );
+            };
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let live = guard.files_dir() == std::path::Path::new("/rw/files");
+            let existing = guard
+                .backend()
+                .list_generic(openros_firewall::conntrack::CONNTRACK_TABLE);
+            let mut merged = existing.first().cloned().unwrap_or_default();
+            merged.remove(".id");
+            for (k, v) in fields {
+                merged.insert(k, v);
+            }
+            let parsed = openros_firewall::conntrack::ConntrackSettings::from_row(Some(&merged));
+            if let Err(e) = guard.set_generic_singleton(
+                openros_firewall::conntrack::CONNTRACK_TABLE,
+                parsed.to_row(),
+            ) {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": 400, "message": e}),
+                );
+            }
+            if live {
+                openros_firewall::conntrack::apply_conntrack_settings(&parsed);
+            }
+            let refreshed = openros_firewall::conntrack::read_live_conntrack(
+                &guard.backend().snapshot().generic_tables,
+                live,
+            );
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({"ok": true, "tracking": refreshed}),
+            );
+        }
+    }
+
+    // User Manager (FreeRADIUS 3.x) live telemetry, reload & radtest endpoints for WebFig
+    if menu_path == "user-manager/status" && req.method == "GET" {
+        let (live, tables) = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            (
+                guard.files_dir() == std::path::Path::new("/rw/files"),
+                guard.backend().snapshot().generic_tables,
+            )
+        };
+        let st = openros_engine::user_manager::collect_status(&tables, live);
+        return HttpResponse::json(200, "OK", &json!(st));
+    }
+
+    if menu_path == "user-manager/reload" && req.method == "POST" {
+        let (live, tables) = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            (
+                guard.files_dir() == std::path::Path::new("/rw/files"),
+                guard.backend().snapshot().generic_tables,
+            )
+        };
+        if !live {
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({"ok": true, "message": "Rendered & reloaded FreeRADIUS (mock)"}),
+            );
+        }
+        let _ = openros_engine::user_manager::sync_freeradius_from_tables(&tables);
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({"ok": true, "message": "Synced /rw/etc/freeradius/{clients.conf,users} and reloaded FreeRADIUS."}),
+        );
+    }
+
+    if menu_path == "user-manager/test-auth" && req.method == "POST" {
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON {\"username\":\"...\",\"password\":\"...\"}"}),
+            );
+        };
+        let username = val.get("username").and_then(|v| v.as_str()).unwrap_or("");
+        let password = val.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        let address = val
+            .get("address")
+            .and_then(|v| v.as_str())
+            .unwrap_or("127.0.0.1");
+        let port = val.get("port").and_then(|v| v.as_u64()).unwrap_or(1812) as u16;
+        let secret = val
+            .get("secret")
+            .and_then(|v| v.as_str())
+            .unwrap_or("openros-radius-secret");
+        let live = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            guard.files_dir() == std::path::Path::new("/rw/files")
+        };
+        if !live {
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({"ok": true, "output": format!("Simulated Access-Accept for {username}@{address}:{port}")}),
+            );
+        }
+        return match openros_engine::user_manager::test_radius_auth(
+            username, password, address, port, secret,
+        ) {
+            Ok(out) => HttpResponse::json(200, "OK", &json!({"ok": true, "output": out})),
+            Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),
+        };
+    }
+
     // Hybrid Routing (BIRD 3 BGP + FRR MPLS/OSPF) live telemetry & control endpoints for WebFig
     if menu_path == "routing/bird/status" && req.method == "GET" {
         let (live, tables) = {
@@ -865,6 +996,9 @@ fn sync_routing_if_generic<B: SystemBackend>(engine: &Engine<B>, table: &str) {
     if table.starts_with("routing/") || table.starts_with("mpls/") {
         let snap = engine.backend().snapshot();
         let _ = openros_routing::apply_routing_from_tables(&snap.generic_tables);
+    } else if table.starts_with("user-manager/") {
+        let snap = engine.backend().snapshot();
+        let _ = openros_engine::user_manager::sync_freeradius_from_tables(&snap.generic_tables);
     }
 }
 
@@ -1497,6 +1631,75 @@ mod tests {
         let ui_html =
             String::from_utf8_lossy(&handle_http_request(&req_ui, &engine, &auth).body).to_string();
         assert!(ui_html.contains("BGP (BIRD 3)") && ui_html.contains("MPLS / LDP (FRR)"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rest_user_manager_full_flow_and_status() {
+        let mut eng = Engine::new(MockBackend::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "openros-userman-rest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        eng.set_files_dir(tmp_dir.clone());
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("admin", "pw123"));
+        hdrs.insert("origin".into(), "https://localhost".into());
+        hdrs.insert("x-openros-request".into(), "1".into());
+
+        // 1. Add NAS Router, Limitation, Profile, Profile-Limitation, and User via WebFig REST
+        for (path, body) in [
+            (
+                "/rest/generic/user-manager/router",
+                r#"{"name":"nas1","address":"192.168.88.1","shared-secret":"radsec123"}"#,
+            ),
+            (
+                "/rest/generic/user-manager/limitation",
+                r#"{"name":"lim-20m","rate-limit-rx":"20000000","rate-limit-tx":"20000000","session-limit":"7200"}"#,
+            ),
+            (
+                "/rest/generic/user-manager/profile",
+                r#"{"name":"home-20m","name-for-users":"Home 20 Mbps","validity":"2592000"}"#,
+            ),
+            (
+                "/rest/generic/user-manager/profile-limitation",
+                r#"{"profile":"home-20m","limitation":"lim-20m"}"#,
+            ),
+            (
+                "/rest/generic/user-manager/user",
+                r#"{"name":"budi","password":"rahasia","profile":"home-20m","shared-users":"1"}"#,
+            ),
+        ] {
+            let req = HttpRequest {
+                method: "PUT".into(),
+                path: path.into(),
+                headers: hdrs.clone(),
+                body: body.as_bytes().to_vec(),
+            };
+            assert_eq!(handle_http_request(&req, &engine, &auth).status, 201);
+        }
+
+        // 2. GET /rest/user-manager/status returns rendered clients.conf + users with MikroTik attributes
+        let req_st = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/user-manager/status".into(),
+            headers: hdrs.clone(),
+            body: Vec::new(),
+        };
+        let resp_st = handle_http_request(&req_st, &engine, &auth);
+        assert_eq!(resp_st.status, 200);
+        let body = String::from_utf8_lossy(&resp_st.body);
+        assert!(body.contains("client nas1") && body.contains("radsec123"));
+        assert!(
+            body.contains("budi Cleartext-Password := \\\"rahasia\\\"")
+                && body.contains("Mikrotik-Rate-Limit = \\\"20000000/20000000\\\"")
+                && body.contains("Session-Timeout = 7200")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

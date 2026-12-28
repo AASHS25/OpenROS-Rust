@@ -11,6 +11,7 @@ use std::path::PathBuf;
 pub mod container;
 pub mod packages;
 pub mod proxy_lb;
+pub mod user_manager;
 
 use openros_model::{MENUS, MenuSpec, Value, resolve_prefix};
 use openros_store::{ChangeHistory, ConfigStore};
@@ -172,6 +173,8 @@ impl<B: SystemBackend> Engine<B> {
         } else {
             let _ = self.backend.add_generic(packages::UPDATE_TABLE, row)?;
         }
+        self.bump_revision();
+        self.persist_if_enabled()?;
         Ok(())
     }
 
@@ -791,6 +794,45 @@ impl<B: SystemBackend> Engine<B> {
         args: &[String],
     ) -> Result<CommandOutput, String> {
         let (positional, kv) = parse_args(args);
+        if path == openros_firewall::conntrack::CONNTRACK_TABLE {
+            let live = self.backend.backend_name() != "mock";
+            match verb {
+                "print" | "get" => {
+                    let snap = self.backend.snapshot();
+                    let st = openros_firewall::conntrack::read_live_conntrack(
+                        &snap.generic_tables,
+                        live,
+                    );
+                    let row = st.to_live_row();
+                    let mut lines = Vec::new();
+                    for (k, v) in &row {
+                        lines.push(format!("{k:>26}: {v}"));
+                    }
+                    return Ok(CommandOutput {
+                        text: format!("{}\n", lines.join("\n")),
+                        rows: vec![row],
+                    });
+                }
+                "set" => {
+                    let existing = self.backend.list_generic(path);
+                    let mut merged = existing.first().cloned().unwrap_or_default();
+                    merged.remove(".id");
+                    for (k, v) in kv {
+                        merged.insert(k, v);
+                    }
+                    let parsed = openros_firewall::conntrack::ConntrackSettings::from_row(Some(
+                        &merged,
+                    ));
+                    let normalized = parsed.to_row();
+                    self.set_generic_singleton(path, normalized)?;
+                    if live {
+                        openros_firewall::conntrack::apply_conntrack_settings(&parsed);
+                    }
+                    return Ok(CommandOutput::empty());
+                }
+                _ => {}
+            }
+        }
         match verb {
             "print" => {
                 let rows = self.backend.list_generic(path);

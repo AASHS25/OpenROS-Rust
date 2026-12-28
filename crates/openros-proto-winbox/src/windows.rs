@@ -297,8 +297,39 @@ pub(crate) fn handle_bridge_settings<B: SystemBackend>(
     _session: &SessionState,
     msg: &M2Message,
     cmd: u32,
-    _engine: &Arc<Mutex<Engine<B>>>,
+    engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
+    let encode_ct = |rep: &mut M2Message,
+                     ct: &openros_firewall::conntrack::ConntrackSettings| {
+        let en_code = match ct.enabled.as_str() {
+            "yes" => 1,
+            "no" => 2,
+            _ => 0, // auto
+        };
+        rep.add_u32(0x11, en_code);
+        rep.add_bool(0x5C, ct.loose_tcp_tracking);
+        rep.add_bool(0x190, ct.liberal_tcp_tracking);
+        // WinBox interval fields on [20, 17] use scale: 100 (10ms ticks)
+        rep.add_u32(0x02, ct.tcp_syn_sent_timeout.saturating_mul(100));
+        rep.add_u32(0x03, ct.tcp_syn_received_timeout.saturating_mul(100));
+        rep.add_u32(0x04, ct.tcp_established_timeout.saturating_mul(100));
+        rep.add_u32(0x05, ct.tcp_fin_wait_timeout.saturating_mul(100));
+        rep.add_u32(0x06, ct.tcp_close_wait_timeout.saturating_mul(100));
+        rep.add_u32(0x07, ct.tcp_last_ack_timeout.saturating_mul(100));
+        rep.add_u32(0x08, ct.tcp_time_wait_timeout.saturating_mul(100));
+        rep.add_u32(0x09, ct.tcp_close_timeout.saturating_mul(100));
+        rep.add_u32(0x5A, ct.tcp_max_retrans_timeout.saturating_mul(100));
+        rep.add_u32(0x5B, ct.tcp_unacked_timeout.saturating_mul(100));
+        rep.add_u32(0x0A, ct.udp_timeout.saturating_mul(100));
+        rep.add_u32(0x0B, ct.udp_stream_timeout.saturating_mul(100));
+        rep.add_u32(0x0C, ct.icmp_timeout.saturating_mul(100));
+        rep.add_u32(0x0D, ct.generic_timeout.saturating_mul(100));
+        rep.add_u32(0x0E, ct.max_entries);
+        rep.add_u32(0x0F, ct.total_entries);
+        rep.add_u32(0xCE, ct.total_ipv4_entries);
+        rep.add_u32(0xCF, ct.total_ipv6_entries);
+    };
+
     match cmd {
         STD_ITEM_GET | STD_GET | STD_LIST => {
             let read_flag = |path: &str| {
@@ -307,7 +338,16 @@ pub(crate) fn handle_bridge_settings<B: SystemBackend>(
                     .map(|s| s.trim() == "1")
                     .unwrap_or(false)
             };
+            let (live, tables) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.files_dir() == std::path::Path::new("/rw/files"),
+                    g.backend().snapshot().generic_tables,
+                )
+            };
+            let ct = openros_firewall::conntrack::read_live_conntrack(&tables, live);
             let mut rep = base_reply(msg);
+            // Bridge Settings fields (0x3D..0x45)
             rep.add_bool(
                 0x3D,
                 read_flag("/proc/sys/net/bridge/bridge-nf-call-iptables"),
@@ -326,9 +366,11 @@ pub(crate) fn handle_bridge_settings<B: SystemBackend>(
             rep.add_u64(0x43, 0);
             rep.add_u64(0x44, 0);
             rep.add_u64(0x45, 0);
+            // Connection Tracking fields (0x02..0x11, 0x5A..0x5C, 0xCE..0xCF, 0x190)
+            encode_ct(&mut rep, &ct);
             rep
         }
-        STD_SET => {
+        STD_SET | STD_ITEM_SET => {
             let write_flag = |path: &str, v: bool| {
                 if std::path::Path::new(path).exists() {
                     let _ = std::fs::write(path, if v { "1\n" } else { "0\n" });
@@ -344,7 +386,70 @@ pub(crate) fn handle_bridge_settings<B: SystemBackend>(
             if let Some(v) = msg.get_bool(0x3F) {
                 write_flag("/proc/sys/net/bridge/bridge-nf-filter-pppoe-tagged", v);
             }
-            base_reply(msg)
+
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let live = g.files_dir() == std::path::Path::new("/rw/files");
+            let tables = g.backend().snapshot().generic_tables;
+            let mut ct = openros_firewall::conntrack::read_live_conntrack(&tables, live);
+            let mut ct_changed = false;
+
+            if let Some(en) = msg.get_u32(0x11) {
+                ct.enabled = match en {
+                    1 => "yes",
+                    2 => "no",
+                    _ => "auto",
+                }
+                .into();
+                ct_changed = true;
+            }
+            if let Some(v) = msg.get_bool(0x5C) {
+                ct.loose_tcp_tracking = v;
+                ct_changed = true;
+            }
+            if let Some(v) = msg.get_bool(0x190) {
+                ct.liberal_tcp_tracking = v;
+                ct_changed = true;
+            }
+            let mut set_iv = |fid: u32, dst: &mut u32| {
+                if let Some(ticks) = msg.get_u32(fid) {
+                    *dst = (ticks / 100).max(1);
+                    ct_changed = true;
+                }
+            };
+            set_iv(0x02, &mut ct.tcp_syn_sent_timeout);
+            set_iv(0x03, &mut ct.tcp_syn_received_timeout);
+            set_iv(0x04, &mut ct.tcp_established_timeout);
+            set_iv(0x05, &mut ct.tcp_fin_wait_timeout);
+            set_iv(0x06, &mut ct.tcp_close_wait_timeout);
+            set_iv(0x07, &mut ct.tcp_last_ack_timeout);
+            set_iv(0x08, &mut ct.tcp_time_wait_timeout);
+            set_iv(0x09, &mut ct.tcp_close_timeout);
+            set_iv(0x5A, &mut ct.tcp_max_retrans_timeout);
+            set_iv(0x5B, &mut ct.tcp_unacked_timeout);
+            set_iv(0x0A, &mut ct.udp_timeout);
+            set_iv(0x0B, &mut ct.udp_stream_timeout);
+            set_iv(0x0C, &mut ct.icmp_timeout);
+            set_iv(0x0D, &mut ct.generic_timeout);
+            if let Some(max_e) = msg.get_u32(0x0E)
+                && max_e >= 4_096
+            {
+                ct.configured_max_entries = max_e.min(16_777_216);
+                ct.max_entries = ct.configured_max_entries;
+                ct_changed = true;
+            }
+
+            if ct_changed {
+                let _ = g.set_generic_singleton(
+                    openros_firewall::conntrack::CONNTRACK_TABLE,
+                    ct.to_row(),
+                );
+                if live {
+                    openros_firewall::conntrack::apply_conntrack_settings(&ct);
+                }
+            }
+            let mut rep = base_reply(msg);
+            encode_ct(&mut rep, &ct);
+            rep
         }
         _ => base_reply(msg),
     }
@@ -11945,11 +12050,10 @@ fn code_to_channel(code: u32) -> &'static str {
     }
 }
 
-fn encode_package_update_reply(
-    msg: &M2Message,
+pub(crate) fn encode_package_update_fields(
+    rep: &mut M2Message,
     st: &openros_engine::packages::PackageUpdateState,
-) -> M2Message {
-    let mut rep = base_reply(msg);
+) {
     rep.add_u32(0x0A, channel_to_code(&st.channel));
     rep.add_u32(0x0C, if st.mode == "http" { 1 } else { 0 });
     rep.add_u32(
@@ -11973,6 +12077,14 @@ fn encode_package_update_reply(
     rep.add_string(0x03, &st.status);
     rep.add_string(0x04, &st.changelog);
     rep.add_u32(0x05, st.state);
+}
+
+fn encode_package_update_reply(
+    msg: &M2Message,
+    st: &openros_engine::packages::PackageUpdateState,
+) -> M2Message {
+    let mut rep = base_reply(msg);
+    encode_package_update_fields(&mut rep, st);
     rep
 }
 
@@ -12036,7 +12148,14 @@ pub(crate) fn handle_system_package_update<B: SystemBackend>(
                 let _ = g.save_package_update_state(&st);
                 st
             };
-            let _ = openros_engine::packages::check_for_updates(&mut st);
+            if let Err(e) = openros_engine::packages::check_for_updates(&mut st) {
+                st.state = 0;
+                st.status = if e.starts_with("ERROR:") {
+                    e
+                } else {
+                    format!("ERROR: {e}")
+                };
+            }
             {
                 let mut g = engine.lock().expect("engine mutex poisoned");
                 let _ = g.save_package_update_state(&st);

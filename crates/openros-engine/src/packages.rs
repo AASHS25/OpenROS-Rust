@@ -174,17 +174,20 @@ impl PackageUpdateState {
                 s.state = n;
             }
         }
-        // Always reflect actual running binary version
+        // Always reflect actual running binary version and clear stale older cached release info
         s.installed_version = env!("CARGO_PKG_VERSION").to_string();
-        if s.latest_version.is_empty() || !is_newer_version(&s.latest_version, &s.installed_version)
+        if s.latest_version.is_empty() || is_newer_version(&s.installed_version, &s.latest_version)
         {
-            if s.state == 1 {
-                s.state = 0;
-                s.status = "System is already up to date".into();
-            }
-            if s.latest_version.is_empty() {
-                s.latest_version = s.installed_version.clone();
-            }
+            s.latest_version = s.installed_version.clone();
+            s.changelog.clear();
+            s.download_url.clear();
+            s.asset_name.clear();
+            s.sha256_url.clear();
+            s.state = 0;
+            s.status = "System is already up to date".into();
+        } else if !is_newer_version(&s.latest_version, &s.installed_version) && s.state == 1 {
+            s.state = 0;
+            s.status = "System is already up to date".into();
         }
         if s.status == "System is up to date"
             && let Ok(last) = fs::read_to_string(paths.upgrade_dir.join("last-status.txt"))

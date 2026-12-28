@@ -119,8 +119,16 @@ fn main() -> ExitCode {
             if let Err(err) = make_engine(config_path).and_then(|e| {
                 let snap = e.backend().snapshot();
                 let _ = openros_firewall::apply_nftables(&snap);
+                let _ = openros_firewall::conntrack::apply_conntrack_from_tables(
+                    &snap.generic_tables,
+                );
                 let _ = openros_engine::apply_qos_from_snapshot(&snap);
                 let _ = openros_routing::apply_routing_from_tables(&snap.generic_tables);
+                if std::path::Path::new(openros_engine::user_manager::FREERADIUS_BIN).exists() {
+                    let _ = openros_engine::user_manager::sync_freeradius_from_tables(
+                        &snap.generic_tables,
+                    );
+                }
                 Ok(())
             }) {
                 eprintln!("warning: boot config replay skipped ({err})");

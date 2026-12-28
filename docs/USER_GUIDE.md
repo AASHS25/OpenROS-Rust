@@ -177,6 +177,19 @@ Pasang online dengan `/system package update download package=<nama>` lalu `/sys
 | `ipv6-ra` | `radvd` IPv6 Router Advertisement (SLAAC) | WinBox & WebFig **IPv6 → ND** |
 | `extra-tools` | `iperf3`, `mtr`, `ethtool`, `socat`, `conntrack`, `lsof`, `dig` | SSH / Web Terminal |
 
+### User Manager (FreeRADIUS 3.x) di WebFig & WinBox 4
+1. Pasang paket ekstra `user-manager` lalu reboot:
+   ```text
+   /system package update download package=user-manager
+   /system reboot
+   ```
+2. Buka menu **User Manager** di WebFig (`#user-manager`) atau WinBox 4:
+   - **Limitations**: buat batas kecepatan & sesi (`rate-limit-rx`/`tx` → `Mikrotik-Rate-Limit`, `session-limit` → `Session-Timeout`, `ip-pool` → `Framed-Pool`).
+   - **Profiles** & **Profile Limitations**: buat profil paket lalu hubungkan profil ke limitation.
+   - **Routers (NAS)**: daftarkan IP router klien PPPoE/HotSpot beserta `shared-secret` (`127.0.0.1` otomatis tersedia).
+   - **Users**: buat akun pelanggan dan pilih **Profile** (atau hubungkan lewat **User Profiles**).
+3. Setiap perubahan otomatis menyinkronkan `/rw/etc/freeradius/{clients.conf,users}` dan me-reload FreeRADIUS. Uji login langsung lewat tab **Overview & Test (`radtest`)** atau pantau sesi aktif di **Sessions (Live)** dan log di **Config & Logs**.
+
 Contoh **Proxy-LB (HAProxy)** via CLI:
 ```text
 /tool proxy-lb backend add name=app_pool balance=roundrobin servers="s1=192.168.88.10:80,s2=192.168.88.11:80"

@@ -13,6 +13,8 @@ use std::str::FromStr;
 
 use openros_sys::{FirewallRuleRecord, StateSnapshot};
 
+pub mod conntrack;
+
 /// Encode an address-list name into a safe nftables set identifier (`addr_<hex>`).
 pub fn address_list_set_name(list_name: &str) -> Result<String, String> {
     if list_name.is_empty() || list_name.len() > 64 {
@@ -423,7 +425,14 @@ fn compile_rule_expr(
             }
             format!("ip ttl set {ttl}")
         }
-        ("nat", "masquerade") => "masquerade".to_string(),
+        ("nat", "masquerade") => {
+            if let Some(tp) = rule.params.get("to-ports") {
+                let (_, port_expr) = format_ports(tp)?;
+                format!("masquerade to :{port_expr}")
+            } else {
+                "masquerade".to_string()
+            }
+        }
         ("nat", "src-nat") => {
             let to = rule
                 .params
@@ -448,6 +457,55 @@ fn compile_rule_expr(
                 format!("dnat to {clean}:{port_expr}")
             } else {
                 format!("dnat to {clean}")
+            }
+        }
+        ("nat", "netmap") => {
+            let to = rule
+                .params
+                .get("to-addresses")
+                .ok_or("netmap requires to-addresses")?;
+            let clean_to = validate_ipv4_or_cidr_or_range(to)?;
+            let is_dst = rule.chain.eq_ignore_ascii_case("dstnat");
+            if clean_to.contains('/') {
+                if is_dst {
+                    let src_net = rule
+                        .params
+                        .get("dst-address")
+                        .map(|s| validate_ipv4_or_cidr_or_range(s))
+                        .transpose()?
+                        .unwrap_or_else(|| "0.0.0.0/0".into());
+                    format!("dnat ip prefix to ip daddr map {{ {src_net} : {clean_to} }}")
+                } else {
+                    let src_net = rule
+                        .params
+                        .get("src-address")
+                        .map(|s| validate_ipv4_or_cidr_or_range(s))
+                        .transpose()?
+                        .unwrap_or_else(|| "0.0.0.0/0".into());
+                    format!("snat ip prefix to ip saddr map {{ {src_net} : {clean_to} }}")
+                }
+            } else if is_dst {
+                format!("dnat to {clean_to}")
+            } else {
+                format!("snat to {clean_to}")
+            }
+        }
+        ("nat", "same") => {
+            let to = rule
+                .params
+                .get("to-addresses")
+                .ok_or("same requires to-addresses")?;
+            let clean = validate_ipv4_or_cidr_or_range(to)?;
+            let verb = if rule.chain.eq_ignore_ascii_case("dstnat") {
+                "dnat"
+            } else {
+                "snat"
+            };
+            if let Some(tp) = rule.params.get("to-ports") {
+                let (_, port_expr) = format_ports(tp)?;
+                format!("{verb} to {clean}:{port_expr} persistent")
+            } else {
+                format!("{verb} to {clean} persistent")
             }
         }
         ("nat", "redirect") => {
@@ -1125,5 +1183,50 @@ mod tests {
         let sample_json = r#"{"nftables":[{"rule":{"table":"openros","comment":"*1","expr":[{"counter":{"packets":42,"bytes":4096}}]}}]}"#;
         let cnt = parse_nft_counters_json(sample_json);
         assert_eq!(cnt.get("*1"), Some(&(42, 4096)));
+    }
+
+    #[test]
+    fn renders_cgnat_netmap_same_and_masquerade_port_ranges() {
+        let mut backend = MockBackend::new();
+
+        let mut nm_src = BTreeMap::new();
+        nm_src.insert("src-address".into(), "10.0.0.0/24".into());
+        nm_src.insert("to-addresses".into(), "198.51.100.0/24".into());
+        backend
+            .add_firewall_rule("nat", "srcnat".into(), "netmap".into(), nm_src, String::new())
+            .unwrap();
+
+        let mut nm_dst = BTreeMap::new();
+        nm_dst.insert("dst-address".into(), "198.51.100.0/24".into());
+        nm_dst.insert("to-addresses".into(), "10.0.0.0/24".into());
+        backend
+            .add_firewall_rule("nat", "dstnat".into(), "netmap".into(), nm_dst, String::new())
+            .unwrap();
+
+        let mut same = BTreeMap::new();
+        same.insert("src-address".into(), "100.64.0.0/22".into());
+        same.insert("to-addresses".into(), "203.0.113.1-203.0.113.14".into());
+        backend
+            .add_firewall_rule("nat", "srcnat".into(), "same".into(), same, String::new())
+            .unwrap();
+
+        let mut masq = BTreeMap::new();
+        masq.insert("protocol".into(), "tcp".into());
+        masq.insert("to-ports".into(), "10000-60000".into());
+        backend
+            .add_firewall_rule(
+                "nat",
+                "srcnat".into(),
+                "masquerade".into(),
+                masq,
+                String::new(),
+            )
+            .unwrap();
+
+        let script = render_nftables(&backend.snapshot()).unwrap();
+        assert!(script.contains("snat ip prefix to ip saddr map { 10.0.0.0/24 : 198.51.100.0/24 }"));
+        assert!(script.contains("dnat ip prefix to ip daddr map { 198.51.100.0/24 : 10.0.0.0/24 }"));
+        assert!(script.contains("snat to 203.0.113.1-203.0.113.14 persistent"));
+        assert!(script.contains("masquerade to :10000-60000"));
     }
 }
