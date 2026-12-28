@@ -3592,22 +3592,51 @@ CFG="/run/openros-dhcp-${interface}.cfg"
 STATE="/run/openros-dhcp-${interface}.state"
 ADD_DEFAULT_ROUTE=yes
 USE_PEER_DNS=yes
+STATIC_ADDRS=""
 [ -f "$CFG" ] && . "$CFG"
+
+OLD_ADDR=""
+OLD_GW=""
+if [ -f "$STATE" ]; then
+  OLD_ADDR="$(sed -n 's/^address=//p' "$STATE" | head -n 1)"
+  OLD_GW="$(sed -n 's/^gateway=//p' "$STATE" | head -n 1)"
+fi
+
+is_static_addr() {
+  case " $STATIC_ADDRS " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 case "$1" in
   deconfig)
-    ip addr flush dev "$interface" 2>/dev/null || true
+    if [ -n "$OLD_ADDR" ] && ! is_static_addr "$OLD_ADDR"; then
+      ip addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
+    fi
+    if [ -n "$OLD_GW" ]; then
+      ip route del default via "$OLD_GW" dev "$interface" proto dhcp 2>/dev/null || \
+      ip route del default via "$OLD_GW" dev "$interface" metric 1 2>/dev/null || true
+    fi
+    ip link set "$interface" up 2>/dev/null || true
     printf 'status=searching\naddress=\ngateway=\n' > "$STATE"
     ;;
   bound|renew)
-    MASK="${mask:-24}"
+    MASK="${mask:-${subnet:-24}}"
+    NEW_ADDR="${ip}/${MASK}"
     ip link set "$interface" up 2>/dev/null || true
-    ip addr replace "${ip}/${MASK}" dev "$interface" 2>/dev/null || true
+    if [ -n "$OLD_ADDR" ] && [ "$OLD_ADDR" != "$NEW_ADDR" ] && ! is_static_addr "$OLD_ADDR"; then
+      ip addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
+    fi
+    ip addr replace "$NEW_ADDR" dev "$interface" 2>/dev/null || true
     GW=""
     if [ -n "$router" ]; then
       GW="$(echo "$router" | awk '{print $1}')"
       if [ "$ADD_DEFAULT_ROUTE" = "yes" ]; then
-        ip route replace default via "$GW" dev "$interface" metric 1 2>/dev/null || true
+        if [ -n "$OLD_GW" ] && [ "$OLD_GW" != "$GW" ]; then
+          ip route del default via "$OLD_GW" dev "$interface" proto dhcp 2>/dev/null || true
+        fi
+        ip route replace default via "$GW" dev "$interface" proto dhcp metric 1 2>/dev/null || true
       fi
     fi
     if [ "$USE_PEER_DNS" = "yes" ] && [ -n "$dns" ]; then
@@ -3616,7 +3645,7 @@ case "$1" in
         echo "nameserver $d" >> /etc/resolv.conf
       done
     fi
-    printf 'status=bound\naddress=%s/%s\ngateway=%s\n' "$ip" "$MASK" "$GW" > "$STATE"
+    printf 'status=bound\naddress=%s\ngateway=%s\n' "$NEW_ADDR" "$GW" > "$STATE"
     ;;
 esac
 exit 0
@@ -3628,6 +3657,30 @@ exit 0
         fallback.to_string()
     }
 
+    fn current_ipv4_addrs_on_iface(iface: &str) -> Vec<String> {
+        let Ok(out) = std::process::Command::new("ip")
+            .args(["-4", "-o", "addr", "show", "dev", iface])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut it = line.split_whitespace();
+                while let Some(tok) = it.next() {
+                    if tok == "inet" {
+                        return it.next().map(String::from);
+                    }
+                }
+                None
+            })
+            .collect()
+    }
+
     fn start_udhcpc(
         iface: &str,
         add_default_route: bool,
@@ -3635,10 +3688,13 @@ exit 0
     ) -> Result<(), String> {
         stop_udhcpc(iface);
         let _ = fs::create_dir_all("/run");
+        // Record any static IPv4 addresses already present on this interface so the DHCP hook never removes them
+        let static_addrs = current_ipv4_addrs_on_iface(iface).join(" ");
         let cfg = format!(
-            "ADD_DEFAULT_ROUTE={}\nUSE_PEER_DNS={}\n",
+            "ADD_DEFAULT_ROUTE={}\nUSE_PEER_DNS={}\nSTATIC_ADDRS=\"{}\"\n",
             if add_default_route { "yes" } else { "no" },
-            if use_peer_dns { "yes" } else { "no" }
+            if use_peer_dns { "yes" } else { "no" },
+            static_addrs
         );
         let _ = fs::write(dhcp_cfg_path(iface), cfg);
         let _ = fs::write(
@@ -3689,6 +3745,50 @@ exit 0
 
     fn stop_udhcpc(iface: &str) {
         let _ = signal_udhcpc(iface, "-TERM");
+        // Clean up only the DHCP-acquired address & DHCP route (preserving all static IPs)
+        let static_addrs: Vec<String> = fs::read_to_string(dhcp_cfg_path(iface))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("STATIC_ADDRS="))
+                    .map(|v| {
+                        v.trim()
+                            .trim_matches('"')
+                            .split_whitespace()
+                            .map(String::from)
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+        if let Ok(state_txt) = fs::read_to_string(dhcp_state_path(iface)) {
+            let mut old_addr = String::new();
+            let mut old_gw = String::new();
+            for line in state_txt.lines() {
+                if let Some(a) = line.strip_prefix("address=") {
+                    old_addr = a.trim().to_string();
+                } else if let Some(g) = line.strip_prefix("gateway=") {
+                    old_gw = g.trim().to_string();
+                }
+            }
+            if !old_addr.is_empty() && !static_addrs.iter().any(|s| s == &old_addr) {
+                let _ = std::process::Command::new("ip")
+                    .args(["addr", "del", &old_addr, "dev", iface])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            if !old_gw.is_empty() {
+                let _ = std::process::Command::new("ip")
+                    .args([
+                        "route", "del", "default", "via", &old_gw, "dev", iface, "proto", "dhcp",
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
         let _ = fs::remove_file(dhcp_pid_path(iface));
         let _ = fs::remove_file(dhcp_state_path(iface));
     }

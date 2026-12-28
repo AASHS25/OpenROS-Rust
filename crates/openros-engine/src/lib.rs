@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 pub mod container;
+pub mod hotspot;
 pub mod packages;
 pub mod proxy_lb;
 pub mod user_manager;
@@ -524,6 +525,7 @@ impl<B: SystemBackend> Engine<B> {
                 ) && menu_path != "safe-mode";
                 let is_firewall_related = menu_path.starts_with("ip/firewall/")
                     || menu_path.starts_with("ipv6/firewall/")
+                    || menu_path.starts_with("ip/hotspot")
                     || menu_path.starts_with("interface/list")
                     || matches!(
                         menu_path.as_str(),

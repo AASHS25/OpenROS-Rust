@@ -935,6 +935,159 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         out.push_str("}\n");
     }
 
+    // 5. Hotspot Captive Portal (`table ip openros_hotspot`) when enabled Hotspot servers exist
+    let active_hs_ifaces: Vec<String> = state
+        .generic_tables
+        .get("ip/hotspot")
+        .map(|rows| {
+            rows.iter()
+                .filter(|r| r.get("disabled").map(String::as_str) != Some("yes"))
+                .filter_map(|r| r.get("interface").filter(|s| !s.trim().is_empty()).cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    out.push_str("\ntable ip openros_hotspot\ndelete table ip openros_hotspot\n");
+    if !active_hs_ifaces.is_empty() {
+        let mut auth_ips: Vec<String> = Vec::new();
+        let mut blocked_ips: Vec<String> = Vec::new();
+
+        if let Some(rows) = state.generic_tables.get("ip/hotspot/active") {
+            for r in rows {
+                if let Some(ip) = r.get("address")
+                    && let Ok(clean) = validate_ipv4_or_cidr_or_range(ip)
+                    && !auth_ips.contains(&clean)
+                {
+                    auth_ips.push(clean);
+                }
+            }
+        }
+        if let Some(rows) = state.generic_tables.get("ip/hotspot/ip-binding") {
+            for r in rows {
+                if r.get("disabled").map(String::as_str) == Some("yes") {
+                    continue;
+                }
+                if let Some(ip) = r.get("address")
+                    && let Ok(clean) = validate_ipv4_or_cidr_or_range(ip)
+                {
+                    match r.get("type").map(String::as_str).unwrap_or("regular") {
+                        "bypassed" => {
+                            if !auth_ips.contains(&clean) {
+                                auth_ips.push(clean);
+                            }
+                        }
+                        "blocked" => {
+                            if !blocked_ips.contains(&clean) {
+                                blocked_ips.push(clean);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        out.push_str("table ip openros_hotspot {\n");
+        out.push_str("  set hs_authorized {\n    type ipv4_addr\n    flags interval\n");
+        if !auth_ips.is_empty() {
+            out.push_str(&format!("    elements = {{ {} }}\n", auth_ips.join(", ")));
+        }
+        out.push_str("  }\n");
+        out.push_str("  set hs_blocked {\n    type ipv4_addr\n    flags interval\n");
+        if !blocked_ips.is_empty() {
+            out.push_str(&format!("    elements = {{ {} }}\n", blocked_ips.join(", ")));
+        }
+        out.push_str("  }\n");
+
+        // NAT prerouting: redirect unauthorized guest HTTP traffic to router captive portal (:80)
+        out.push_str("  chain hs_prerouting {\n");
+        out.push_str("    type nat hook prerouting priority -105; policy accept;\n");
+        for iface in &active_hs_ifaces {
+            if validate_iface_name(iface).is_err() {
+                continue;
+            }
+            out.push_str(&format!(
+                "    iifname \"{iface}\" ip saddr @hs_authorized return\n"
+            ));
+            out.push_str(&format!(
+                "    iifname \"{iface}\" ip saddr @hs_blocked return\n"
+            ));
+            // Allow walled-garden IP accept destinations without redirecting
+            if let Some(wg_rows) = state.generic_tables.get("ip/hotspot/walled-garden/ip") {
+                for r in wg_rows {
+                    if r.get("disabled").map(String::as_str) == Some("yes")
+                        || r.get("action").map(String::as_str).unwrap_or("accept") != "accept"
+                    {
+                        continue;
+                    }
+                    if let Some(dst) = r.get("dst-address")
+                        && let Ok(clean) = validate_ipv4_or_cidr_or_range(dst)
+                    {
+                        out.push_str(&format!(
+                            "    iifname \"{iface}\" ip daddr {clean} return\n"
+                        ));
+                    }
+                }
+            }
+            out.push_str(&format!(
+                "    iifname \"{iface}\" fib daddr type != local tcp dport 80 redirect to :80\n"
+            ));
+        }
+        out.push_str("  }\n");
+
+        // Forward filter: permit authorized, DNS, DHCP, and walled-garden IPs; block unauthorized guests
+        out.push_str("  chain hs_forward {\n");
+        out.push_str("    type filter hook forward priority -5; policy accept;\n");
+        for iface in &active_hs_ifaces {
+            if validate_iface_name(iface).is_err() {
+                continue;
+            }
+            out.push_str(&format!(
+                "    iifname \"{iface}\" ip saddr @hs_blocked counter drop\n"
+            ));
+            out.push_str(&format!(
+                "    iifname \"{iface}\" ct state established,related accept\n"
+            ));
+            out.push_str(&format!(
+                "    iifname \"{iface}\" udp dport {{ 53, 67 }} accept\n"
+            ));
+            out.push_str(&format!("    iifname \"{iface}\" tcp dport 53 accept\n"));
+            if let Some(wg_rows) = state.generic_tables.get("ip/hotspot/walled-garden/ip") {
+                for r in wg_rows {
+                    if r.get("disabled").map(String::as_str) == Some("yes") {
+                        continue;
+                    }
+                    let act = match r.get("action").map(String::as_str).unwrap_or("accept") {
+                        "drop" => "drop",
+                        "reject" => "reject",
+                        _ => "accept",
+                    };
+                    let mut terms = vec![format!("iifname \"{iface}\"")];
+                    if let Some(src) = r.get("src-address")
+                        && let Ok(clean) = validate_ipv4_or_cidr_or_range(src)
+                    {
+                        terms.push(format!("ip saddr {clean}"));
+                    }
+                    if let Some(dst) = r.get("dst-address")
+                        && let Ok(clean) = validate_ipv4_or_cidr_or_range(dst)
+                    {
+                        terms.push(format!("ip daddr {clean}"));
+                    }
+                    if terms.len() > 1 {
+                        terms.push(act.into());
+                        out.push_str(&format!("    {}\n", terms.join(" ")));
+                    }
+                }
+            }
+            out.push_str(&format!(
+                "    iifname \"{iface}\" ip saddr @hs_authorized accept\n"
+            ));
+            out.push_str(&format!("    iifname \"{iface}\" counter drop\n"));
+        }
+        out.push_str("  }\n");
+        out.push_str("}\n");
+    }
+
     Ok(out)
 }
 

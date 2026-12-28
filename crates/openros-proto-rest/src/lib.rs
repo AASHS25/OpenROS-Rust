@@ -40,7 +40,7 @@ pub struct HttpResponse {
     pub reason: &'static str,
     pub content_type: &'static str,
     pub body: Vec<u8>,
-    pub extra_headers: Vec<(&'static str, &'static str)>,
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl HttpResponse {
@@ -64,14 +64,32 @@ impl HttpResponse {
         }
     }
 
+    pub fn redirect(location: &str) -> Self {
+        Self {
+            status: 302,
+            reason: "Found",
+            content_type: "text/html; charset=utf-8",
+            body: format!(
+                "<html><body>Redirecting to <a href=\"{location}\">Hotspot Login</a>...</body></html>"
+            )
+            .into_bytes(),
+            extra_headers: vec![
+                ("Location".into(), location.to_string()),
+                ("Cache-Control".into(), "no-store".into()),
+            ],
+        }
+    }
+
     pub fn unauthorized() -> Self {
         let mut r = Self::json(
             401,
             "Unauthorized",
             &json!({"error": 401, "message": "Unauthorized"}),
         );
-        r.extra_headers
-            .push(("WWW-Authenticate", "Basic realm=\"OpenROS-Rust\""));
+        r.extra_headers.push((
+            "WWW-Authenticate".into(),
+            "Basic realm=\"OpenROS-Rust\"".into(),
+        ));
         r
     }
 
@@ -204,6 +222,252 @@ fn parse_json_map(body: &[u8]) -> Result<BTreeMap<String, String>, ()> {
     Ok(map)
 }
 
+fn parse_form_urlencoded(body: &[u8]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let s = String::from_utf8_lossy(body);
+    for pair in s.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    map
+}
+
+fn handle_captive_portal_http<B: SystemBackend>(
+    req: &HttpRequest,
+    path_only: &str,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> Option<HttpResponse> {
+    let client_ip = req
+        .headers
+        .get("x-openros-peer-ip")
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".into());
+
+    let (title, trial_enabled, has_active_server, already_active, is_bypassed) = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        let snap = g.backend().snapshot();
+        let empty = Vec::new();
+        let servers = snap
+            .generic_tables
+            .get(openros_engine::hotspot::HS_SERVERS)
+            .unwrap_or(&empty);
+        let profiles = snap
+            .generic_tables
+            .get(openros_engine::hotspot::HS_PROFILES)
+            .unwrap_or(&empty);
+        let active = snap
+            .generic_tables
+            .get(openros_engine::hotspot::HS_ACTIVE)
+            .unwrap_or(&empty);
+        let bindings = snap
+            .generic_tables
+            .get(openros_engine::hotspot::HS_IP_BINDINGS)
+            .unwrap_or(&empty);
+        let srv = servers
+            .iter()
+            .find(|s| s.get("disabled").map(String::as_str) != Some("yes"));
+        let prof_name = srv
+            .and_then(|s| s.get("profile"))
+            .map(String::as_str)
+            .unwrap_or("default");
+        let prof = profiles
+            .iter()
+            .find(|p| p.get("name").map(String::as_str) == Some(prof_name));
+        let dns_name = prof
+            .and_then(|p| p.get("dns-name"))
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("{} Hotspot", g.identity()));
+        let trial = prof
+            .and_then(|p| p.get("login-by"))
+            .is_some_and(|v| v.to_ascii_lowercase().contains("trial"));
+        let act_row = active
+            .iter()
+            .find(|a| a.get("address").map(String::as_str) == Some(client_ip.as_str()))
+            .cloned();
+        let byp = bindings.iter().any(|b| {
+            b.get("disabled").map(String::as_str) != Some("yes")
+                && b.get("type").map(String::as_str) == Some("bypassed")
+                && b.get("address").map(String::as_str) == Some(client_ip.as_str())
+        });
+        (dns_name, trial, srv.is_some(), act_row, byp)
+    };
+
+    match (req.method.as_str(), path_only) {
+        ("GET", "/hotspot" | "/hotspot/" | "/hotspot/login") => {
+            let dst = parse_query_param(&req.path, "dst").unwrap_or_default();
+            if let Some(a) = already_active {
+                let now = openros_engine::hotspot::now_epoch();
+                let started = a
+                    .get("started-epoch")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(now);
+                let html = openros_engine::hotspot::render_status_html(
+                    a.get("user").map(String::as_str).unwrap_or("guest"),
+                    &client_ip,
+                    a.get("mac-address").map(String::as_str).unwrap_or(""),
+                    now.saturating_sub(started),
+                    &dst,
+                );
+                return Some(HttpResponse::html(&html));
+            }
+            let html = openros_engine::hotspot::render_login_html(&title, "", trial_enabled, &dst);
+            Some(HttpResponse::html(&html))
+        }
+        ("POST", "/hotspot/login") => {
+            let form = parse_form_urlencoded(&req.body);
+            let username = form.get("username").cloned().unwrap_or_default();
+            let password = form.get("password").cloned().unwrap_or_default();
+            let dst = form.get("dst").cloned().unwrap_or_default();
+            let client_mac = openros_engine::hotspot::lookup_arp_mac(&client_ip);
+
+            let (snap, live) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().snapshot(),
+                    g.files_dir() == std::path::Path::new("/rw/files"),
+                )
+            };
+            match openros_engine::hotspot::authenticate_guest(
+                &snap.generic_tables,
+                &username,
+                &password,
+                &client_ip,
+                &client_mac,
+                live,
+            ) {
+                Ok((server_name, login_by, via_radius)) => {
+                    let shown_user = if username == "__trial__" {
+                        format!("T-{client_ip}")
+                    } else {
+                        username.trim().to_string()
+                    };
+                    let mut g = engine.lock().expect("engine mutex poisoned");
+                    let old_rows = g.backend().list_generic(openros_engine::hotspot::HS_ACTIVE);
+                    for r in old_rows {
+                        if r.get("address").map(String::as_str) == Some(client_ip.as_str())
+                            && let Some(id) = r.get(".id")
+                        {
+                            let _ = g.remove_generic_entry(openros_engine::hotspot::HS_ACTIVE, id);
+                        }
+                    }
+                    let mut rec = BTreeMap::new();
+                    rec.insert("user".into(), shown_user.clone());
+                    rec.insert("address".into(), client_ip.clone());
+                    if !client_mac.is_empty() {
+                        rec.insert("mac-address".into(), client_mac.clone());
+                    }
+                    rec.insert("server".into(), server_name.clone());
+                    rec.insert("login-by".into(), login_by);
+                    rec.insert("radius".into(), if via_radius { "yes" } else { "no" }.into());
+                    rec.insert(
+                        "started-epoch".into(),
+                        openros_engine::hotspot::now_epoch().to_string(),
+                    );
+                    let _ = g.add_generic_entry(openros_engine::hotspot::HS_ACTIVE, rec);
+                    g.record_log(
+                        "hotspot,info",
+                        format!(
+                            "hotspot user '{shown_user}' logged in from {client_ip} on {server_name}"
+                        ),
+                    );
+                    if live {
+                        let new_snap = g.backend().snapshot();
+                        let _ = openros_firewall::apply_nftables(&new_snap);
+                    }
+                    let html = openros_engine::hotspot::render_status_html(
+                        &shown_user,
+                        &client_ip,
+                        &client_mac,
+                        0,
+                        &dst,
+                    );
+                    Some(HttpResponse::html(&html))
+                }
+                Err(err) => {
+                    let html = openros_engine::hotspot::render_login_html(
+                        &title,
+                        &err,
+                        trial_enabled,
+                        &dst,
+                    );
+                    Some(HttpResponse::html(&html))
+                }
+            }
+        }
+        ("GET", "/hotspot/status") => {
+            if let Some(a) = already_active {
+                let now = openros_engine::hotspot::now_epoch();
+                let started = a
+                    .get("started-epoch")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(now);
+                let html = openros_engine::hotspot::render_status_html(
+                    a.get("user").map(String::as_str).unwrap_or("guest"),
+                    &client_ip,
+                    a.get("mac-address").map(String::as_str).unwrap_or(""),
+                    now.saturating_sub(started),
+                    "",
+                );
+                Some(HttpResponse::html(&html))
+            } else {
+                Some(HttpResponse::redirect("/hotspot/login"))
+            }
+        }
+        ("GET" | "POST", "/hotspot/logout") => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let live = g.files_dir() == std::path::Path::new("/rw/files");
+            let rows = g.backend().list_generic(openros_engine::hotspot::HS_ACTIVE);
+            for r in rows {
+                if r.get("address").map(String::as_str) == Some(client_ip.as_str())
+                    && let Some(id) = r.get(".id")
+                {
+                    let _ = g.remove_generic_entry(openros_engine::hotspot::HS_ACTIVE, id);
+                }
+            }
+            g.record_log(
+                "hotspot,info",
+                format!("hotspot client {client_ip} logged out"),
+            );
+            if live {
+                let snap = g.backend().snapshot();
+                let _ = openros_firewall::apply_nftables(&snap);
+            }
+            Some(HttpResponse::redirect("/hotspot/login"))
+        }
+        // OS Captive Portal detection probes (Android/Chrome, Apple CNA, Windows NCSI, Firefox)
+        // and any HTTP port-80 request intercepted from an unauthorized Hotspot guest
+        ("GET", p)
+            if has_active_server
+                && already_active.is_none()
+                && !is_bypassed
+                && !p.starts_with("/rest/")
+                && !matches!(p, "/" | "/index.html" | "/webfig" | "/webfig/") =>
+        {
+            let loc = if matches!(
+                p,
+                "/generate_204"
+                    | "/gen_204"
+                    | "/hotspot-detect.html"
+                    | "/library/test/success.html"
+                    | "/connecttest.txt"
+                    | "/ncsi.txt"
+                    | "/redirect"
+                    | "/canonical.html"
+            ) {
+                "/hotspot/login".to_string()
+            } else if let Some(host) = req.headers.get("host") {
+                format!("/hotspot/login?dst=http://{host}{p}")
+            } else {
+                "/hotspot/login".to_string()
+            };
+            Some(HttpResponse::redirect(&loc))
+        }
+        _ => None,
+    }
+}
+
 /// Handle a single REST / WebFig HTTP request against `engine` and `auth`.
 pub fn handle_http_request<B: SystemBackend>(
     req: &HttpRequest,
@@ -211,6 +475,11 @@ pub fn handle_http_request<B: SystemBackend>(
     auth: &Arc<Mutex<AuthStore>>,
 ) -> HttpResponse {
     let path_only = req.path.split('?').next().unwrap_or(&req.path);
+
+    // Embedded Hotspot Captive Portal login / status / logout / OS CNA redirects (unauthenticated)
+    if let Some(resp) = handle_captive_portal_http(req, path_only, engine) {
+        return resp;
+    }
 
     // Embedded RouterOS 7 WebFig UI
     if matches!(path_only, "/" | "/index.html" | "/webfig" | "/webfig/") && req.method == "GET" {
@@ -799,6 +1068,159 @@ pub fn handle_http_request<B: SystemBackend>(
         };
     }
 
+    // IP -> Hotspot live hosts, Reset HTML, & 1-step WebFig Hotspot Setup
+    if menu_path == "ip/hotspot/hosts" && req.method == "GET" {
+        let snap = engine.lock().expect("engine mutex poisoned").backend().snapshot();
+        let hosts = openros_engine::hotspot::list_live_hosts(&snap.generic_tables);
+        return HttpResponse::json(200, "OK", &json!(hosts));
+    }
+
+    if menu_path == "ip/hotspot/reset-html" && req.method == "POST" {
+        let files_dir = engine
+            .lock()
+            .expect("engine mutex poisoned")
+            .files_dir()
+            .to_path_buf();
+        return match openros_engine::hotspot::reset_hotspot_html(&files_dir) {
+            Ok(p) => HttpResponse::json(200, "OK", &json!({"ok": true, "path": p})),
+            Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),
+        };
+    }
+
+    if menu_path == "ip/hotspot/setup" && req.method == "POST" {
+        let Ok(fields) = parse_json_map(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON object body"}),
+            );
+        };
+        let iface = fields
+            .get("interface")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ether1".into());
+        let local_cidr = fields
+            .get("local_address")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "10.5.50.1/24".into());
+        let local_ip = local_cidr.split('/').next().unwrap_or("10.5.50.1").to_string();
+        let pool_ranges = fields
+            .get("address_pool")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "10.5.50.2-10.5.50.254".into());
+        let dns_name = fields.get("dns_name").cloned().unwrap_or_default();
+        let dns_servers = fields
+            .get("dns_servers")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "1.1.1.1,8.8.8.8".into());
+        let hs_user = fields
+            .get("admin_user")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "admin".into());
+        let hs_pass = fields.get("admin_password").cloned().unwrap_or_default();
+        let masquerade = fields.get("masquerade").map(String::as_str) != Some("no");
+
+        let mut g = engine.lock().expect("engine mutex poisoned");
+        let existing_addrs = g.backend().list_addresses();
+        if !existing_addrs
+            .iter()
+            .any(|a| a.interface == iface && a.address.starts_with(&local_ip))
+        {
+            let _ = g.execute(
+                &format!("/ip address add address={local_cidr} interface={iface}"),
+                &actor,
+            );
+        }
+        let pool_name = "hs-pool-1";
+        if !g
+            .backend()
+            .list_generic("ip/pool")
+            .iter()
+            .any(|p| p.get("name").map(String::as_str) == Some(pool_name))
+        {
+            let mut m = BTreeMap::new();
+            m.insert("name".into(), pool_name.into());
+            m.insert("ranges".into(), pool_ranges);
+            let _ = g.add_generic_entry("ip/pool", m);
+        }
+        if masquerade {
+            let _ = g.execute(
+                &format!(
+                    "/ip firewall nat add chain=srcnat src-address={local_cidr} action=masquerade comment=\"masquerade hotspot network\""
+                ),
+                &actor,
+            );
+        }
+        let _ = g.execute(
+            &format!("/ip dns set servers={dns_servers} allow-remote-requests=yes"),
+            &actor,
+        );
+
+        let prof_name = "hsprof1";
+        if !g
+            .backend()
+            .list_generic(openros_engine::hotspot::HS_PROFILES)
+            .iter()
+            .any(|p| p.get("name").map(String::as_str) == Some(prof_name))
+        {
+            let mut m = BTreeMap::new();
+            m.insert("name".into(), prof_name.into());
+            m.insert("hotspot-address".into(), local_ip.clone());
+            m.insert("dns-name".into(), dns_name);
+            m.insert("html-directory".into(), "hotspot".into());
+            m.insert("login-by".into(), "cookie,http-chap,http-pap".into());
+            m.insert("http-cookie-lifetime".into(), "3d".into());
+            let _ = g.add_generic_entry(openros_engine::hotspot::HS_PROFILES, m);
+        }
+
+        let srv_name = "hotspot1";
+        let mut srv = BTreeMap::new();
+        srv.insert("name".into(), srv_name.into());
+        srv.insert("interface".into(), iface.clone());
+        srv.insert("address-pool".into(), pool_name.into());
+        srv.insert("profile".into(), prof_name.into());
+        srv.insert("addresses-per-mac".into(), "2".into());
+        srv.insert("idle-timeout".into(), "5m".into());
+        srv.insert("keepalive-timeout".into(), "2m".into());
+        srv.insert("disabled".into(), "no".into());
+        let _ = g.add_generic_entry(openros_engine::hotspot::HS_SERVERS, srv);
+
+        let mut u = BTreeMap::new();
+        u.insert("name".into(), hs_user.clone());
+        u.insert("password".into(), hs_pass);
+        u.insert("server".into(), "all".into());
+        u.insert("profile".into(), "default".into());
+        u.insert("disabled".into(), "no".into());
+        let _ = g.add_generic_entry(openros_engine::hotspot::HS_USERS, u);
+
+        let files_dir = g.files_dir().to_path_buf();
+        let _ = openros_engine::hotspot::reset_hotspot_html(&files_dir);
+        if files_dir == std::path::Path::new("/rw/files") {
+            let snap = g.backend().snapshot();
+            let _ = openros_firewall::apply_nftables(&snap);
+        }
+        g.record_log(
+            "hotspot,info",
+            format!("Hotspot '{srv_name}' configured on {iface} ({local_cidr})"),
+        );
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "server": srv_name,
+                "interface": iface,
+                "portal_url": format!("http://{local_ip}/hotspot/login"),
+                "user": hs_user,
+            }),
+        );
+    }
+
     // Proxy-LB raw haproxy.cfg GET/POST endpoint for WebFig editor
     if menu_path == "tool/proxy-lb/raw-config" {
         if req.method == "GET" {
@@ -999,6 +1421,9 @@ fn sync_routing_if_generic<B: SystemBackend>(engine: &Engine<B>, table: &str) {
     } else if table.starts_with("user-manager/") {
         let snap = engine.backend().snapshot();
         let _ = openros_engine::user_manager::sync_freeradius_from_tables(&snap.generic_tables);
+    } else if table.starts_with("ip/hotspot") {
+        let snap = engine.backend().snapshot();
+        let _ = openros_firewall::apply_nftables(&snap);
     }
 }
 
@@ -1336,7 +1761,11 @@ where
         return Ok(());
     }
     let resp = match parse_http_request(&raw) {
-        Some(req) => handle_http_request(&req, &engine, &auth),
+        Some(mut req) => {
+            req.headers
+                .insert("x-openros-peer-ip".into(), peer_addr.clone());
+            handle_http_request(&req, &engine, &auth)
+        }
         None => HttpResponse::json(
             400,
             "Bad Request",
@@ -1700,6 +2129,109 @@ mod tests {
                 && body.contains("Mikrotik-Rate-Limit = \\\"20000000/20000000\\\"")
                 && body.contains("Session-Timeout = 7200")
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rest_hotspot_setup_and_captive_portal_login_logout() {
+        let mut eng = Engine::new(MockBackend::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "openros-hotspot-rest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        eng.set_files_dir(tmp_dir.clone());
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("admin", "pw123"));
+        hdrs.insert("origin".into(), "https://localhost".into());
+        hdrs.insert("x-openros-request".into(), "1".into());
+
+        // 1. Run 1-step Hotspot Setup via POST /rest/ip/hotspot/setup
+        let req_setup = HttpRequest {
+            method: "POST".into(),
+            path: "/rest/ip/hotspot/setup".into(),
+            headers: hdrs.clone(),
+            body: br#"{"interface":"ether1","local_address":"10.5.50.1/24","address_pool":"10.5.50.2-10.5.50.254","dns_name":"wifi.openros.local","admin_user":"tamu","admin_password":"kopi123"}"#.to_vec(),
+        };
+        let resp_setup = handle_http_request(&req_setup, &engine, &auth);
+        assert_eq!(resp_setup.status, 200);
+        assert!(String::from_utf8_lossy(&resp_setup.body).contains("hotspot1"));
+
+        // 2. Unauthorized guest hits Android CNA probe (/generate_204) -> 302 redirect to /hotspot/login
+        let mut guest_hdrs = BTreeMap::new();
+        guest_hdrs.insert("x-openros-peer-ip".into(), "10.5.50.42".into());
+        let req_probe = HttpRequest {
+            method: "GET".into(),
+            path: "/generate_204".into(),
+            headers: guest_hdrs.clone(),
+            body: Vec::new(),
+        };
+        let resp_probe = handle_http_request(&req_probe, &engine, &auth);
+        assert_eq!(resp_probe.status, 302);
+        assert!(
+            resp_probe
+                .extra_headers
+                .iter()
+                .any(|(k, v)| k == "Location" && v == "/hotspot/login")
+        );
+
+        // 3. Guest opens GET /hotspot/login -> HTML login form
+        let req_login_get = HttpRequest {
+            method: "GET".into(),
+            path: "/hotspot/login".into(),
+            headers: guest_hdrs.clone(),
+            body: Vec::new(),
+        };
+        let resp_login_get = handle_http_request(&req_login_get, &engine, &auth);
+        assert_eq!(resp_login_get.status, 200);
+        assert!(String::from_utf8_lossy(&resp_login_get.body).contains("wifi.openros.local"));
+
+        // 4. Guest submits POST /hotspot/login with valid credentials -> Connected status page + active session
+        let req_login_post = HttpRequest {
+            method: "POST".into(),
+            path: "/hotspot/login".into(),
+            headers: guest_hdrs.clone(),
+            body: b"username=tamu&password=kopi123&dst=http%3A%2F%2Fexample.com".to_vec(),
+        };
+        let resp_login_post = handle_http_request(&req_login_post, &engine, &auth);
+        assert_eq!(resp_login_post.status, 200);
+        let post_html = String::from_utf8_lossy(&resp_login_post.body);
+        assert!(post_html.contains("Connected") && post_html.contains("10.5.50.42"));
+
+        // Verify nftables includes authorized IP 10.5.50.42 in @hs_authorized
+        let snap = engine.lock().unwrap().backend().snapshot();
+        let nft = openros_firewall::render_nftables(&snap).unwrap();
+        assert!(nft.contains("table ip openros_hotspot") && nft.contains("10.5.50.42"));
+
+        // Verify GET /rest/ip/hotspot/hosts shows authorized host
+        let req_hosts = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/ip/hotspot/hosts".into(),
+            headers: hdrs.clone(),
+            body: Vec::new(),
+        };
+        let resp_hosts = handle_http_request(&req_hosts, &engine, &auth);
+        assert_eq!(resp_hosts.status, 200);
+        assert!(String::from_utf8_lossy(&resp_hosts.body).contains("10.5.50.42"));
+
+        // 5. Guest logs out via POST /hotspot/logout -> active session removed
+        let req_logout = HttpRequest {
+            method: "POST".into(),
+            path: "/hotspot/logout".into(),
+            headers: guest_hdrs,
+            body: Vec::new(),
+        };
+        assert_eq!(handle_http_request(&req_logout, &engine, &auth).status, 302);
+        let active_after = engine
+            .lock()
+            .unwrap()
+            .backend()
+            .list_generic(openros_engine::hotspot::HS_ACTIVE);
+        assert!(active_after.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

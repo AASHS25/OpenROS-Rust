@@ -513,28 +513,59 @@ EOF
 chmod +x "$ROOTFS_DIR/bin/openrosd-ssh-shell"
 
 # BusyBox udhcpc hook script for /ip/dhcp-client
+# Never flush the interface (preserves all manually configured static IPv4/IPv6 addresses & routes).
 cat > "$ROOTFS_DIR/sbin/openros-dhcp-hook" <<'EOF'
 #!/bin/sh
 CFG="/run/openros-dhcp-${interface}.cfg"
 STATE="/run/openros-dhcp-${interface}.state"
 ADD_DEFAULT_ROUTE=yes
 USE_PEER_DNS=yes
+STATIC_ADDRS=""
 [ -f "$CFG" ] && . "$CFG"
+
+OLD_ADDR=""
+OLD_GW=""
+if [ -f "$STATE" ]; then
+    OLD_ADDR="$(sed -n 's/^address=//p' "$STATE" | head -n 1)"
+    OLD_GW="$(sed -n 's/^gateway=//p' "$STATE" | head -n 1)"
+fi
+
+is_static_addr() {
+    case " $STATIC_ADDRS " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 case "$1" in
     deconfig)
-        ip addr flush dev "$interface" 2>/dev/null || true
+        # Only remove the previous DHCP-acquired address & DHCP route — never flush static IPs!
+        if [ -n "$OLD_ADDR" ] && ! is_static_addr "$OLD_ADDR"; then
+            ip addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
+        fi
+        if [ -n "$OLD_GW" ]; then
+            ip route del default via "$OLD_GW" dev "$interface" proto dhcp 2>/dev/null || \
+            ip route del default via "$OLD_GW" dev "$interface" metric 1 2>/dev/null || true
+        fi
+        ip link set "$interface" up 2>/dev/null || true
         printf 'status=searching\naddress=\ngateway=\n' > "$STATE"
         ;;
     bound|renew)
         MASK="${mask:-${subnet:-24}}"
+        NEW_ADDR="${ip}/${MASK}"
         ip link set "$interface" up 2>/dev/null || true
-        ip addr replace "${ip}/${MASK}" dev "$interface" 2>/dev/null || true
+        if [ -n "$OLD_ADDR" ] && [ "$OLD_ADDR" != "$NEW_ADDR" ] && ! is_static_addr "$OLD_ADDR"; then
+            ip addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
+        fi
+        ip addr replace "$NEW_ADDR" dev "$interface" 2>/dev/null || true
         GW=""
         if [ -n "$router" ]; then
             GW="$(echo "$router" | awk '{print $1}')"
             if [ "$ADD_DEFAULT_ROUTE" = "yes" ]; then
-                ip route replace default via "$GW" dev "$interface" metric 1 2>/dev/null || true
+                if [ -n "$OLD_GW" ] && [ "$OLD_GW" != "$GW" ]; then
+                    ip route del default via "$OLD_GW" dev "$interface" proto dhcp 2>/dev/null || true
+                fi
+                ip route replace default via "$GW" dev "$interface" proto dhcp metric 1 2>/dev/null || true
             fi
         fi
         if [ "$USE_PEER_DNS" = "yes" ] && [ -n "$dns" ]; then
@@ -543,7 +574,7 @@ case "$1" in
                 echo "nameserver $d" >> /etc/resolv.conf
             done
         fi
-        printf 'status=bound\naddress=%s/%s\ngateway=%s\n' "$ip" "$MASK" "$GW" > "$STATE"
+        printf 'status=bound\naddress=%s\ngateway=%s\n' "$NEW_ADDR" "$GW" > "$STATE"
         ;;
 esac
 exit 0

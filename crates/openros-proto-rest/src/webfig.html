@@ -410,6 +410,7 @@ const NAV = [
     { id:'ip/dhcp-server', label:'DHCP Server' },
     { id:'ip/dns', label:'DNS' },
     { id:'ip/firewall', label:'Firewall' },
+    { id:'ip/hotspot', label:'Hotspot' },
     { id:'ip/pool', label:'Pool' },
     { id:'ip/routes', label:'Routes' },
     { id:'ip/services', label:'Services' },
@@ -645,6 +646,57 @@ const VIEWS = {
       ]}
     ],
     configs:[{label:'IP Pools',fn:()=>navigate('ip/pool')},{label:'IP Addresses',fn:()=>navigate('ip/addresses')}]
+  },
+
+  'ip/hotspot': {
+    title:'Hotspot', icon:'ip',
+    tabs:[
+      { id:'servers', label:'Servers', endpoint:'/rest/generic/ip/hotspot', cols:[
+        {k:'name',l:'Name'},{k:'interface',l:'Interface'},{k:'address-pool',l:'Address Pool'},{k:'profile',l:'Profile'},{k:'addresses-per-mac',l:'Addresses/MAC'},{k:'idle-timeout',l:'Idle Timeout'},{k:'disabled',l:'Disabled'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'hotspot1'},{k:'interface',l:'Interface',req:true,def:'ether1'},{k:'address-pool',l:'Address Pool',def:'hs-pool-1'},{k:'profile',l:'Profile',def:'default'},{k:'addresses-per-mac',l:'Addresses Per MAC',def:'2'},{k:'idle-timeout',l:'Idle Timeout',def:'5m'},{k:'keepalive-timeout',l:'Keepalive Timeout',def:'2m'},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'profiles', label:'Server Profiles', endpoint:'/rest/generic/ip/hotspot/profile', cols:[
+        {k:'name',l:'Name'},{k:'hotspot-address',l:'Hotspot Address'},{k:'dns-name',l:'DNS Name'},{k:'html-directory',l:'HTML Dir'},{k:'login-by',l:'Login By'},{k:'use-radius',l:'Use RADIUS'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'hsprof1'},{k:'hotspot-address',l:'Hotspot Address',placeholder:'10.5.50.1'},{k:'dns-name',l:'DNS Name',placeholder:'hotspot.openros.local'},{k:'html-directory',l:'HTML Directory',def:'hotspot'},{k:'login-by',l:'Login By',def:'cookie,http-chap,http-pap'},{k:'http-cookie-lifetime',l:'Cookie Lifetime',def:'3d'},{k:'use-radius',l:'Use RADIUS (User Manager)',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'users', label:'Users', endpoint:'/rest/generic/ip/hotspot/user', cols:[
+        {k:'name',l:'Name'},{k:'server',l:'Server'},{k:'profile',l:'Profile'},{k:'address',l:'Address'},{k:'mac-address',l:'MAC Address'},{k:'limit-uptime',l:'Limit Uptime'},{k:'disabled',l:'Disabled'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true},{k:'password',l:'Password'},{k:'server',l:'Server',def:'all'},{k:'profile',l:'Profile',def:'default'},{k:'address',l:'Static IP (optional)'},{k:'mac-address',l:'MAC Address (optional)'},{k:'limit-uptime',l:'Limit Uptime (e.g. 1h)'},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'user_profiles', label:'User Profiles', endpoint:'/rest/generic/ip/hotspot/user/profile', cols:[
+        {k:'name',l:'Name'},{k:'address-pool',l:'Address Pool'},{k:'shared-users',l:'Shared Users'},{k:'rate-limit',l:'Rate Limit (rx/tx)'},{k:'session-timeout',l:'Session Timeout'},{k:'idle-timeout',l:'Idle Timeout'}
+      ], fields:[
+        {k:'name',l:'Name',req:true},{k:'address-pool',l:'Address Pool',def:'none'},{k:'shared-users',l:'Shared Users',def:'1'},{k:'rate-limit',l:'Rate Limit (rx/tx)',placeholder:'5M/10M'},{k:'session-timeout',l:'Session Timeout',placeholder:'1d'},{k:'idle-timeout',l:'Idle Timeout',def:'none'},{k:'keepalive-timeout',l:'Keepalive Timeout',def:'2m'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'active', label:'Active', endpoint:'/rest/generic/ip/hotspot/active', cols:[
+        {k:'user',l:'User'},{k:'address',l:'Address'},{k:'mac-address',l:'MAC Address'},{k:'server',l:'Server'},{k:'login-by',l:'Login By'},{k:'radius',l:'RADIUS'}
+      ], fields:[
+        {k:'user',l:'User',req:true},{k:'address',l:'IP Address',req:true},{k:'server',l:'Server',def:'hotspot1'}
+      ]},
+      { id:'hosts', label:'Hosts', endpoint:'/rest/ip/hotspot/hosts', readonly:true, cols:[
+        {k:'mac-address',l:'MAC Address'},{k:'address',l:'Address'},{k:'to-address',l:'To Address'},{k:'server',l:'Server'},{k:'authorized',l:'Authorized'},{k:'bypassed',l:'Bypassed'}
+      ]},
+      { id:'bindings', label:'IP Bindings', endpoint:'/rest/generic/ip/hotspot/ip-binding', cols:[
+        {k:'mac-address',l:'MAC Address'},{k:'address',l:'Address'},{k:'to-address',l:'To Address'},{k:'server',l:'Server'},{k:'type',l:'Type'},{k:'disabled',l:'Disabled'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'mac-address',l:'MAC Address'},{k:'address',l:'Address',placeholder:'10.5.50.10'},{k:'to-address',l:'To Address'},{k:'server',l:'Server',def:'all'},{k:'type',l:'Type',type:'select',opts:['regular','bypassed','blocked']},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'walled_garden', label:'Walled Garden IP', endpoint:'/rest/generic/ip/hotspot/walled-garden/ip', cols:[
+        {k:'action',l:'Action'},{k:'server',l:'Server'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'dst-host',l:'Dst. Host'},{k:'protocol',l:'Protocol'},{k:'dst-port',l:'Dst. Port'},{k:'disabled',l:'Disabled'}
+      ], fields:[
+        {k:'action',l:'Action',type:'select',opts:['accept','drop','reject']},{k:'server',l:'Server',def:'all'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address',placeholder:'1.1.1.1'},{k:'dst-host',l:'Dst. Host'},{k:'protocol',l:'Protocol',type:'select',opts:['','tcp','udp','icmp']},{k:'dst-port',l:'Dst. Port'},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'setup', label:'Hotspot Setup', kind:'hotspot_setup' }
+    ],
+    actions:[
+      { label:'Hotspot Setup', fn:()=>switchSubTab('setup') },
+      { label:'Reset HTML', fn:()=>resetHotspotHtml() },
+      { label:'Open Login Portal', fn:()=>window.open('/hotspot/login','_blank') }
+    ],
+    configs:[{label:'IP Pools',fn:()=>navigate('ip/pool')},{label:'User Manager (RADIUS)',fn:()=>navigate('user-manager')}]
   },
 
   'ip/dns': {
@@ -1499,6 +1551,8 @@ async function refreshCurrent(){
       await renderUsermanConfig();
     }else if(tab.kind === 'conntrack_tracking'){
       await renderConntrackTracking();
+    }else if(tab.kind === 'hotspot_setup'){
+      await renderHotspotSetup();
     }else if(tab.kind === 'files'){
       await renderFilesView();
     }else if(tab.kind === 'tool_cmd'){
@@ -2198,6 +2252,62 @@ async function renderFrrConfig(){
         <pre class="code-area" style="height:200px;overflow:auto;margin:0;white-space:pre">${esc(frr.ldp_bindings_raw||'No LDP label bindings.')}</pre>
       </div>
     </div>`;
+}
+
+// ======================== IP -> Hotspot Setup View ========================
+async function resetHotspotHtml(){
+  try{
+    const r = await api('POST','/rest/ip/hotspot/reset-html',{});
+    toast('Hotspot HTML reset: ' + (r.path || '/rw/files/hotspot/login.html'));
+  }catch(e){ toast(e.message, true); }
+}
+
+async function renderHotspotSetup(){
+  const pane = document.getElementById('content-pane');
+  const ifaces = ((overviewData && overviewData.interfaces) || []).map(i=>i.name);
+  const ifOpts = (ifaces.length ? ifaces : ['ether1','ether2','bridge1'])
+    .map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('');
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card" style="max-width:640px">
+        <h3>Hotspot Setup Wizard</h3>
+        <p style="font-size:12px;color:var(--text-muted);margin:0 0 12px">
+          Konfigurasi otomatis Interface, IP Address, Address Pool, NAT Masquerade, DNS, Server Profile, Hotspot Server, User pertama, template Captive Portal, dan aturan <code>nftables</code>.
+        </p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div><label style="font-size:11.5px;display:block;margin-bottom:3px">Hotspot Interface</label><select id="hs-s-iface" class="f-in">${ifOpts}</select></div>
+          <div><label style="font-size:11.5px;display:block;margin-bottom:3px">Local Address of Network</label><input id="hs-s-addr" class="f-in" value="10.5.50.1/24"></div>
+          <div><label style="font-size:11.5px;display:block;margin-bottom:3px">Address Pool of Network</label><input id="hs-s-pool" class="f-in" value="10.5.50.2-10.5.50.254"></div>
+          <div><label style="font-size:11.5px;display:block;margin-bottom:3px">DNS Servers</label><input id="hs-s-dns" class="f-in" value="1.1.1.1,8.8.8.8"></div>
+          <div><label style="font-size:11.5px;display:block;margin-bottom:3px">DNS Name (Portal Hostname)</label><input id="hs-s-dnsname" class="f-in" placeholder="hotspot.openros.local"></div>
+          <div><label style="font-size:11.5px;display:block;margin-bottom:3px">Masquerade Network</label><select id="hs-s-masq" class="f-in"><option value="yes">yes</option><option value="no">no</option></select></div>
+          <div><label style="font-size:11.5px;display:block;margin-bottom:3px">Local Hotspot User</label><input id="hs-s-user" class="f-in" value="admin"></div>
+          <div><label style="font-size:11.5px;display:block;margin-bottom:3px">Password for User</label><input id="hs-s-pass" class="f-in" type="password" placeholder="optional"></div>
+        </div>
+        <div class="form-actions" style="margin-top:14px">
+          <button class="btn primary" onclick="runHotspotSetup()">Run Hotspot Setup</button>
+          <a class="btn" href="/hotspot/login" target="_blank" style="text-decoration:none">Preview Login Portal</a>
+        </div>
+      </div>
+    </div>`;
+}
+
+async function runHotspotSetup(){
+  try{
+    const payload = {
+      interface: document.getElementById('hs-s-iface').value,
+      local_address: document.getElementById('hs-s-addr').value,
+      address_pool: document.getElementById('hs-s-pool').value,
+      dns_servers: document.getElementById('hs-s-dns').value,
+      dns_name: document.getElementById('hs-s-dnsname').value,
+      masquerade: document.getElementById('hs-s-masq').value,
+      admin_user: document.getElementById('hs-s-user').value,
+      admin_password: document.getElementById('hs-s-pass').value
+    };
+    const r = await api('POST','/rest/ip/hotspot/setup',payload);
+    toast('Hotspot configured on ' + r.interface + ' (' + r.portal_url + ')');
+    switchSubTab('servers');
+  }catch(e){ toast(e.message, true); }
 }
 
 // ======================== User Manager (FreeRADIUS 3.x) Views ========================

@@ -6,6 +6,7 @@
 
 pub mod ecsrp5;
 pub mod extra_packages;
+pub mod hotspot;
 pub mod m2;
 pub mod routing_mpls;
 pub mod transport;
@@ -619,8 +620,9 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [146, 9]
             | [44, 33]
             | [44, 162]
+            | [63, 8]
     );
-    let is_removable_only = matches!(to, [27, 103]);
+    let is_removable_only = matches!(to, [27, 103] | [63, 13] | [63, 5]);
     let mut cmds: Vec<(u32, bool)> = vec![
         (STD_LIST, false),
         (STD_GET, false),
@@ -757,6 +759,15 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         if to == [20, 127] {
             cmds.push((2, true)); // MPLS Mangle Reset Counters
             cmds.push((3, true)); // MPLS Mangle Reset Counters All
+        }
+        if to == [63] {
+            cmds.push((STD_SETUP, true)); // Hotspot Setup Wizard
+        }
+        if to == [63, 11] {
+            cmds.push((1, true)); // Hotspot Reset HTML
+        }
+        if to == [63, 1] {
+            cmds.push((1, true)); // Hotspot Users Reset Counters
         }
     }
     if to == [44, 33] {
@@ -1261,6 +1272,19 @@ fn dispatch_message<B: SystemBackend>(
         // IP Pools ([84, 2]) & Used Addresses ([84, 1])
         ([84, 2], _) => vec![windows::handle_ip_pools(session, msg, cmd, engine)],
         ([84, 1], _) => vec![windows::handle_ip_pool_used(msg, cmd, engine)],
+        // IP -> Hotspot ([63], [63, 1..=14], [96, 4])
+        ([63], _) => vec![hotspot::handle_hotspot_root(session, msg, cmd, engine)],
+        ([63, 11], _) => vec![hotspot::handle_hotspot_servers(msg, cmd, engine)],
+        ([63, 14], _) => vec![hotspot::handle_hotspot_server_profiles(msg, cmd, engine)],
+        ([63, 1], _) => vec![hotspot::handle_hotspot_users(msg, cmd, engine)],
+        ([63, 3], _) => vec![hotspot::handle_hotspot_user_profiles(msg, cmd, engine)],
+        ([63, 13], _) => vec![hotspot::handle_hotspot_active(msg, cmd, engine)],
+        ([63, 8], _) => vec![hotspot::handle_hotspot_hosts(msg, cmd, engine)],
+        ([63, 5], _) => vec![hotspot::handle_hotspot_cookies(msg, cmd, engine)],
+        ([63, 10], _) => vec![hotspot::handle_hotspot_ip_bindings(msg, cmd, engine)],
+        ([63, 9], _) => vec![hotspot::handle_hotspot_service_ports(msg, cmd, engine)],
+        ([96, 4], _) => vec![hotspot::handle_hotspot_walled_garden(msg, cmd, engine)],
+        ([63, 12], _) => vec![hotspot::handle_hotspot_walled_garden_ip(msg, cmd, engine)],
         // PPP & VPN Servers ([27, *])
         ([27, 102], _) => vec![windows::handle_ppp_profiles(session, msg, cmd, engine)],
         ([27, 101], _) => vec![windows::handle_ppp_secrets(session, msg, cmd, engine)],
@@ -6451,5 +6475,106 @@ mod tests {
         let frr = openros_routing::render_frr_config(&cfg).unwrap();
         assert!(!frr.contains("router bgp"));
         assert!(frr.contains("mpls ldp") && frr.contains("router-id 10.255.0.1") && frr.contains("interface ether1"));
+    }
+
+    #[test]
+    fn winbox_hotspot_setup_wizard_and_tables_roundtrip() {
+        let mut eng = Engine::new(openros_sys::MockBackend::new());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "openros-hotspot-winbox-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        eng.set_files_dir(tmp_dir.clone());
+        let engine = Arc::new(Mutex::new(eng));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Run 9-page Hotspot Setup Wizard ([63], STD_SETUP)
+        let mut state = M2Message::new();
+        for page in 1u32..=9 {
+            match page {
+                1 => {
+                    state.add_u32(0x01, 1); // ether1
+                }
+                2 => {
+                    state.fields.retain(|(k, _)| !matches!(*k, 0x0B | 0x0C | 0x0D));
+                    state.add_u32(0x0B, ipv4_to_le_u32(Ipv4Addr::new(10, 5, 50, 1)));
+                    state.add_u32(0x0C, ipv4_to_le_u32(Ipv4Addr::new(255, 255, 255, 0)));
+                    state.add_bool(0x0D, true);
+                }
+                8 => {
+                    state.fields.retain(|(k, _)| *k != 0x51);
+                    state.add_string(0x51, "hotspot.openros.local");
+                }
+                9 => {
+                    state.fields.retain(|(k, _)| !matches!(*k, 0x29 | 0x2A));
+                    state.add_string(0x29, "guest");
+                    state.add_string(0x2A, "pass123");
+                }
+                _ => {}
+            }
+            let mut req = M2Message::new();
+            req.add_u32_array(SYS_TO, vec![63]);
+            req.add_u32(SYS_CMD, STD_SETUP);
+            req.add_u32(crate::m2::STD_SETUP_PAGE, page);
+            req.add_msg(crate::m2::STD_SETUP_STATE, state.clone());
+            let rep = dispatch_message(&mut session, &req, &engine);
+            assert!(
+                rep[0].get_u32(SYS_ERRNO).is_none(),
+                "wizard page {page} failed: {:?}",
+                rep[0].get_text(SYS_ERRSTR)
+            );
+            if let Some(next_st) = rep[0].get_msg(crate::m2::STD_SETUP_STATE) {
+                state = next_st.clone();
+            }
+        }
+
+        // 2. Verify Servers ([63, 11]), Server Profiles ([63, 14]), Users ([63, 1]), User Profiles ([63, 3])
+        for (path, min_len) in [
+            (vec![63, 11], 1usize),
+            (vec![63, 14], 2usize), // default + hsprof1
+            (vec![63, 1], 1usize),
+            (vec![63, 3], 1usize),
+            (vec![63, 9], 1usize), // built-in ftp service port
+        ] {
+            let mut list_req = M2Message::new();
+            list_req.add_u32_array(SYS_TO, path.clone());
+            list_req.add_u32(SYS_CMD, STD_LIST);
+            let rep = dispatch_message(&mut session, &list_req, &engine);
+            let objs = rep[0].get_msg_array(STD_OBJECTS).unwrap_or(&[]);
+            assert!(
+                objs.len() >= min_len,
+                "path {path:?} expected >= {min_len} items, got {}",
+                objs.len()
+            );
+        }
+
+        // 3. Add IP Binding bypassed ([63, 10]) and Walled Garden IP ([63, 12])
+        let mut bind_add = M2Message::new();
+        bind_add.add_u32_array(SYS_TO, vec![63, 10]);
+        bind_add.add_u32(SYS_CMD, STD_ADD);
+        bind_add.add_u32(0x07, ipv4_to_le_u32(Ipv4Addr::new(10, 5, 50, 99)));
+        bind_add.add_u32(0x06, 1); // bypassed
+        assert!(dispatch_message(&mut session, &bind_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        let mut wg_add = M2Message::new();
+        wg_add.add_u32_array(SYS_TO, vec![63, 12]);
+        wg_add.add_u32(SYS_CMD, STD_ADD);
+        wg_add.add_u32(0x34, ipv4_to_le_u32(Ipv4Addr::new(1, 1, 1, 1)));
+        wg_add.add_u32(0x28, 0); // accept
+        assert!(dispatch_message(&mut session, &wg_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        // 4. Verify nftables renders live table ip openros_hotspot with bypassed host & walled garden
+        let snap = engine.lock().unwrap().backend().snapshot();
+        let nft = openros_firewall::render_nftables(&snap).unwrap();
+        assert!(
+            nft.contains("table ip openros_hotspot")
+                && nft.contains("chain hs_prerouting")
+                && nft.contains("chain hs_forward")
+                && nft.contains("10.5.50.99")
+                && nft.contains("1.1.1.1")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
