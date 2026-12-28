@@ -90,17 +90,30 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 
 ---
 
-## 6. Routing Dinamis (BGP & OSPF via FRR)
+## 6. Routing Hybrid (BIRD 3 untuk BGP & FRR untuk MPLS/OSPF)
+
+Mulai **v0.4.1**, OpenROS-Rust menjalankan arsitektur **Hybrid Routing**:
+- **BIRD 3.1.8 (multithreaded)**: menangani **BGP** (IPv4/IPv6, Route Reflector, Multihop, Passive, TCP MD5, BFD), **Routing Filters**, dan **RPKI ROA** (`/etc/bird/bird.conf` + `/rw/etc/bird-custom.conf`, divalidasi dengan `bird -p` sebelum `birdc configure`).
+- **FRR (`mgmtd`, `zebra`, `ospfd`, `bfdd`, `ldpd`)**: menangani **MPLS LDP**, **OSPF**, dan **BFD** + sysctl kernel MPLS (`net.mpls.platform_labels`).
 
 ```text
-# BGP
-/routing bgp connection add name=peer-isp as=65001 router-id=192.168.200.5 remote.address=192.168.200.254 remote.as=65000
+# BGP (otomatis dirender ke BIRD 3)
+/routing bgp instance add name=core-bgp as=65001 router-id=10.255.0.1
+/routing filter rule add chain=isp-in prefix=0.0.0.0/0 action=accept local-pref=200
+/routing bgp connection add name=peer-isp instance=core-bgp remote.address=192.168.200.254 remote.as=65000 input-filter=isp-in
 
-# OSPF v2
-/routing ospf instance add name=default-v2 version=2 router-id=192.168.200.5
+# MPLS LDP (FRR ldpd + kernel MPLS)
+/mpls ldp add lsr-id=10.255.0.1 transport-addresses=10.255.0.1
+/mpls ldp interface add interface=ether1
+/mpls interface add interface=ether1 mpls-mtu=1508 input=yes
+
+# OSPF v2 (FRR ospfd)
+/routing ospf instance add name=default-v2 version=2 router-id=10.255.0.1
 /routing ospf area add name=backbone area-id=0.0.0.0 instance=default-v2
 /routing ospf interface-template add area=backbone interfaces=ether2 networks=192.168.88.0/24
 ```
+
+Seluruh menu ini juga dapat dikelola dari **WinBox 4** (`Routing → BGP`, `Routing → Filters`, `MPLS`) maupun **WebFig** (`Routing → Overview (BIRD 3 + FRR)`, `Routing → BGP (BIRD 3)`, `Routing → MPLS / LDP (FRR)`, `Routing → OSPF (FRR)`, `Routing → Filters (BIRD 3)`, `Routing → BFD & RPKI`).
 
 ---
 
@@ -194,6 +207,10 @@ curl -X PATCH -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/
 curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"command":"/system resource print"}' \
   http://192.168.88.1/rest/exec
+
+# Hybrid Routing live status & reload (BIRD 3 + FRR)
+curl -u admin: http://192.168.88.1/rest/routing/bird/status
+curl -u admin: http://192.168.88.1/rest/routing/frr/status
 ```
 
 ---

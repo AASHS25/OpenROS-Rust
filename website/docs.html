@@ -371,7 +371,7 @@
           </svg>
           <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
         </a>
-        <span class="doc-badge">Docs v0.3.10</span>
+        <span class="doc-badge">Docs v0.4.1</span>
       </div>
       <nav class="nav-links" aria-label="Navigasi utama">
         <a href="index.html">Beranda</a>
@@ -399,7 +399,7 @@
         <a class="sb-link" href="#jaringan-dasar">Interface, Bridge, VLAN &amp; IP</a>
         <a class="sb-link" href="#dhcp-dns">DHCP Server &amp; DNS</a>
         <a class="sb-link" href="#firewall-qos">Firewall (nftables) &amp; Queues</a>
-        <a class="sb-link" href="#routing">Routing Dinamis (BGP &amp; OSPF)</a>
+        <a class="sb-link" href="#routing">Routing Hybrid (BIRD 3 &amp; FRR)</a>
         <a class="sb-link" href="#vpn-cert">VPN, PPPoE &amp; Certificates</a>
       </div>
 
@@ -467,7 +467,7 @@
         <h2>Instalasi ISO &amp; Disk (BIOS / UEFI)</h2>
         <p>
           Unduh file ISO dari halaman <a href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>
-          (mis. <code>openros-rust-0.3.10-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
+          (mis. <code>openros-rust-0.4.1-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
           OpenROS-Rust mendukung boot <strong>Legacy BIOS (ISOLINUX)</strong> maupun <strong>UEFI (GRUB2)</strong>.
         </p>
 
@@ -626,22 +626,66 @@
         </div>
       </section>
 
-      <!-- 7. Routing Dinamis -->
+      <!-- 7. Routing Dinamis (Hybrid BIRD 3 + FRR) -->
       <section id="routing">
-        <h2>Routing Dinamis (BGP &amp; OSPF via FRR)</h2>
+        <h2>Routing Hybrid (BIRD 3 untuk BGP &amp; FRR untuk MPLS/OSPF)</h2>
         <p>
-          Daemon <strong>FRR</strong> (<code>mgmtd</code>, <code>zebra</code>, <code>bgpd</code>, <code>ospfd</code>,
-          <code>bfdd</code>) sudah terintegrasi di dalam rootfs dasar dan dikelola lewat menu <code>/routing</code>.
+          Mulai <strong>v0.4.1</strong>, OpenROS-Rust menjalankan arsitektur <strong>Hybrid Routing</strong> tanpa konflik port <code>179</code>:
+          seluruh konfigurasi dari <strong>CLI</strong>, <strong>WinBox 4</strong>, dan <strong>WebFig</strong> disimpan pada satu sumber data
+          yang otomatis disinkronkan ke kedua engine dan kernel FIB Linux.
         </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Engine</th><th>Tanggung Jawab</th><th>Konfigurasi &amp; Kontrol Live</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>BIRD 3.1.8 (Multithreaded)</strong></td>
+                <td>BGP (IPv4/IPv6, Route Reflector, Multihop, Passive, TCP MD5, BFD), Routing Filters, &amp; RPKI ROA (<code>roa4</code>/<code>roa6</code>)</td>
+                <td><code>/etc/bird/bird.conf</code> + <code>/rw/etc/bird-custom.conf</code>, validasi otomatis <code>bird -p</code> &amp; reload <code>birdc configure</code></td>
+              </tr>
+              <tr>
+                <td><strong>FRR</strong> (<code>mgmtd</code>, <code>zebra</code>, <code>ospfd</code>, <code>bfdd</code>, <code>ldpd</code>)</td>
+                <td>MPLS LDP label distribution, OSPF v2, dan IGP BFD + sysctl kernel MPLS (<code>net.mpls.platform_labels</code>)</td>
+                <td>Managed block di <code>/etc/frr/frr.conf</code>, reload <code>vtysh -b</code>, dan forwarding kernel <code>ip -M route show</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Contoh Konfigurasi BGP (BIRD 3), Filter, MPLS LDP &amp; OSPF (FRR)</h3>
         <div class="code-wrap">
           <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
-          <pre><code># Contoh BGP peer
-/routing bgp connection add name=peer-isp as=65001 router-id=192.168.200.5 remote.address=192.168.200.254 remote.as=65000
+          <pre><code># 1. BGP Instance, Filter Chain &amp; Peer (otomatis dirender ke BIRD 3)
+/routing bgp instance add name=core-bgp as=65001 router-id=10.255.0.1
+/routing filter rule add chain=isp-in prefix=0.0.0.0/0 action=accept local-pref=200
+/routing bgp connection add name=peer-isp instance=core-bgp remote.address=192.168.200.254 remote.as=65000 input-filter=isp-in
 
-# Contoh OSPF v2
-/routing ospf instance add name=default-v2 version=2 router-id=192.168.200.5
+# 2. MPLS LDP (otomatis dirender ke FRR ldpd + kernel MPLS sysctl)
+/mpls ldp add lsr-id=10.255.0.1 transport-addresses=10.255.0.1
+/mpls ldp interface add interface=ether1
+/mpls interface add interface=ether1 mpls-mtu=1508 input=yes
+
+# 3. OSPF v2 (FRR ospfd)
+/routing ospf instance add name=default-v2 version=2 router-id=10.255.0.1
 /routing ospf area add name=backbone area-id=0.0.0.0 instance=default-v2
 /routing ospf interface-template add area=backbone interfaces=ether2 networks=192.168.88.0/24</code></pre>
+        </div>
+
+        <h3>Manajemen Lengkap di WebFig &amp; WinBox 4</h3>
+        <ul>
+          <li><strong>WebFig → Routing → Overview (BIRD 3 + FRR)</strong>: Dashboard status live BIRD 3 (versi, Router ID, sesi Established, prefix in/out) dan semua daemon FRR, LDP neighbors, serta MPLS FIB.</li>
+          <li><strong>WebFig → Routing → BGP (BIRD 3)</strong>: 7 tab penuh — <strong>Sessions (Live)</strong> (dengan tombol <em>Reload</em>, <em>Restart</em>, dan <em>Routes</em> per peer), <strong>Connections</strong>, <strong>Instances</strong>, <strong>Templates</strong>, <strong>VPN</strong>, <strong>BIRD 3 Routes</strong>, dan <strong>BIRD 3 Config</strong> (preview <code>/etc/bird/bird.conf</code> + editor <code>/rw/etc/bird-custom.conf</code> dengan validasi <code>bird -p</code> dan auto-rollback bila ada syntax error).</li>
+          <li><strong>WebFig → Routing → MPLS / LDP (FRR)</strong>: 8 tab — <strong>LDP Instance</strong>, <strong>LDP Interface</strong>, <strong>MPLS Interface</strong>, <strong>LDP Neighbors (Live)</strong>, <strong>Forwarding Table</strong>, <strong>Accept/Advertise Filters</strong>, dan <strong>FRR Daemons &amp; Config</strong> (termasuk live <code>show mpls ldp binding</code>).</li>
+          <li><strong>WebFig → Routing → OSPF (FRR)</strong>, <strong>Filters (BIRD 3)</strong>, dan <strong>BFD &amp; RPKI</strong>: Kelola profil BFD, RPKI cache RTR, dan pantau OSPF Neighbors live.</li>
+          <li><strong>WinBox 4</strong>: Mendukung penuh jendela <strong>Routing → BGP</strong> (Instances, Templates, Connections, Sessions live dari BIRD 3, VPN), <strong>Routing → Filters</strong>, dan seluruh tab <strong>MPLS</strong>.</li>
+        </ul>
+
+        <div class="callout">
+          <strong>Keamanan Filter Chain:</strong> Jika sebuah BGP peer mereferensikan nama filter chain yang belum memiliki rule,
+          OpenROS-Rust secara otomatis menghasilkan <code>reject;</code> penuh pada chain tersebut di BIRD 3 agar tidak pernah terjadi route leak.
         </div>
       </section>
 
@@ -842,7 +886,18 @@ curl -X DELETE -u admin: -H "X-OpenROS-Request: 1" \
 # Jalankan perintah CLI langsung
 curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"command":"/system resource print"}' \
-  http://192.168.88.1/rest/exec</code></pre>
+  http://192.168.88.1/rest/exec
+
+# Status live BIRD 3 (BGP sessions, versi, config) &amp; FRR (LDP/OSPF/MPLS FIB)
+curl -u admin: http://192.168.88.1/rest/routing/bird/status
+curl -u admin: "http://192.168.88.1/rest/routing/bird/routes?protocol=bgp_peer_isp"
+curl -u admin: http://192.168.88.1/rest/routing/frr/status
+
+# Reload BIRD 3 / FRR via REST API
+curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+  -d '{"action":"configure"}' http://192.168.88.1/rest/routing/bird/action
+curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+  -d '{"action":"reload"}' http://192.168.88.1/rest/routing/frr/action</code></pre>
         </div>
       </section>
 
