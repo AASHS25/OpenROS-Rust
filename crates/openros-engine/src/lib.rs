@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
+pub mod accel_ppp;
 pub mod container;
 pub mod hotspot;
 pub mod packages;
@@ -9241,7 +9242,8 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         }
     }
 
-    // 5. PPPoE Servers (pppoe-server)
+    // 5. PPPoE Servers: prefer carrier-grade Accel-PPP (accel-pppd), fallback to rp-pppoe
+    let accel_handled = accel_ppp::apply_accel_ppp(snap).unwrap_or(false);
     if let Ok(rd) = std::fs::read_dir("/run") {
         for ent in rd.flatten() {
             let fname = ent.file_name().to_string_lossy().to_string();
@@ -9251,65 +9253,67 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         }
     }
     let pppoe_srv_bin = std::path::Path::new("/usr/sbin/pppoe-server");
-    for (idx, srv) in tables
-        .get("interface/pppoe-server/server")
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-    {
-        if srv.get("disabled").map(String::as_str) == Some("yes") {
-            continue;
-        }
-        let iface = srv.get("interface").map(String::as_str).unwrap_or("ether1");
-        let svc = srv
-            .get("service-name")
-            .map(String::as_str)
-            .unwrap_or("service1");
-        let def_prof = srv
-            .get("default-profile")
-            .map(String::as_str)
-            .unwrap_or("default");
-        let (local_ip, remote_ranges, _pool, dns, _enc) =
-            resolve_ppp_profile_network(snap, def_prof);
-        let mtu = srv.get("max-mtu").map(String::as_str).unwrap_or("1480");
-        let mru = srv.get("max-mru").map(String::as_str).unwrap_or("1480");
-        let opt_path = format!("/run/openros-pppoesrv-{idx}.options");
-        let mut opts = format!(
-            "require-chap\nrequire-mschap-v2\nmtu {mtu}\nmru {mru}\nlcp-echo-interval 10\nlcp-echo-failure 3\nipparam pppoe\n"
-        );
-        for d in dns.iter().take(2) {
-            opts.push_str(&format!("ms-dns {d}\n"));
-        }
-        let _ = std::fs::write(&opt_path, &opts);
-        let (start_ip, count) = if let Some(&(s, e)) = remote_ranges.first() {
-            let cnt = (u32::from(e).saturating_sub(u32::from(s)) + 1).min(254);
-            (s.to_string(), cnt.to_string())
-        } else {
-            ("10.255.252.10".to_string(), "64".to_string())
-        };
-        if pppoe_srv_bin.exists() {
-            let lip = local_ip.to_string();
-            let pid_path = format!("/run/openros-pppoesrv-{idx}.pid");
-            spawn_reaped_daemon(
-                pppoe_srv_bin,
-                &[
-                    "-F",
-                    "-I",
-                    iface,
-                    "-S",
-                    svc,
-                    "-L",
-                    &lip,
-                    "-R",
-                    &start_ip,
-                    "-N",
-                    &count,
-                    "-O",
-                    &opt_path,
-                ],
-                &pid_path,
+    if !accel_handled {
+        for (idx, srv) in tables
+            .get("interface/pppoe-server/server")
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            if srv.get("disabled").map(String::as_str) == Some("yes") {
+                continue;
+            }
+            let iface = srv.get("interface").map(String::as_str).unwrap_or("ether1");
+            let svc = srv
+                .get("service-name")
+                .map(String::as_str)
+                .unwrap_or("service1");
+            let def_prof = srv
+                .get("default-profile")
+                .map(String::as_str)
+                .unwrap_or("default");
+            let (local_ip, remote_ranges, _pool, dns, _enc) =
+                resolve_ppp_profile_network(snap, def_prof);
+            let mtu = srv.get("max-mtu").map(String::as_str).unwrap_or("1480");
+            let mru = srv.get("max-mru").map(String::as_str).unwrap_or("1480");
+            let opt_path = format!("/run/openros-pppoesrv-{idx}.options");
+            let mut opts = format!(
+                "require-chap\nrequire-mschap-v2\nmtu {mtu}\nmru {mru}\nlcp-echo-interval 10\nlcp-echo-failure 3\nipparam pppoe\n"
             );
+            for d in dns.iter().take(2) {
+                opts.push_str(&format!("ms-dns {d}\n"));
+            }
+            let _ = std::fs::write(&opt_path, &opts);
+            let (start_ip, count) = if let Some(&(s, e)) = remote_ranges.first() {
+                let cnt = (u32::from(e).saturating_sub(u32::from(s)) + 1).min(254);
+                (s.to_string(), cnt.to_string())
+            } else {
+                ("10.255.252.10".to_string(), "64".to_string())
+            };
+            if pppoe_srv_bin.exists() {
+                let lip = local_ip.to_string();
+                let pid_path = format!("/run/openros-pppoesrv-{idx}.pid");
+                spawn_reaped_daemon(
+                    pppoe_srv_bin,
+                    &[
+                        "-F",
+                        "-I",
+                        iface,
+                        "-S",
+                        svc,
+                        "-L",
+                        &lip,
+                        "-R",
+                        &start_ip,
+                        "-N",
+                        &count,
+                        "-O",
+                        &opt_path,
+                    ],
+                    &pid_path,
+                );
+            }
         }
     }
 
@@ -9759,6 +9763,26 @@ pub fn read_active_ppp_sessions() -> Vec<BTreeMap<String, String>> {
         }
     }
 
+    // Merge live Accel-PPP subscriber sessions (so WinBox 4, WebFig & CLI display them with full metadata)
+    let accel_now = hotspot::now_epoch();
+    for s in accel_ppp::list_accel_sessions() {
+        if !s.interface.is_empty() && !seen_ifaces.insert(s.interface.clone()) {
+            continue;
+        }
+        let up_secs = accel_now.saturating_sub(s.started_epoch);
+        let mut row = BTreeMap::new();
+        row.insert(".id".into(), s.id);
+        row.insert("name".into(), s.name);
+        row.insert("service".into(), s.service);
+        row.insert("caller-id".into(), s.caller_id);
+        row.insert("encoding".into(), s.encoding);
+        row.insert("address".into(), s.address);
+        row.insert("interface".into(), s.interface);
+        row.insert("uptime".into(), format!("{up_secs}s"));
+        row.insert("uptime-secs".into(), up_secs.to_string());
+        rows.push(row);
+    }
+
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().to_string();
@@ -9793,6 +9817,9 @@ pub fn register_active_ppp_session(sess: PppActiveSession) {
 }
 
 pub fn disconnect_active_ppp_session(selector: &str) -> Result<(), String> {
+    if selector.starts_with("*ACCEL_") {
+        return accel_ppp::terminate_accel_session(selector);
+    }
     let mut sessions: Vec<PppActiveSession> = std::fs::read_to_string(PPP_ACTIVE_STATE_PATH)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -9807,6 +9834,9 @@ pub fn disconnect_active_ppp_session(selector: &str) -> Result<(), String> {
             .position(|s| s.id == selector || s.name == selector || s.interface == selector)
     };
     let Some(i) = idx else {
+        if accel_ppp::is_accel_running() && accel_ppp::terminate_accel_session(selector).is_ok() {
+            return Ok(());
+        }
         return Err(format!("active PPP session '{selector}' not found"));
     };
     let removed = sessions.remove(i);

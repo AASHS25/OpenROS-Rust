@@ -86,6 +86,7 @@ struct SharedRuntime {
     dhcpv6_state: Arc<Mutex<Dhcpv6ServerState>>,
     snmp_state: Arc<Mutex<openros_daemons::snmp::SnmpState>>,
     traffic_flow_config: Arc<Mutex<openros_daemons::traffic_flow::TrafficFlowConfig>>,
+    capsman_state: Arc<Mutex<openros_daemons::capsman::CapsmanState>>,
     ntp_server_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -673,6 +674,73 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         }
     }
 
+    // 4b. Sync live CAPsMAN Controller (UDP 5246/5247)
+    {
+        let mgr_row = snap
+            .generic_tables
+            .get("caps-man/manager")
+            .and_then(|v| v.first());
+        let wave2_row = snap
+            .generic_tables
+            .get("interface/wifi/capsman")
+            .and_then(|v| v.first());
+        let enabled = mgr_row
+            .and_then(|r| r.get("enabled"))
+            .map(String::as_str)
+            == Some("yes")
+            || wave2_row
+                .and_then(|r| r.get("enabled"))
+                .map(String::as_str)
+                == Some("yes");
+        let control_ip = snap
+            .addresses
+            .iter()
+            .filter(|a| !a.disabled)
+            .find_map(|a| match openros_model::Value::parse_cidr(&a.address) {
+                Some((IpAddr::V4(ip), _)) if !ip.is_loopback() => Some(ip.to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "0.0.0.0".into());
+        let mut allowed_ifaces = Vec::new();
+        let mut forbidden_ifaces = Vec::new();
+        if let Some(rows) = snap.generic_tables.get("caps-man/manager/interface") {
+            for r in rows {
+                if r.get("disabled").map(String::as_str) == Some("yes") {
+                    continue;
+                }
+                let iface = r.get("interface").cloned().unwrap_or_else(|| "all".into());
+                if r.get("forbid").map(String::as_str) == Some("yes") {
+                    forbidden_ifaces.push(iface);
+                } else {
+                    allowed_ifaces.push(iface);
+                }
+            }
+        }
+        let mut cs = rt.capsman_state.lock().expect("capsman mutex poisoned");
+        cs.config = openros_daemons::capsman::CapsmanManagerConfig {
+            enabled,
+            identity: snap.identity.clone(),
+            control_ip,
+            require_peer_certificate: mgr_row
+                .and_then(|r| r.get("require-peer-certificate"))
+                .map(String::as_str)
+                == Some("yes"),
+            package_path: mgr_row
+                .and_then(|r| r.get("package-path"))
+                .cloned()
+                .unwrap_or_default(),
+            upgrade_policy: mgr_row
+                .and_then(|r| r.get("upgrade-policy"))
+                .cloned()
+                .unwrap_or_else(|| "none".into()),
+            allowed_interfaces: allowed_ifaces,
+            forbidden_interfaces: forbidden_ifaces,
+        };
+        if Path::new("/run").is_dir() {
+            cs.write_state_json(Path::new(openros_daemons::capsman::CAPSMAN_STATE_PATH));
+        }
+    }
+
     // 5. Sync live native DHCPv6 server (RFC 8415, UDP 547)
     {
         let v6_pools = snap
@@ -857,6 +925,9 @@ pub fn run_unified_daemon(
         traffic_flow_config: Arc::new(Mutex::new(
             openros_daemons::traffic_flow::TrafficFlowConfig::default(),
         )),
+        capsman_state: Arc::new(Mutex::new(
+            openros_daemons::capsman::CapsmanState::default(),
+        )),
         ntp_server_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
@@ -959,6 +1030,18 @@ pub fn run_unified_daemon(
             let tf_cfg = Arc::clone(&shared.traffic_flow_config);
             tokio::spawn(async move {
                 openros_daemons::traffic_flow::run_traffic_flow_loop(tf_cfg).await;
+            });
+        }
+
+        // 4c. Live CAPsMAN / CAPWAP Controller Daemon (UDP 5246 Control / UDP 5247 Data)
+        {
+            let cs = Arc::clone(&shared.capsman_state);
+            tokio::spawn(async move {
+                let ctrl: SocketAddr = "0.0.0.0:5246".parse().unwrap();
+                let data: SocketAddr = "0.0.0.0:5247".parse().unwrap();
+                if let Err(e) = openros_daemons::capsman::serve_udp(ctrl, data, cs).await {
+                    eprintln!("warning: failed to bind capsman on 5246/5247: {e}");
+                }
             });
         }
 

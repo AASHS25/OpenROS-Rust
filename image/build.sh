@@ -73,6 +73,38 @@ else
 fi
 cp "$BIN" "$OUT/openrosd"
 
+log "Fetching and caching enterprise NIC firmware blobs (Chelsio T3/T4/T5/T6, Realtek, Broadcom)..."
+FW_CACHE="$CACHE/firmware"
+mkdir -p "$FW_CACHE/cxgb3" "$FW_CACHE/cxgb4" "$FW_CACHE/rtl_nic" "$FW_CACHE/bnx2"
+FW_BASE="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
+fetch_fw() {
+    local src="$1"
+    local dst="$FW_CACHE/$2"
+    if [ ! -s "$dst" ]; then
+        mkdir -p "$(dirname "$dst")"
+        curl -fsSL "$FW_BASE/$src" -o "$dst" || rm -f "$dst"
+    fi
+}
+# Chelsio T3 (cxgb3)
+for f in t3fw-7.12.0.bin t3b_psram-1.1.0.bin t3c_psram-1.1.0.bin ael2005_opt_edc.bin ael2005_twx_edc.bin ael2020_twx_edc.bin; do
+    fetch_fw "cxgb3/$f" "cxgb3/$f"
+done
+# Chelsio T4/T5/T6 (cxgb4)
+fetch_fw "cxgb4/t4fw-1.27.5.0.bin" "cxgb4/t4fw.bin"
+fetch_fw "cxgb4/t5fw-1.27.5.0.bin" "cxgb4/t5fw.bin"
+fetch_fw "cxgb4/t6fw-1.27.5.0.bin" "cxgb4/t6fw.bin"
+fetch_fw "cxgb4/configs/t4-config-default.txt" "cxgb4/t4-config.txt"
+fetch_fw "cxgb4/configs/t5-config-default.txt" "cxgb4/t5-config.txt"
+fetch_fw "cxgb4/configs/t6-config-default.txt" "cxgb4/t6-config.txt"
+# Realtek 1G / 2.5G (r8169)
+for f in rtl8125a-3.fw rtl8125b-2.fw rtl8168h-2.fw rtl8168g-2.fw rtl8168e-3.fw rtl8168f-1.fw rtl8168f-2.fw; do
+    fetch_fw "rtl_nic/$f" "rtl_nic/$f"
+done
+# Broadcom NetXtreme II (bnx2)
+for f in bnx2-mips-09-6.2.1b.fw bnx2-rv2p-09-6.0.17.fw bnx2-mips-06-6.2.3.fw bnx2-rv2p-06-6.0.15.fw; do
+    fetch_fw "bnx2/$f" "bnx2/$f"
+done
+
 log "Building minimal BusyBox initramfs..."
 INITRD_DIR="$(mktemp -d)"
 ROOTFS_DIR="$(mktemp -d)"
@@ -80,18 +112,20 @@ ISO_DIR="$(mktemp -d)"
 trap 'rm -rf "$INITRD_DIR" "$ROOTFS_DIR" "$ISO_DIR"' EXIT
 
 BUSYBOX="$(command -v busybox)"
-mkdir -p "$INITRD_DIR"/{bin,sbin,proc,sys,dev,mnt,run}
+mkdir -p "$INITRD_DIR"/{bin,sbin,proc,sys,dev,mnt,run,lib/firmware}
 cp "$BUSYBOX" "$INITRD_DIR/bin/busybox"
 chmod +x "$INITRD_DIR/bin/busybox"
 for cmd in sh mount umount mkdir cat switch_root blkid sleep grep cut head tar sha256sum mv cp rm ls basename sync awk sed touch tr; do
     ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
+cp -r "$FW_CACHE"/* "$INITRD_DIR/lib/firmware/" 2>/dev/null || true
 cp "$HERE/initramfs-init" "$INITRD_DIR/init"
 chmod +x "$INITRD_DIR/init"
 (cd "$INITRD_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz -9 --check=crc32 > "$OUT/initramfs.cpio.xz")
 
 log "Building minimal musl SquashFS rootfs..."
-mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tmp,root,mnt/iso}
+mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tmp,root,mnt/iso,lib/firmware}
+cp -r "$FW_CACHE"/* "$ROOTFS_DIR/lib/firmware/" 2>/dev/null || true
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
@@ -425,6 +459,26 @@ if [ -x /usr/sbin/pppoe-server ]; then
     mkdir -p "$ROOTFS_DIR/usr/sbin"
     bundle_bin_with_libs /usr/sbin/pppoe-server "$ROOTFS_DIR/usr/sbin/pppoe-server"
     [ -x /usr/sbin/pppoe ] && bundle_bin_with_libs /usr/sbin/pppoe "$ROOTFS_DIR/usr/sbin/pppoe"
+fi
+# Build (once, cached) and bundle Accel-PPP (accel-pppd + accel-cmd + plugins + RADIUS dictionaries)
+ACCEL_STAGE="$CACHE/accel-ppp-stage"
+if [ ! -x "$ACCEL_STAGE/usr/sbin/accel-pppd" ] && command -v cmake >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
+    log "Building Accel-PPP (carrier-grade PPPoE BRAS daemon) from source..."
+    ACCEL_SRC="$CACHE/accel-ppp-src"
+    ACCEL_BLD="$CACHE/accel-ppp-build"
+    [ -d "$ACCEL_SRC/.git" ] || git clone --depth 1 https://github.com/accel-ppp/accel-ppp.git "$ACCEL_SRC"
+    mkdir -p "$ACCEL_BLD"
+    (cd "$ACCEL_BLD" && cmake -DBUILD_IPOE_DRIVER=FALSE -DBUILD_VLAN_MON_DRIVER=FALSE -DRADIUS=TRUE -DSHAPER=TRUE -DLOG_PGSQL=FALSE -DNETSNMP=FALSE -DLUA=FALSE -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr "$ACCEL_SRC" && make -j"$NPROC" && make DESTDIR="$ACCEL_STAGE" install)
+fi
+if [ -x "$ACCEL_STAGE/usr/sbin/accel-pppd" ]; then
+    log "Bundling Accel-PPP (accel-pppd + accel-cmd + plugins + RADIUS dicts) into SquashFS rootfs..."
+    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/usr/bin" "$ROOTFS_DIR/usr/lib64/accel-ppp" "$ROOTFS_DIR/usr/share/accel-ppp" "$ROOTFS_DIR/var/log/accel-ppp"
+    bundle_bin_with_libs "$ACCEL_STAGE/usr/sbin/accel-pppd" "$ROOTFS_DIR/usr/sbin/accel-pppd"
+    [ -x "$ACCEL_STAGE/usr/bin/accel-cmd" ] && bundle_bin_with_libs "$ACCEL_STAGE/usr/bin/accel-cmd" "$ROOTFS_DIR/usr/bin/accel-cmd"
+    for so in "$ACCEL_STAGE"/usr/lib64/accel-ppp/*.so; do
+        [ -f "$so" ] && bundle_bin_with_libs "$so" "$ROOTFS_DIR/usr/lib64/accel-ppp/$(basename "$so")"
+    done
+    [ -d "$ACCEL_STAGE/usr/share/accel-ppp" ] && cp -a "$ACCEL_STAGE/usr/share/accel-ppp/." "$ROOTFS_DIR/usr/share/accel-ppp/"
 fi
 if [ -x /usr/bin/openssl ]; then
     log "Bundling openssl + OpenSSL 3 legacy provider (for pppd MS-CHAPv2/MPPE)..."

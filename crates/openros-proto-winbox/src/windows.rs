@@ -6828,12 +6828,20 @@ pub(crate) fn handle_resources_hardware(msg: &M2Message) -> M2Message {
             let vendor_name = match vendor_id.as_str() {
                 "0x1af4" => "Red Hat, Inc. (Virtio)",
                 "0x8086" => "Intel Corporation",
+                "0x1425" => "Chelsio Communications",
                 "0x1022" => "AMD",
                 "0x1234" => "QEMU",
                 "0x1b36" => "Red Hat, Inc.",
                 "0x10ec" => "Realtek",
                 "0x15b3" => "Mellanox / NVIDIA",
                 "0x14e4" => "Broadcom",
+                "0x1924" => "Solarflare / AMD",
+                "0x1077" => "QLogic",
+                "0x19a2" => "Emulex",
+                "0x1d6a" => "Aquantia / Marvell",
+                "0x11ab" => "Marvell",
+                "0x14c1" => "Myricom",
+                "0x15ad" => "VMware",
                 _ => vendor_id.as_str(),
             };
             let category = match class_hex.get(0..6).unwrap_or("") {

@@ -502,7 +502,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openros-auth"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "hmac",
  "pbkdf2",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "openros-backup"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "aes",
  "cbc",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "openros-cli"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "openros-engine",
  "openros-model",
@@ -538,21 +538,23 @@ dependencies = [
 
 [[package]]
 name = "openros-daemons"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "openros-ebpf"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "openros-engine"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "openros-auth",
  "openros-backup",
@@ -570,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "openros-firewall"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "openros-sys",
  "serde",
@@ -579,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "openros-model"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -587,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "openros-proto-rest"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "base64",
  "openros-auth",
@@ -604,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "openros-proto-rosapi"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "openros-auth",
  "openros-engine",
@@ -617,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "openros-proto-winbox"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "aes",
  "cbc",
@@ -642,14 +644,14 @@ dependencies = [
 
 [[package]]
 name = "openros-qos"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "openros-routing"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -657,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "openros-script"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "openros-engine",
  "openros-sys",
@@ -665,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "openros-store"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "openros-sys",
  "serde",
@@ -674,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "openros-sys"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "futures",
  "netlink-packet-core",
@@ -688,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "openros-vpn"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "base64",
  "num-bigint",
@@ -698,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "openrosd"
-version = "0.4.5"
+version = "0.4.8"
 dependencies = [
  "openros-auth",
  "openros-backup",

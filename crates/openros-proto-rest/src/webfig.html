@@ -400,6 +400,7 @@ const ICONS = {
 // ======================== RouterOS 7 Navigation Tree ========================
 const NAV = [
   { id:'interfaces', label:'Interfaces', icon:'iface' },
+  { id:'caps-man', label:'CAPsMAN', icon:'iot' },
   { id:'wireguard', label:'WireGuard', icon:'wg' },
   { id:'ppp', label:'PPP', icon:'ppp' },
   { id:'bridge', label:'Bridge', icon:'bridge' },
@@ -533,6 +534,67 @@ const VIEWS = {
     ]
   },
 
+  'caps-man': {
+    title:'CAPsMAN', icon:'iot',
+    tabs:[
+      { id:'interfaces', label:'CAP Interface', endpoint:'/rest/generic/caps-man/interface', cols:[
+        {k:'name',l:'Name'},{k:'configuration',l:'Configuration'},{k:'configuration.ssid',l:'SSID'},{k:'radio-mac',l:'Radio MAC'},{k:'master-interface',l:'Master'},{k:'datapath',l:'Datapath'},{k:'security',l:'Security'},{k:'disabled',l:'Disabled'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'cap1'},{k:'configuration',l:'Configuration'},{k:'configuration.ssid',l:'SSID'},{k:'radio-mac',l:'Radio MAC (optional)'},{k:'radio-name',l:'Radio Name'},{k:'master-interface',l:'Master Interface',def:'none'},{k:'channel',l:'Channel'},{k:'datapath',l:'Datapath'},{k:'security',l:'Security'},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'provisioning', label:'Provisioning', endpoint:'/rest/generic/caps-man/provisioning', cols:[
+        {k:'radio-mac',l:'Radio MAC'},{k:'identity-regexp',l:'Identity Regexp'},{k:'action',l:'Action'},{k:'master-configuration',l:'Master Config'},{k:'slave-configurations',l:'Slave Configs'},{k:'name-format',l:'Name Format'},{k:'name-prefix',l:'Prefix'},{k:'disabled',l:'Disabled'}
+      ], fields:[
+        {k:'radio-mac',l:'Radio MAC (blank=any)'},{k:'identity-regexp',l:'Identity Regexp'},{k:'action',l:'Action',type:'select',opts:['create-dynamic-enabled','create-enabled','create-disabled','none']},{k:'master-configuration',l:'Master Configuration'},{k:'slave-configurations',l:'Slave Configurations (comma)'},{k:'name-format',l:'Name Format',type:'select',opts:['cap','prefix','identity','prefix-identity']},{k:'name-prefix',l:'Name Prefix'},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'configurations', label:'Configurations', endpoint:'/rest/generic/caps-man/configuration', cols:[
+        {k:'name',l:'Name'},{k:'ssid',l:'SSID'},{k:'hide-ssid',l:'Hide SSID'},{k:'country',l:'Country'},{k:'channel',l:'Channel'},{k:'datapath',l:'Datapath'},{k:'security',l:'Security'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'cfg1'},{k:'ssid',l:'SSID',req:true},{k:'hide-ssid',l:'Hide SSID',type:'select',opts:['no','yes']},{k:'country',l:'Country',def:'indonesia'},{k:'channel',l:'Channel Profile'},{k:'datapath',l:'Datapath Profile'},{k:'security',l:'Security Profile'},{k:'rates',l:'Rates Profile'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'channels', label:'Channels', endpoint:'/rest/generic/caps-man/channel', cols:[
+        {k:'name',l:'Name'},{k:'frequency',l:'Frequency'},{k:'band',l:'Band'},{k:'control-channel-width',l:'Width (kHz)'},{k:'extension-channel',l:'Ext. Channel'},{k:'tx-power',l:'Tx Power'},{k:'skip-dfs-channels',l:'Skip DFS'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'channel1'},{k:'frequency',l:'Frequency MHz (e.g. 2412,2437,2462)'},{k:'band',l:'Band',type:'select',opts:['2ghz-b/g/n','2ghz-onlyn','2ghz-g/n','5ghz-a/n/ac','5ghz-onlyac','5ghz-n/ac']},{k:'control-channel-width',l:'Width (kHz)',def:'20000'},{k:'extension-channel',l:'Extension Channel',type:'select',opts:['disabled','Ce','eC','XX','XXXX','Ceee']},{k:'tx-power',l:'Tx Power (dBm)'},{k:'skip-dfs-channels',l:'Skip DFS Channels',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'datapaths', label:'Datapaths', endpoint:'/rest/generic/caps-man/datapath', cols:[
+        {k:'name',l:'Name'},{k:'bridge',l:'Bridge'},{k:'local-forwarding',l:'Local Fwd'},{k:'client-to-client-forwarding',l:'C2C Fwd'},{k:'vlan-mode',l:'VLAN Mode'},{k:'vlan-id',l:'VLAN ID'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'datapath1'},{k:'bridge',l:'Bridge',placeholder:'bridge1'},{k:'local-forwarding',l:'Local Forwarding',type:'select',opts:['yes','no']},{k:'client-to-client-forwarding',l:'Client-to-Client Forwarding',type:'select',opts:['yes','no']},{k:'vlan-mode',l:'VLAN Mode',type:'select',opts:['no-tag','use-tag','use-service-tag']},{k:'vlan-id',l:'VLAN ID'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'security', label:'Security Cfg.', endpoint:'/rest/generic/caps-man/security', cols:[
+        {k:'name',l:'Name'},{k:'authentication-types',l:'Auth Types'},{k:'encryption',l:'Encryption'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'security1'},{k:'authentication-types',l:'Auth Types',def:'wpa2-psk'},{k:'encryption',l:'Encryption',def:'aes-ccm'},{k:'passphrase',l:'Passphrase'},{k:'disable-pmkid',l:'Disable PMKID',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'access_list', label:'Access List', endpoint:'/rest/generic/caps-man/access-list', cols:[
+        {k:'mac-address',l:'MAC Address'},{k:'ssid-regexp',l:'SSID Regexp'},{k:'action',l:'Action'},{k:'vlan-id',l:'VLAN ID'},{k:'disabled',l:'Disabled'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'mac-address',l:'MAC Address'},{k:'ssid-regexp',l:'SSID Regexp'},{k:'action',l:'Action',type:'select',opts:['accept','reject','query-radius']},{k:'private-passphrase',l:'Private Passphrase'},{k:'vlan-id',l:'VLAN ID'},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'rates', label:'Rates', endpoint:'/rest/generic/caps-man/rates', cols:[
+        {k:'name',l:'Name'},{k:'basic-mask',l:'Basic Mask'},{k:'supported-mask',l:'Supported Mask'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'rate1'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'remote_cap', label:'Remote CAP', endpoint:'/rest/caps-man/remote-cap', readonly:true, cols:[
+        {k:'name',l:'Name'},{k:'identity',l:'Identity'},{k:'address',l:'Address'},{k:'port',l:'Port'},{k:'board',l:'Board'},{k:'version',l:'Version'},{k:'base_mac',l:'Base MAC'},{k:'state',l:'State'},{k:'radios',l:'Radios'}
+      ]},
+      { id:'radio', label:'Radio', endpoint:'/rest/caps-man/radio', readonly:true, cols:[
+        {k:'radio_mac',l:'Radio MAC'},{k:'remote_cap_name',l:'Remote CAP'},{k:'remote_cap_identity',l:'Identity'},{k:'interface',l:'Interface'}
+      ]},
+      { id:'registration', label:'Registration Table', endpoint:'/rest/caps-man/registration-table', readonly:true, cols:[
+        {k:'interface',l:'Interface'},{k:'ssid',l:'SSID'},{k:'mac_address',l:'MAC Address'},{k:'tx_rate',l:'Tx Rate'},{k:'rx_rate',l:'Rx Rate'},{k:'last_ip',l:'Last IP'}
+      ]},
+      { id:'manager', label:'Manager', kind:'singleton', endpoint:'/rest/generic/caps-man/manager', fields:[
+        {k:'enabled',l:'Enabled (UDP 5246/5247)',type:'select',opts:['no','yes']},{k:'require-peer-certificate',l:'Require Peer Certificate',type:'select',opts:['no','yes']},{k:'package-path',l:'Package Path'},{k:'upgrade-policy',l:'Upgrade Policy',type:'select',opts:['none','suggest-same-version','require-same-version']}
+      ]},
+      { id:'aaa', label:'AAA', kind:'singleton', endpoint:'/rest/generic/caps-man/aaa', fields:[
+        {k:'mac-format',l:'MAC Format',def:'XX:XX:XX:XX:XX:XX'},{k:'mac-mode',l:'MAC Mode',type:'select',opts:['as-username','as-username-and-password']},{k:'called-format',l:'Called ID Format',type:'select',opts:['mac:ssid','mac','ssid']}
+      ]}
+    ]
+  },
+
   'wireguard': {
     title:'WireGuard', icon:'wg',
     tabs:[
@@ -567,10 +629,11 @@ const VIEWS = {
         {k:'name',l:'Name'},{k:'service',l:'Service'},{k:'caller-id',l:'Caller ID'},{k:'address',l:'Address'},{k:'uptime',l:'Uptime'}
       ]},
       { id:'pppoe', label:'PPPoE Servers', endpoint:'/rest/interface/pppoe-server/server', cols:[
-        {k:'service-name',l:'Service Name'},{k:'interface',l:'Interface'},{k:'default-profile',l:'Default Profile'}
+        {k:'service-name',l:'Service Name'},{k:'interface',l:'Interface'},{k:'default-profile',l:'Default Profile'},{k:'max-mtu',l:'MTU'},{k:'one-session-per-host',l:'1 Sess/Host'}
       ], fields:[
-        {k:'service-name',l:'Service Name',req:true,def:'service1'},{k:'interface',l:'Interface',req:true,def:'ether2'},{k:'default-profile',l:'Default Profile',def:'default'}
-      ]}
+        {k:'service-name',l:'Service Name',req:true,def:'service1'},{k:'interface',l:'Interface',req:true,def:'ether2'},{k:'default-profile',l:'Default Profile',def:'default'},{k:'max-mtu',l:'Max MTU',def:'1480'},{k:'max-mru',l:'Max MRU',def:'1480'},{k:'one-session-per-host',l:'One Session Per Host',type:'select',opts:['no','yes']}
+      ]},
+      { id:'accel_ppp', label:'Accel-PPP (BRAS)', kind:'accel_ppp_panel' }
     ],
     configs:[{label:'IP Pools',fn:()=>navigate('ip/pool')},{label:'User Manager (RADIUS)',fn:()=>navigate('user-manager')}]
   },
@@ -1565,6 +1628,8 @@ async function refreshCurrent(){
       await renderConntrackTracking();
     }else if(tab.kind === 'hotspot_setup'){
       await renderHotspotSetup();
+    }else if(tab.kind === 'accel_ppp_panel'){
+      await renderAccelPppPanel();
     }else if(tab.kind === 'files'){
       await renderFilesView();
     }else if(tab.kind === 'tool_cmd'){
@@ -2262,6 +2327,62 @@ async function renderFrrConfig(){
       <div class="card">
         <h3>Live MPLS LDP Label Bindings (<code>show mpls ldp binding</code>)</h3>
         <pre class="code-area" style="height:200px;overflow:auto;margin:0;white-space:pre">${esc(frr.ldp_bindings_raw||'No LDP label bindings.')}</pre>
+      </div>
+    </div>`;
+}
+
+// ======================== Accel-PPP (BRAS PPPoE) Panel ========================
+async function runAccelAction(action, target){
+  try{
+    const r = await api('POST','/rest/ppp/accel/action',{action, target: target||''});
+    toast(r.message || 'Accel-PPP updated');
+    await renderAccelPppPanel();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function renderAccelPppPanel(){
+  const pane = document.getElementById('content-pane');
+  const st = await api('GET','/rest/ppp/accel/status');
+  const badge = !st.installed ? 'not installed' : (st.running ? 'running' : 'stopped');
+  const sess = st.sessions || [];
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px">
+        <div class="card">
+          <h3>Accel-PPP BRAS Engine <span class="badge ${st.running?'ok':''}">${esc(badge)}</span></h3>
+          <div style="font-size:12px;line-height:1.9;color:var(--text-muted);margin-bottom:10px">
+            <div><b>Active PPPoE Servers:</b> <b>${st.active_servers||0}</b> &nbsp;|&nbsp; <b>Active Subscribers:</b> <b>${st.active_sessions||0}</b></div>
+            <div><b>Shaper:</b> Kernel HTB + Police + FQ-CoDel (<code>Mikrotik-Rate-Limit</code>)</div>
+            <div><b>RADIUS CoA/DM:</b> UDP <code>3799</code> &nbsp;|&nbsp; <b>CLI:</b> <code>accel-cmd</code></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" onclick="runAccelAction('reload')">Apply &amp; Reload Accel-PPP</button>
+            <button class="btn" onclick="renderAccelPppPanel()">Refresh</button>
+            <button class="btn" onclick="switchSubTab('pppoe')">PPPoE Servers</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Live BRAS Statistics (<code>accel-cmd show stat</code>)</h3>
+          <pre class="code-area" style="height:150px;overflow:auto;margin:0;white-space:pre">${esc(st.stats_text || 'Enable a PPPoE Server to start accel-pppd and view live stats.')}</pre>
+        </div>
+      </div>
+
+      <div class="card" style="padding:0;overflow:auto">
+        <div style="padding:10px 14px;border-bottom:1px solid var(--border);font-weight:700;font-size:12.5px">Live Accel-PPP Subscriber Sessions (${sess.length})</div>
+        <table class="ros-table">
+          <thead><tr><th>Interface</th><th>Username</th><th>Caller ID (MAC)</th><th>IP Address</th><th>State / Rate-Limit</th><th>Action</th></tr></thead>
+          <tbody>
+            ${sess.map(s=>`<tr>
+              <td><code>${esc(s.interface)}</code></td><td><b>${esc(s.name)}</b></td><td><code>${esc(s.caller_id)}</code></td><td><code>${esc(s.address)}</code></td><td>${esc(s.encoding)}</td>
+              <td><button class="btn" style="padding:2px 8px;font-size:11px" onclick="runAccelAction('terminate','${esc(s.interface)}')">Kick</button></td>
+            </tr>`).join('') || '<tr><td colspan="6" style="padding:18px;text-align:center;color:var(--text-muted)">No active PPPoE subscriber sessions.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>Generated Configuration (<code>/etc/accel-ppp.conf</code>)</h3>
+        <pre class="code-area" style="height:240px;overflow:auto;margin:0;white-space:pre">${esc(st.config_text || '')}</pre>
       </div>
     </div>`;
 }

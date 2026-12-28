@@ -4,6 +4,7 @@
 //! - [`ecsrp5`]: Curve25519 Weierstrass EC-SRP5 handshake, validator & HKDF stream key derivation
 //! - [`transport`]: AES-128-CBC + HMAC-SHA1 MAC-then-Encrypt chunked (`0x06`/`0xFF`) framing
 
+pub mod capsman;
 pub mod ecsrp5;
 pub mod extra_packages;
 pub mod hotspot;
@@ -595,12 +596,15 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [100, 13]
             | [146, 5]
             | [31, 4]
+            | [88, 155]
+            | [88, 162]
+            | [138, 16]
     );
     let is_firewall_table = matches!(
         to,
         [20, 3] | [20, 5] | [20, 7] | [20, 87] | [20, 42] | [20, 111] | [20, 44] | [20, 89]
     );
-    let is_live_tool = matches!(to, [22] | [26] | [27, 15]);
+    let is_live_tool = matches!(to, [22] | [26] | [27, 15] | [88, 153]);
     let is_torch = to == [45, 5];
     let is_readonly = matches!(
         to,
@@ -621,8 +625,13 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [44, 33]
             | [44, 162]
             | [63, 8]
+            | [88, 35]
+            | [88, 159]
     );
-    let is_removable_only = matches!(to, [27, 103] | [63, 13] | [63, 5]);
+    let is_removable_only = matches!(
+        to,
+        [27, 103] | [63, 13] | [63, 5] | [88, 158] | [88, 156] | [138, 17]
+    );
     let mut cmds: Vec<(u32, bool)> = vec![
         (STD_LIST, false),
         (STD_GET, false),
@@ -693,6 +702,7 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             cmds.push((2, true)); // Reset Counters
         }
         if to == [20, 0] {
+            cmds.push((3, true)); // CAP Interface Reselect Channel
             cmds.push((10, true)); // Reset Traffic Counters
         }
         if to == [13, 1] {
@@ -772,6 +782,19 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
         if to == [63, 1] {
             cmds.push((1, true)); // Hotspot Users Reset Counters
         }
+        if to == [88, 161] {
+            cmds.push((STD_MOVE, true)); // CAPsMAN Access List reorder
+        }
+    }
+    if to == [88, 158] {
+        // Remote CAP Provision / Upgrade / Set Identity
+        cmds.push((1, true));
+        cmds.push((2, true));
+        cmds.push((3, true));
+    }
+    if to == [88, 159] {
+        // CAPsMAN Radio Provision
+        cmds.push((1, true));
     }
     if to == [44, 33] {
         // BGP Sessions Resend/Refresh/Clear
@@ -1302,6 +1325,27 @@ fn dispatch_message<B: SystemBackend>(
         ([27, 53], _) => vec![windows::handle_ovpn_export_import(msg, cmd, engine)],
         ([27, 15], _) => vec![windows::handle_pppoe_scan(msg, cmd, engine)],
         ([27, 12], _) => vec![windows::handle_pppoe_servers(session, msg, cmd, engine)],
+        // CAPsMAN Classic ([88, *]) & WiFi Wave2 CAPsMAN ([138, 16..=19])
+        ([88, 35], _) => vec![capsman::handle_countries(msg, cmd)],
+        ([88, 150], _) => vec![capsman::handle_security(msg, cmd, engine)],
+        ([88, 152], _) => vec![capsman::handle_configurations(msg, cmd, engine)],
+        ([88, 153], _) => vec![capsman::handle_scanner(msg, cmd)],
+        ([88, 154], _) => vec![capsman::handle_provisioning(msg, cmd, engine)],
+        ([88, 155], _) => vec![capsman::handle_manager(msg, cmd, engine)],
+        ([88, 156], _) => vec![capsman::handle_registration_table(msg, cmd, engine)],
+        ([88, 157], _) => vec![capsman::handle_channels(msg, cmd, engine)],
+        ([88, 158], _) => vec![capsman::handle_remote_cap(msg, cmd, engine)],
+        ([88, 159], _) => vec![capsman::handle_radio(msg, cmd, engine)],
+        ([88, 160], _) => vec![capsman::handle_datapaths(msg, cmd, engine, capsman::CM_DATAPATH)],
+        ([88, 161], _) => vec![capsman::handle_access_list(msg, cmd, engine)],
+        ([88, 162], _) => vec![capsman::handle_aaa(msg, cmd, engine)],
+        ([88, 163], _) => vec![capsman::handle_lb_group(msg, cmd, engine)],
+        ([88, 164], _) => vec![capsman::handle_rates(msg, cmd, engine)],
+        ([88, 165], _) => vec![capsman::handle_manager_interfaces(msg, cmd, engine)],
+        ([138, 16], _) => vec![capsman::handle_wifi_capsman_manager(msg, cmd, engine)],
+        ([138, 17], _) => vec![capsman::handle_remote_cap(msg, cmd, engine)],
+        ([138, 18], _) => vec![capsman::handle_provisioning(msg, cmd, engine)],
+        ([138, 19], _) => vec![capsman::handle_datapaths(msg, cmd, engine, capsman::WIFI_DATAPATH)],
         // Users ([13, 1]), Groups ([13, 2]), Policies ([13, 3])
         ([13, 1], _) => vec![handle_users(session, msg, cmd, engine)],
         ([13, 2], STD_LIST) => vec![handle_user_groups(msg, engine)],
@@ -2228,8 +2272,15 @@ fn append_ethernet_link_fields(
             .unwrap_or(true);
         o.add_u32(0x044E, rate_code); // Status -> Rate
         o.add_bool(0x044F, full_duplex); // Status -> Full Duplex
-        // Advertise / Advertising / Link Partner Advertising (10M-half..1G-full)
-        let std_modes = vec![0, 1, 2, 3, 5];
+        // Advertise / Advertising / Link Partner Advertising matching detected link speed
+        let std_modes = match sys_speed {
+            Some(s) if s >= 100_000 => vec![5, 7, 10, 11, 13, 15],
+            Some(s) if s >= 40_000 => vec![5, 7, 10, 11, 13],
+            Some(s) if s >= 25_000 => vec![5, 7, 10, 11],
+            Some(s) if s >= 10_000 => vec![5, 7, 10],
+            Some(s) if s >= 2_500 => vec![0, 1, 2, 3, 5, 8, 9],
+            _ => vec![0, 1, 2, 3, 5],
+        };
         o.add_u32_array(0x040C, std_modes.clone());
         o.add_u32_array(0x046D, std_modes.clone());
         o.add_u32_array(0x046E, std_modes);
@@ -2448,12 +2499,35 @@ fn handle_interfaces<B: SystemBackend>(
                 }
                 objs.push(o);
             }
+            // Append CAPsMAN CAP Interfaces (type = 61) with collision-free IDs >= 0x10000
+            {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
+                for (ci, cr) in cap_rows.iter().enumerate() {
+                    objs.push(capsman::encode_cap_interface(cr, ci, &guard));
+                }
+            }
             list_reply(msg, objs)
         }
         STD_GET => {
             let Some(id) = msg.get_u32(STD_ID) else {
                 return base_reply(msg);
             };
+            if id >= capsman::CAP_IFACE_ID_BASE {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
+                if let Some((ci, cr)) = cap_rows
+                    .iter()
+                    .enumerate()
+                    .find(|(i, r)| capsman::cap_iface_obj_id(r, *i) == id)
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields
+                        .extend(capsman::encode_cap_interface(cr, ci, &guard).fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "CAP interface not found");
+            }
             let (ifaces, bridges, vlans, wg_rows, uptime_secs) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let b = guard.backend();
@@ -2531,6 +2605,9 @@ fn handle_interfaces<B: SystemBackend>(
             }
             let kind = msg.get_u32(0x10001).unwrap_or(12);
             let mut guard = engine.lock().expect("engine mutex poisoned");
+            if kind == capsman::CAP_IFACE_TYPE_CODE {
+                return capsman::add_cap_interface(msg, &mut guard);
+            }
             let cmd_str = match kind {
                 12 => {
                     let mut parts = vec![format!("name=\"{name}\"")];
@@ -2656,6 +2733,10 @@ fn handle_interfaces<B: SystemBackend>(
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
             for &id in &ids {
+                if id >= capsman::CAP_IFACE_ID_BASE {
+                    capsman::remove_cap_interface(id, &mut guard);
+                    continue;
+                }
                 let Some(iface) = ifaces.get(id.saturating_sub(1) as usize) else {
                     continue;
                 };
@@ -2688,6 +2769,10 @@ fn handle_interfaces<B: SystemBackend>(
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
             for &id in &ids {
+                if id >= capsman::CAP_IFACE_ID_BASE {
+                    capsman::set_cap_interface(id, msg, &mut guard);
+                    continue;
+                }
                 let Some(iface) = ifaces.get(id.saturating_sub(1) as usize) else {
                     continue;
                 };
@@ -2844,6 +2929,7 @@ fn handle_interfaces<B: SystemBackend>(
             rep.add_u32(STD_ID, ids[0]);
             rep
         }
+        3 => base_reply(msg), // CAP Interface Reselect Channel
         10 => {
             // Reset Traffic Counters for selected interface(s)
             let ids = msg.get_target_ids();
@@ -2918,12 +3004,35 @@ fn handle_ip_addresses<B: SystemBackend>(
                 }
                 objs.push(o);
             }
+            // Append CAPsMAN CAP Interfaces (type = 61) with collision-free IDs >= 0x10000
+            {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
+                for (ci, cr) in cap_rows.iter().enumerate() {
+                    objs.push(capsman::encode_cap_interface(cr, ci, &guard));
+                }
+            }
             list_reply(msg, objs)
         }
         STD_GET => {
             let Some(id) = msg.get_u32(STD_ID) else {
                 return base_reply(msg);
             };
+            if id >= capsman::CAP_IFACE_ID_BASE {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
+                if let Some((ci, cr)) = cap_rows
+                    .iter()
+                    .enumerate()
+                    .find(|(i, r)| capsman::cap_iface_obj_id(r, *i) == id)
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields
+                        .extend(capsman::encode_cap_interface(cr, ci, &guard).fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "CAP interface not found");
+            }
             let guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
             let addrs = guard.backend().list_addresses();
@@ -6648,5 +6757,115 @@ mod tests {
             .unwrap()
             .to_vec();
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn winbox_capsman_manager_profiles_cap_interface_and_provisioning() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Enable CAPsMAN Manager ([88, 155])
+        let mut mgr_set = M2Message::new();
+        mgr_set.add_u32_array(SYS_TO, vec![88, 155]);
+        mgr_set.add_u32(SYS_CMD, STD_ITEM_SET);
+        mgr_set.add_bool(0x01, true);
+        mgr_set.add_u32(0x08, 1); // suggest-same-version
+        assert!(dispatch_message(&mut session, &mgr_set, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        let mut mgr_get = M2Message::new();
+        mgr_get.add_u32_array(SYS_TO, vec![88, 155]);
+        mgr_get.add_u32(SYS_CMD, STD_ITEM_GET);
+        let mgr_rep = &dispatch_message(&mut session, &mgr_get, &engine)[0];
+        assert_eq!(mgr_rep.get_bool(0x01), Some(true));
+        assert_eq!(mgr_rep.get_u32(0x08), Some(1));
+
+        // 2. Create Channel ([88, 157]), Datapath ([88, 160]), Security ([88, 150]), Configuration ([88, 152])
+        let mut ch_add = M2Message::new();
+        ch_add.add_u32_array(SYS_TO, vec![88, 157]);
+        ch_add.add_u32(SYS_CMD, STD_ADD);
+        ch_add.add_string(STD_NAME, "ch-2g");
+        ch_add.add_u32_array(0x6008, vec![2412, 2437, 2462]);
+        ch_add.add_u32(0x6002, 7); // 2ghz-b/g/n
+        let ch_id = dispatch_message(&mut session, &ch_add, &engine)[0]
+            .get_u32(STD_ID)
+            .unwrap();
+
+        let mut dp_add = M2Message::new();
+        dp_add.add_u32_array(SYS_TO, vec![88, 160]);
+        dp_add.add_u32(SYS_CMD, STD_ADD);
+        dp_add.add_string(STD_NAME, "dp-lan");
+        dp_add.add_bool(0x8005, true); // local-forwarding
+        let dp_id = dispatch_message(&mut session, &dp_add, &engine)[0]
+            .get_u32(STD_ID)
+            .unwrap();
+
+        let mut sec_add = M2Message::new();
+        sec_add.add_u32_array(SYS_TO, vec![88, 150]);
+        sec_add.add_u32(SYS_CMD, STD_ADD);
+        sec_add.add_string(STD_NAME, "sec-wpa2");
+        sec_add.add_u32(0x2001, 2); // WPA2 PSK
+        sec_add.add_string(0x2004, "supersecret123");
+        let sec_id = dispatch_message(&mut session, &sec_add, &engine)[0]
+            .get_u32(STD_ID)
+            .unwrap();
+
+        let mut cfg_add = M2Message::new();
+        cfg_add.add_u32_array(SYS_TO, vec![88, 152]);
+        cfg_add.add_u32(SYS_CMD, STD_ADD);
+        cfg_add.add_string(STD_NAME, "cfg-office");
+        cfg_add.add_string(0x1004, "OpenROS-WiFi");
+        cfg_add.add_u32(0x100D, ch_id);
+        cfg_add.add_u32(0x1010, dp_id);
+        cfg_add.add_u32(0x1001, sec_id);
+        let cfg_id = dispatch_message(&mut session, &cfg_add, &engine)[0]
+            .get_u32(STD_ID)
+            .unwrap();
+
+        // 3. Create Provisioning rule ([88, 154])
+        let mut prov_add = M2Message::new();
+        prov_add.add_u32_array(SYS_TO, vec![88, 154]);
+        prov_add.add_u32(SYS_CMD, STD_ADD);
+        prov_add.add_u32(0x500A, 3); // create-dynamic-enabled
+        prov_add.add_u32(0x500B, cfg_id);
+        prov_add.add_string(0x500D, "office");
+        assert!(dispatch_message(&mut session, &prov_add, &engine)[0].get_u32(SYS_ERRNO).is_none());
+
+        // 4. Create CAP Interface ([20, 0] kind=61) — previously failed with "Unsupported virtual interface kind"!
+        let mut cap_add = M2Message::new();
+        cap_add.add_u32_array(SYS_TO, vec![20, 0]);
+        cap_add.add_u32(SYS_CMD, STD_ADD);
+        cap_add.add_u32(0x10001, capsman::CAP_IFACE_TYPE_CODE);
+        cap_add.add_string(0x10006, "cap1");
+        cap_add.add_u32(0x4001, cfg_id);
+        cap_add.add_string(0x1004, "OpenROS-WiFi");
+        let cap_rep = dispatch_message(&mut session, &cap_add, &engine);
+        assert!(
+            cap_rep[0].get_u32(SYS_ERRNO).is_none(),
+            "CAP interface add failed: {:?}",
+            cap_rep[0].get_text(SYS_ERRSTR)
+        );
+        let cap_id = cap_rep[0].get_u32(STD_ID).unwrap();
+        assert!(cap_id >= capsman::CAP_IFACE_ID_BASE);
+
+        // 5. LIST [20, 0] includes cap1 with type=61 & VRF=main (1), and REMOVE cleans it up
+        let mut if_list = M2Message::new();
+        if_list.add_u32_array(SYS_TO, vec![20, 0]);
+        if_list.add_u32(SYS_CMD, STD_LIST);
+        let if_objs = dispatch_message(&mut session, &if_list, &engine)[0]
+            .get_msg_array(STD_OBJECTS)
+            .unwrap()
+            .to_vec();
+        assert!(if_objs.iter().any(|o| {
+            o.get_u32(STD_ID) == Some(cap_id)
+                && o.get_u32(0x10001) == Some(61)
+                && o.get_u32(0x10066) == Some(1)
+                && o.get_text(0x1004).as_deref() == Some("OpenROS-WiFi")
+        }));
+
+        let mut cap_rem = M2Message::new();
+        cap_rem.add_u32_array(SYS_TO, vec![20, 0]);
+        cap_rem.add_u32(SYS_CMD, STD_REMOVE);
+        cap_rem.add_u32(STD_ID, cap_id);
+        assert!(dispatch_message(&mut session, &cap_rem, &engine)[0].get_u32(SYS_ERRNO).is_none());
     }
 }

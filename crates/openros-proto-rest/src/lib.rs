@@ -1068,6 +1068,120 @@ pub fn handle_http_request<B: SystemBackend>(
         };
     }
 
+    // Accel-PPP (BRAS PPPoE Server) live status & actions
+    if menu_path == "ppp/accel/status" && req.method == "GET" {
+        let snap = engine.lock().expect("engine mutex poisoned").backend().snapshot();
+        let st = openros_engine::accel_ppp::collect_status(&snap);
+        let sessions = openros_engine::accel_ppp::list_accel_sessions();
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "installed": st.installed,
+                "running": st.running,
+                "active_servers": st.active_servers,
+                "active_sessions": st.active_sessions,
+                "stats_text": st.stats_text,
+                "config_text": st.config_text,
+                "log_tail": st.log_tail,
+                "sessions": sessions,
+            }),
+        );
+    }
+
+    if menu_path == "ppp/accel/action" && req.method == "POST" {
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON {\"action\":\"reload|terminate\"}"}),
+            );
+        };
+        let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let target = val.get("target").and_then(|v| v.as_str()).unwrap_or("");
+        let (live, snap) = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            (
+                g.files_dir() == std::path::Path::new("/rw/files"),
+                g.backend().snapshot(),
+            )
+        };
+        if !live {
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({"ok": true, "message": format!("Simulated Accel-PPP action '{action}'")}),
+            );
+        }
+        let res = match action {
+            "reload" => openros_engine::accel_ppp::apply_accel_ppp(&snap)
+                .map(|_| "Accel-PPP configuration applied & reloaded.".to_string()),
+            "terminate" if !target.is_empty() => {
+                openros_engine::accel_ppp::terminate_accel_session(target)
+                    .map(|_| format!("Session '{target}' terminated."))
+            }
+            _ => Err("unsupported action (use reload or terminate)".into()),
+        };
+        return match res {
+            Ok(msg) => HttpResponse::json(200, "OK", &json!({"ok": true, "message": msg})),
+            Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),
+        };
+    }
+
+    // CAPsMAN live status (UDP 5246/5247 daemon + Remote CAPs + Radios + Registrations)
+    if menu_path == "caps-man/status" && req.method == "GET" {
+        let live = openros_daemons::capsman::read_live_snapshot(std::path::Path::new(
+            openros_daemons::capsman::CAPSMAN_STATE_PATH,
+        ));
+        let (mgr, cap_if_cnt, cfg_cnt, prov_cnt) = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            let b = g.backend();
+            (
+                b.list_generic("caps-man/manager")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default(),
+                b.list_generic("caps-man/interface").len(),
+                b.list_generic("caps-man/configuration").len(),
+                b.list_generic("caps-man/provisioning").len(),
+            )
+        };
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "enabled": mgr.get("enabled").map(String::as_str) == Some("yes"),
+                "ctrl_port": openros_daemons::capsman::CAPSMAN_CTRL_PORT,
+                "data_port": openros_daemons::capsman::CAPSMAN_DATA_PORT,
+                "cap_interfaces": cap_if_cnt,
+                "configurations": cfg_cnt,
+                "provisioning_rules": prov_cnt,
+                "live": live,
+            }),
+        );
+    }
+
+    if menu_path == "caps-man/remote-cap" && req.method == "GET" {
+        let live = openros_daemons::capsman::read_live_snapshot(std::path::Path::new(
+            openros_daemons::capsman::CAPSMAN_STATE_PATH,
+        ));
+        return HttpResponse::json(200, "OK", &json!(live.remote_caps));
+    }
+
+    if menu_path == "caps-man/radio" && req.method == "GET" {
+        let live = openros_daemons::capsman::read_live_snapshot(std::path::Path::new(
+            openros_daemons::capsman::CAPSMAN_STATE_PATH,
+        ));
+        return HttpResponse::json(200, "OK", &json!(live.radios));
+    }
+
+    if menu_path == "caps-man/registration-table" && req.method == "GET" {
+        let live = openros_daemons::capsman::read_live_snapshot(std::path::Path::new(
+            openros_daemons::capsman::CAPSMAN_STATE_PATH,
+        ));
+        return HttpResponse::json(200, "OK", &json!(live.registrations));
+    }
+
     if menu_path == "ip/dhcp-relay/reset-counters" && req.method == "POST" {
         if std::path::Path::new("/run").is_dir() {
             let _ = std::fs::write("/run/openros-dhcp-relay-reset", "1\n");
