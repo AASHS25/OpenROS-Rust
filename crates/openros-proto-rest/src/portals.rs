@@ -332,6 +332,51 @@ fn graph_page_shell(
     HttpResponse::html(&html)
 }
 
+/// Check whether `peer_ip` matches a comma-separated list of IPv4/IPv6 CIDR `allow-address` entries.
+pub(crate) fn peer_matches_allow_cidr(peer_ip: &str, allow_list: &str) -> bool {
+    let Ok(peer) = peer_ip.trim().parse::<std::net::IpAddr>() else {
+        return true; // local/test calls without peer IP
+    };
+    if peer.is_loopback() {
+        return true;
+    }
+    let trimmed = allow_list.trim();
+    if trimmed.is_empty() || trimmed == "0.0.0.0/0" || trimmed == "::/0" {
+        return true;
+    }
+    for entry in trimmed.split(',') {
+        let e = entry.trim();
+        if e.is_empty() || e == "0.0.0.0/0" || e == "::/0" {
+            return true;
+        }
+        let (ip_str, pfx_opt) = match e.split_once('/') {
+            Some((a, b)) => (a, b.parse::<u32>().ok()),
+            None => (e, None),
+        };
+        let Ok(net) = ip_str.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        match (peer, net) {
+            (std::net::IpAddr::V4(p4), std::net::IpAddr::V4(n4)) => {
+                let pfx = pfx_opt.unwrap_or(32).min(32);
+                let mask = if pfx == 0 { 0u32 } else { !0u32 << (32 - pfx) };
+                if (u32::from(p4) & mask) == (u32::from(n4) & mask) {
+                    return true;
+                }
+            }
+            (std::net::IpAddr::V6(p6), std::net::IpAddr::V6(n6)) => {
+                let pfx = pfx_opt.unwrap_or(128).min(128);
+                let mask = if pfx == 0 { 0u128 } else { !0u128 << (128 - pfx) };
+                if (u128::from(p6) & mask) == (u128::from(n6) & mask) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Handle RouterOS-style MRTG `/graphs`, `/graph`, `/mrtg` and `/userman`, `/um` web routes.
 pub(crate) fn handle_web_portals<B: SystemBackend>(
     req: &HttpRequest,
@@ -366,6 +411,27 @@ pub(crate) fn handle_web_portals<B: SystemBackend>(
                 g.backend().list_generic("queue/simple"),
             )
         };
+        let peer_ip = req
+            .headers
+            .get("x-openros-peer-ip")
+            .map(String::as_str)
+            .unwrap_or("");
+        let mut all_allow: Vec<&str> = Vec::new();
+        for r in iface_rules.iter().chain(res_rules.iter()).chain(queue_rules.iter()) {
+            if r.get("disabled").map(String::as_str) != Some("yes") {
+                all_allow.push(r.get("allow-address").map(String::as_str).unwrap_or("0.0.0.0/0"));
+            }
+        }
+        if !all_allow.is_empty()
+            && !peer_ip.is_empty()
+            && !all_allow.iter().any(|cidr| peer_matches_allow_cidr(peer_ip, cidr))
+        {
+            return Some(HttpResponse::json(
+                403,
+                "Forbidden",
+                &json!({"error": 403, "message": "client IP not allowed by Graphing allow-address rule"}),
+            ));
+        }
         let store = GraphingStore::load_live();
         let active_iface_rules: Vec<&str> = iface_rules
             .iter()

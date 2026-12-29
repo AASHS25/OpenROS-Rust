@@ -851,8 +851,19 @@ fn sync_ssh_passwd(user_rows: &[BTreeMap<String, String>]) {
         .and_then(|u| u.get("password"))
         .map(String::as_str)
         .unwrap_or("");
-    let root_hash = hash_for(admin_pw);
-    let mut lines = vec![format!("root:{root_hash}:0:0:root:/root:/bin/sh")];
+    // Hardened production posture: root is always locked & cannot log in via SSH
+    let mut lines = vec!["root:!:0:0:root:/root:/sbin/nologin".to_string()];
+
+    // Once admin sets a non-empty password, disable Dropbear blank-password (-B) automatically
+    let marker = Path::new("/rw/etc/openros/.admin-password-set");
+    if !admin_pw.is_empty() && !marker.exists() && Path::new("/rw/etc/openros").is_dir() {
+        let _ = std::fs::write(marker, "1\n");
+        let _ = std::process::Command::new("killall")
+            .arg("dropbear")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 
     for u in user_rows {
         if u.get("disabled").map(String::as_str) == Some("yes") {

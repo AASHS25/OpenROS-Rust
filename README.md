@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.4.11-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.5.0-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -20,8 +20,18 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (v0.4.x — up to v0.4.11)
+## What's New (v0.5.0 Milestone)
 
+- **Public-IP Security Hardening (`v0.5.0`)**:
+  - Locked `root` SSH login permanently (`root:!:...:/sbin/nologin` + Dropbear `-w`); blank-password SSH (`-B`) is automatically disabled as soon as `admin` sets a password.
+  - Disabled arbitrary Linux shell escape (`!cmd` / `sh`) by default (opt-in only via `/rw/etc/openros/allow-shell-escape`), added validated native **`/tool iperf3`** (zero `sh -c`), and strict host token validation on `/ping` & `/traceroute`.
+  - Added **brute-force login lockout** (5 consecutive failures → 300s ban / HTTP 429), enforced **`/ip service` (`www`/`www-ssl`) `address` CIDR whitelists** and **`/graphs/` `allow-address` CIDRs**, and enabled automatic **kernel hardening sysctls** (`tcp_syncookies=1`, `accept_redirects=0`, `send_redirects=0`, `accept_source_route=0`, BGP-safe `rp_filter=2`).
+- **MRTG / Graphing Daemon, WinBox 4 Graphing (`[25, *]`) & Consistent Web Portals (`v0.4.13`–`v0.4.18`)**:
+  - Background 5s time-series collector (`/run/openros-graphing.json` + `/rw/etc/openros/graphing-db.json`) with fixed-384 planar WinBox 4 graphs and accurate Daily/Weekly/Monthly/Yearly averages across all 7 `[25, *]` paths.
+  - Built-in WebFig-themed **`/graphs/` (`/graph`, `/mrtg`)** SVG MRTG portal and **`/userman` (`/um`)** Admin + Customer Self-Service portal with unified Light/Dark theme, Top Bar, and Sidebar navigation.
+- **Real-Time PTY Terminal Streaming & Traffic Flow NDR Fix (`v0.4.12`–`v0.4.14`)**:
+  - Real Linux PTY (`/usr/bin/script -qef`) live line-by-line streaming across **CLI/SSH**, **WinBox 4 New Terminal**, and **WebFig Terminal** (`/rest/exec/stream` + `Stop ^C`).
+  - **IP → Traffic Flow** (NetFlow v5/v9/IPFIX): auto-installs lightweight `nftables` `openros_tflow` conntrack hook, exports active flow deltas every ≤ 5s for live NDR/collector feeds, refreshes v9/IPFIX templates every ≤ 30s, and filters collector self-loops.
 - **Embedded CycloneDX SBOM, Live CVE / CISA KEV Correlator & Fast-Rebuild Pipeline (`v0.4.11`)**:
   - `image/build.sh` embeds a full **CycloneDX 1.5 SBOM** (`/etc/openros/sbom.json`) tracking all Rust crates (`Cargo.lock`), bundled system daemons & shared libraries, and the Linux 7.3 LTS kernel.
   - Added **WebFig → System → Security & CVE/KEV** + REST endpoints (`/rest/system/security/sbom`, `/rest/system/security/cve-kev`, `POST /rest/system/security/cve-kev/scan`) to correlate installed dependencies live against **OSV.dev** and the official **CISA KEV** catalog, export SBOM JSON, and show targeted remediation commands.
@@ -85,7 +95,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.4.11)
+├── Cargo.toml                    # Cargo workspace (v0.5.0)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend

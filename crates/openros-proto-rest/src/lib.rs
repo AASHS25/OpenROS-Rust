@@ -501,18 +501,69 @@ pub fn handle_http_request<B: SystemBackend>(
         );
     }
 
+    // Enforce /ip service 'www' / 'www-ssl' address CIDR whitelist when configured
+    let peer_ip = req
+        .headers
+        .get("x-openros-peer-ip")
+        .map(String::as_str)
+        .unwrap_or("");
+    if !peer_ip.is_empty() && peer_ip != "127.0.0.1" && peer_ip != "::1" {
+        let allowed_cidrs: Vec<String> = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            g.backend()
+                .list_generic("ip/service")
+                .into_iter()
+                .filter(|r| {
+                    matches!(
+                        r.get("name").map(String::as_str),
+                        Some("www") | Some("www-ssl")
+                    ) && r.get("disabled").map(String::as_str) != Some("yes")
+                })
+                .filter_map(|r| r.get("address").cloned())
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        };
+        if !allowed_cidrs.is_empty()
+            && !allowed_cidrs
+                .iter()
+                .any(|c| portals::peer_matches_allow_cidr(peer_ip, c))
+        {
+            return HttpResponse::json(
+                403,
+                "Forbidden",
+                &json!({"error": 403, "message": "client IP not permitted by /ip service address whitelist"}),
+            );
+        }
+    }
+
+    // Brute-force lockout check (5 consecutive failures -> 300s ban)
+    {
+        let guard = auth.lock().expect("auth mutex poisoned");
+        if let Some(rem) = guard.is_ip_locked(peer_ip) {
+            return HttpResponse::json(
+                429,
+                "Too Many Requests",
+                &json!({"error": 429, "message": format!("too many failed logins; try again in {rem}s")}),
+            );
+        }
+    }
+
     // Authenticate via HTTP Basic Auth
     let Some(auth_hdr) = req.headers.get("authorization") else {
         return HttpResponse::unauthorized();
     };
     let Some((user, pass)) = decode_basic_auth(auth_hdr) else {
+        auth.lock()
+            .expect("auth mutex poisoned")
+            .record_login_failure(peer_ip);
         return HttpResponse::unauthorized();
     };
     let is_write = !matches!(req.method.as_str(), "GET" | "HEAD");
     let actor = {
-        let guard = auth.lock().expect("auth mutex poisoned");
+        let mut guard = auth.lock().expect("auth mutex poisoned");
         match guard.authenticate(&user, &pass, Policy::RestApi) {
             Ok(canonical) => {
+                guard.record_login_success(peer_ip);
                 if is_write && !guard.has_policy(&canonical, Policy::Write) {
                     return HttpResponse::json(
                         403,
@@ -522,7 +573,10 @@ pub fn handle_http_request<B: SystemBackend>(
                 }
                 canonical
             }
-            Err(_) => return HttpResponse::unauthorized(),
+            Err(_) => {
+                guard.record_login_failure(peer_ip);
+                return HttpResponse::unauthorized();
+            }
         }
     };
 

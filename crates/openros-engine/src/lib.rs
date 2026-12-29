@@ -392,15 +392,20 @@ impl<B: SystemBackend> Engine<B> {
     /// Execute a single RouterOS command line.
     pub fn execute(&mut self, line: &str, actor: &str) -> Result<CommandOutput, String> {
         let trimmed_raw = line.trim();
-        // Raw Linux shell escape (`! <cmd>` or `sh <cmd>`) matching OpenROS console
+        // Raw Linux shell escape (`! <cmd>` or `sh <cmd>`) — disabled by default for public-IP hardening
         if let Some(sh_cmd) = trimmed_raw
             .strip_prefix('!')
             .or_else(|| trimmed_raw.strip_prefix("sh "))
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if self.backend.backend_name() == "mock" {
-                return Err("shell escape is disabled in mock backend".into());
+            let allowed = std::env::var("OPENROS_ALLOW_SHELL_ESCAPE").as_deref() == Ok("1")
+                || std::path::Path::new("/rw/etc/openros/allow-shell-escape").exists();
+            if !allowed || self.backend.backend_name() == "mock" {
+                return Err(
+                    "shell escape (!cmd / sh) is disabled in hardened mode. Use native RouterOS commands (/ping, /traceroute, /tool iperf3, /tool sniffer, /log print)."
+                        .into(),
+                );
             }
             let out = std::process::Command::new("sh")
                 .args(["-c", sh_cmd])

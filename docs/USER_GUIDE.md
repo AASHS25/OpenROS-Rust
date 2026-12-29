@@ -260,9 +260,16 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system
 
 ---
 
-## 11. Security — Embedded SBOM, CVE / CISA KEV & Fast-Rebuild (v0.4.11)
+## 11. Security Hardening, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.5.0)
 
-- **WebFig**: Buka **System → Security & CVE/KEV** untuk melihat inventaris **CycloneDX 1.5 SBOM** (`/etc/openros/sbom.json`), menjalankan **Scan Live CVE / KEV** (OSV.dev + katalog resmi CISA KEV), mengekspor SBOM JSON, dan melihat rekomendasi fast-rebuild.
+- **Public-IP Hardening (v0.5.0)**:
+  - Akun `root` SSH terkunci permanen (`/sbin/nologin` + Dropbear `-w`); blank password (`-B`) otomatis dimatikan begitu password `admin` diset.
+  - Shell escape (`!cmd` / `sh`) dimatikan secara default (opt-in hanya via `/rw/etc/openros/allow-shell-escape`); gunakan perintah native live-stream PTY: `/ping`, `/traceroute`, `/tool iperf3 <host> [time=10] [parallel=4]`.
+  - Brute-force lockout (5× gagal login → ban 300 detik / HTTP 429), CIDR whitelist enforcement di `/ip service` (`www`/`www-ssl`) dan `/graphs/` (`allow-address`), serta kernel sysctl hardening (`tcp_syncookies=1`, `rp_filter=2`, no redirects/source-route).
+- **Portal Web Terintegrasi (Top Bar & Sidebar WebFig)**:
+  - **MRTG / Graphing**: `http://<router-ip>/graphs/` (alias `/graph`, `/mrtg`) & **Tools → Graphing (MRTG)** di WebFig / WinBox 4 (`[25, 1..=10]`).
+  - **User Manager**: `http://<router-ip>/userman` (alias `/um`) untuk Admin Management & Customer Self-Service.
+- **WebFig Security & CVE/KEV**: Buka **System → Security & CVE/KEV** untuk melihat inventaris **CycloneDX 1.5 SBOM** (`/etc/openros/sbom.json`), menjalankan **Scan Live CVE / KEV** (OSV.dev + katalog resmi CISA KEV), mengekspor SBOM JSON, dan melihat rekomendasi fast-rebuild.
 - **CLI / Build Host**:
 ```bash
 # Audit SBOM + OSV.dev + CISA KEV

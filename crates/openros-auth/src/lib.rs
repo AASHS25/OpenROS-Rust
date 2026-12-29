@@ -194,6 +194,9 @@ pub struct AuthStore {
     groups: BTreeMap<String, UserGroup>,
     users: BTreeMap<String, UserAccount>,
     certificates: BTreeMap<String, CertificateRecord>,
+    /// Per-source-IP brute-force tracker: `peer_ip -> (consecutive_failures, last_failure_unix_secs)`.
+    #[serde(skip)]
+    login_failures: BTreeMap<String, (u32, u64)>,
 }
 
 impl Default for AuthStore {
@@ -246,6 +249,7 @@ impl AuthStore {
             groups,
             users: BTreeMap::new(),
             certificates: BTreeMap::new(),
+            login_failures: BTreeMap::new(),
         };
         let salt = derive_salt("admin");
         store.users.insert(
@@ -259,6 +263,52 @@ impl AuthStore {
             },
         );
         store
+    }
+
+    /// Returns `Some(remaining_lockout_secs)` if `peer_ip` has exceeded 5 consecutive
+    /// failed login attempts within the last 300 seconds (5-minute brute-force lockout).
+    pub fn is_ip_locked(&self, peer_ip: &str) -> Option<u64> {
+        if peer_ip.is_empty() || peer_ip == "127.0.0.1" || peer_ip == "::1" {
+            return None;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(&(fails, last_ts)) = self.login_failures.get(peer_ip)
+            && fails >= 5
+        {
+            let elapsed = now.saturating_sub(last_ts);
+            if elapsed < 300 {
+                return Some(300 - elapsed);
+            }
+        }
+        None
+    }
+
+    pub fn record_login_failure(&mut self, peer_ip: &str) {
+        if peer_ip.is_empty() || peer_ip == "127.0.0.1" || peer_ip == "::1" {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = self.login_failures.entry(peer_ip.to_string()).or_insert((0, now));
+        if now.saturating_sub(entry.1) >= 300 {
+            entry.0 = 1;
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+        entry.1 = now;
+        if self.login_failures.len() > 2048 {
+            self.login_failures
+                .retain(|_, &mut (_, ts)| now.saturating_sub(ts) < 300);
+        }
+    }
+
+    pub fn record_login_success(&mut self, peer_ip: &str) {
+        self.login_failures.remove(peer_ip);
     }
 
     pub fn add_group(&mut self, group: UserGroup) -> Result<(), String> {

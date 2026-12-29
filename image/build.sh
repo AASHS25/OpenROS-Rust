@@ -558,9 +558,9 @@ if command -v openssl >/dev/null 2>&1; then
     chmod 600 "$ROOTFS_DIR/etc/openros/webfig.key"
 fi
 
-# Minimal /etc files for Dropbear SSH + BusyBox
+# Minimal /etc files for Dropbear SSH + BusyBox (root account locked; admin uses RouterOS CLI shell)
 cat > "$ROOTFS_DIR/etc/passwd" <<'EOF'
-root::0:0:root:/root:/bin/sh
+root:!:0:0:root:/root:/sbin/nologin
 admin::0:0:OpenROS Administrator:/root:/bin/openrosd-ssh-shell
 EOF
 cat > "$ROOTFS_DIR/etc/group" <<'EOF'
@@ -733,6 +733,26 @@ fi
 # Enable Linux kernel MPLS label table when kernel MPLS is compiled in
 [ -w /proc/sys/net/mpls/platform_labels ] && echo 1048575 > /proc/sys/net/mpls/platform_labels 2>/dev/null || true
 
+# Public-IP Kernel Network Hardening Sysctls (BGP-safe loose RPF, SYN cookies, no redirects/source-route)
+for kv in \
+    "net/ipv4/tcp_syncookies=1" \
+    "net/ipv4/conf/all/accept_redirects=0" \
+    "net/ipv4/conf/default/accept_redirects=0" \
+    "net/ipv4/conf/all/send_redirects=0" \
+    "net/ipv4/conf/default/send_redirects=0" \
+    "net/ipv4/conf/all/accept_source_route=0" \
+    "net/ipv4/conf/default/accept_source_route=0" \
+    "net/ipv4/icmp_echo_ignore_broadcasts=1" \
+    "net/ipv4/icmp_ignore_bogus_error_responses=1" \
+    "net/ipv4/conf/all/rp_filter=2" \
+    "net/ipv4/conf/default/rp_filter=2" \
+    "net/ipv6/conf/all/accept_redirects=0" \
+    "net/ipv6/conf/default/accept_redirects=0"; do
+    k="${kv%%=*}"
+    v="${kv#*=}"
+    [ -w "/proc/sys/$k" ] && echo "$v" > "/proc/sys/$k" 2>/dev/null || true
+done
+
 # Start BIRD 3 (BGP, Routing Filters, RPKI, BFD)
 if [ -x /usr/sbin/bird ]; then
     /usr/sbin/bird -c /etc/bird/bird.conf -s /run/bird/bird.ctl -P /run/bird/bird.pid >/dev/null 2>&1 || true
@@ -761,11 +781,15 @@ if [ -x /usr/lib/ipsec/charon ]; then
     ) &
 fi
 
-# Start Dropbear SSH server (TCP 22)
+# Start Dropbear SSH server (TCP 22): always disallow root login (-w); disable blank passwords once admin password is set
 if [ -x /sbin/dropbear ]; then
     (
         while true; do
-            /sbin/dropbear -F -E -R -B -p 22 >/run/openros-ssh.log 2>&1 || true
+            DB_FLAGS="-F -E -R -w -p 22"
+            if [ ! -f /rw/etc/openros/.admin-password-set ]; then
+                DB_FLAGS="$DB_FLAGS -B"
+            fi
+            /sbin/dropbear $DB_FLAGS >/run/openros-ssh.log 2>&1 || true
             sleep 2
         done
     ) &

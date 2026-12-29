@@ -371,7 +371,7 @@
           </svg>
           <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
         </a>
-        <span class="doc-badge">Docs v0.4.11</span>
+        <span class="doc-badge">Docs v0.5.0</span>
       </div>
       <nav class="nav-links" aria-label="Navigasi utama">
         <a href="index.html">Beranda</a>
@@ -473,7 +473,7 @@
         <h2>Instalasi ISO &amp; Disk (BIOS / UEFI)</h2>
         <p>
           Unduh file ISO dari halaman <a href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>
-          (mis. <code>openros-rust-0.4.11-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
+          (mis. <code>openros-rust-0.5.0-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
           OpenROS-Rust mendukung boot <strong>Legacy BIOS (ISOLINUX)</strong> maupun <strong>UEFI (GRUB2)</strong>.
         </p>
 
@@ -965,6 +965,19 @@
         <h2>Security — SBOM, CVE &amp; CISA KEV</h2>
         <p>
           Mulai <strong>v0.4.11</strong>, setiap image OpenROS-Rust menanamkan <strong>CycloneDX 1.5 SBOM</strong> (<code>/etc/openros/sbom.json</code>) yang memetakan seluruh <strong>Rust crates</strong> (<code>Cargo.lock</code>), <strong>daemon &amp; shared library sistem</strong> (<code>openssl</code>, <code>curl</code>, <code>glibc</code>, <code>dropbear</code>, <code>bird3</code>, <code>frr</code>, <code>accel-ppp</code>, <code>strongswan</code>, <code>nftables</code>, dll.), serta <strong>Linux 7.3 LTS Kernel</strong>.
+        </p>
+        <h3>Public-IP Security Hardening (v0.5.0)</h3>
+        <ul>
+          <li><strong>SSH Root Lock &amp; Blank-Password Guard</strong>: Akun <code>root</code> terkunci permanen (<code>/sbin/nologin</code> + Dropbear <code>-w</code>); login SSH tanpa password (<code>-B</code>) otomatis dinonaktifkan segera setelah password <code>admin</code> diset.</li>
+          <li><strong>Zero Default Shell Escape + Native <code>/tool iperf3</code></strong>: Perintah <code>!cmd</code> dan <code>sh</code> dimatikan secara default (opt-in hanya via <code>/rw/etc/openros/allow-shell-escape</code>). Gunakan perintah native live-stream PTY seperti <code>/ping</code>, <code>/traceroute</code>, dan <code>/tool iperf3 &lt;host&gt;</code>.</li>
+          <li><strong>Brute-Force Lockout &amp; CIDR Whitelist</strong>: 5× gagal login beruntun memblokir IP sumber selama 300 detik (<code>HTTP 429</code>); CIDR <code>address</code> pada <code>/ip service</code> (<code>www</code>/<code>www-ssl</code>) serta <code>allow-address</code> pada <code>/graphs/</code> di-enforce secara ketat.</li>
+          <li><strong>Kernel Sysctl Hardening</strong>: <code>tcp_syncookies=1</code>, <code>accept_redirects=0</code>, <code>send_redirects=0</code>, <code>accept_source_route=0</code>, dan <code>rp_filter=2</code> (aman untuk BGP multi-homed) otomatis aktif saat boot.</li>
+        </ul>
+        <h3>Portal Web MRTG (<code>/graphs/</code>) &amp; User Manager (<code>/userman</code>)</h3>
+        <p>
+          OpenROS-Rust menyediakan portal web bawaan yang konsisten dengan tampilan WebFig (Light/Dark mode tersinkron + shortcut di Top Bar &amp; Sidebar):
+          <strong><code>/graphs/</code></strong> (alias <code>/graph</code>, <code>/mrtg</code>) untuk grafik MRTG SVG Daily/Weekly/Monthly/Yearly (Interface, CPU, RAM, HDD, Queue),
+          serta <strong><code>/userman</code></strong> (alias <code>/um</code>) untuk Admin Management &amp; Customer Self-Service.
         </p>
         <h3>Pemantauan Langsung di WebFig</h3>
         <p>

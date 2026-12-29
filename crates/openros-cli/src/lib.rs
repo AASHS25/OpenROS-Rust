@@ -165,19 +165,40 @@ pub fn longest_common_prefix(items: &[String]) -> String {
     prefix.to_string()
 }
 
+/// Whether raw Linux shell escape (`!<cmd>`) is explicitly enabled.
+///
+/// **Disabled by default** for production/public-IP hardening (matching MikroTik RouterOS).
+/// Opt-in only via `/rw/etc/openros/allow-shell-escape` or `OPENROS_ALLOW_SHELL_ESCAPE=1`.
+pub fn shell_escape_allowed() -> bool {
+    std::env::var("OPENROS_ALLOW_SHELL_ESCAPE").as_deref() == Ok("1")
+        || std::path::Path::new("/rw/etc/openros/allow-shell-escape").exists()
+}
+
+fn is_safe_host_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_'))
+}
+
 /// Parse a RouterOS CLI line into an external OS command that should be streamed
 /// live (stdout/stderr in real time, interruptible with Ctrl+C) instead of buffered.
 ///
 /// Supports:
-/// - `!<shell command>` -> `sh -c <cmd>`
 /// - `/ping`, `ping`, `/tool ping`, `/tool/ping` -> `ping ...` (continuous unless `count=` is set)
 /// - `/traceroute`, `traceroute`, `/tool traceroute`, `/tool/traceroute` -> `traceroute ...`
+/// - `/tool iperf3`, `/tool/iperf3` -> native validated `iperf3` client/server (zero `sh -c`)
+/// - `!<shell command>` -> `sh -c <cmd>` (ONLY when [`shell_escape_allowed`] is enabled)
 pub fn parse_streaming_command(line: &str, ctx: &[String]) -> Option<(String, Vec<String>)> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Some(shell_cmd) = trimmed.strip_prefix('!') {
+        if !shell_escape_allowed() {
+            return None;
+        }
         let sc = shell_cmd.trim();
         if sc.is_empty() {
             return None;
@@ -190,15 +211,92 @@ pub fn parse_streaming_command(line: &str, ctx: &[String]) -> Option<(String, Ve
     let (kind, arg_start) = match first {
         "/ping" | "ping" | "/tool/ping" | "tool/ping" => ("ping", 1),
         "/traceroute" | "traceroute" | "/tool/traceroute" | "tool/traceroute" => ("traceroute", 1),
+        "/tool/iperf3" | "tool/iperf3" | "/iperf3" | "iperf3" => ("iperf3", 1),
         "/tool" | "tool" => match tokens.get(1).copied() {
             Some("ping") => ("ping", 2),
             Some("traceroute") => ("traceroute", 2),
+            Some("iperf3") => ("iperf3", 2),
             _ => return None,
         },
         _ if ctx.len() == 1 && ctx[0] == "tool" && first == "ping" => ("ping", 1),
         _ if ctx.len() == 1 && ctx[0] == "tool" && first == "traceroute" => ("traceroute", 1),
+        _ if ctx.len() == 1 && ctx[0] == "tool" && first == "iperf3" => ("iperf3", 1),
         _ => return None,
     };
+
+    if kind == "iperf3" {
+        let mut server_mode = false;
+        let mut host: Option<String> = None;
+        let mut port: Option<u16> = None;
+        let mut secs: u32 = 10;
+        let mut udp = false;
+        let mut reverse = false;
+        let mut parallel: Option<u32> = None;
+        let mut bandwidth: Option<String> = None;
+        for tok in &tokens[arg_start..] {
+            if *tok == "server" || *tok == "-s" {
+                server_mode = true;
+            } else if let Some((k, v)) = tok.split_once('=') {
+                let v = v.trim_matches('"');
+                match k {
+                    "server" | "address" | "host" => {
+                        if is_safe_host_token(v) {
+                            host = Some(v.to_string());
+                        }
+                    }
+                    "port" => port = v.parse::<u16>().ok(),
+                    "time" | "duration" => {
+                        if let Ok(n) = v.parse::<u32>() {
+                            secs = n.clamp(1, 300);
+                        }
+                    }
+                    "udp" => udp = v.eq_ignore_ascii_case("yes") || v == "true",
+                    "reverse" => reverse = v.eq_ignore_ascii_case("yes") || v == "true",
+                    "parallel" => parallel = v.parse::<u32>().ok().map(|n| n.clamp(1, 16)),
+                    "bandwidth" => {
+                        if !v.is_empty()
+                            && v.len() <= 16
+                            && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+                        {
+                            bandwidth = Some(v.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            } else if host.is_none() && is_safe_host_token(tok) {
+                host = Some((*tok).to_string());
+            }
+        }
+        let mut args = Vec::new();
+        if server_mode && host.is_none() {
+            args.push("-s".to_string());
+        } else {
+            let h = host?;
+            args.push("-c".to_string());
+            args.push(h);
+            args.push("-t".to_string());
+            args.push(secs.to_string());
+            if udp {
+                args.push("-u".to_string());
+            }
+            if reverse {
+                args.push("-R".to_string());
+            }
+            if let Some(p) = parallel {
+                args.push("-P".to_string());
+                args.push(p.to_string());
+            }
+            if let Some(bw) = bandwidth {
+                args.push("-b".to_string());
+                args.push(bw);
+            }
+        }
+        if let Some(p) = port {
+            args.push("-p".to_string());
+            args.push(p.to_string());
+        }
+        return Some(("iperf3".to_string(), args));
+    }
 
     let mut host: Option<String> = None;
     let mut count: Option<u32> = None;
@@ -230,7 +328,7 @@ pub fn parse_streaming_command(line: &str, ctx: &[String]) -> Option<(String, Ve
         }
     }
 
-    let host = host?;
+    let host = host.filter(|h| is_safe_host_token(h))?;
     if kind == "ping" {
         let mut args = Vec::new();
         if let Some(c) = count {
