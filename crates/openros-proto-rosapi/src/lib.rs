@@ -300,6 +300,31 @@ fn process_sentence<B: SystemBackend>(
         };
         match auth_res {
             Ok(canonical) => {
+                if !pass.is_empty() {
+                    let mut eng = engine.lock().expect("engine mutex poisoned");
+                    let rows = eng.backend().list_generic("user");
+                    let matched_hash = rows
+                        .iter()
+                        .find(|r| r.get("name").map(String::as_str) == Some(canonical.as_str()))
+                        .and_then(|r| r.get("password"))
+                        .filter(|pw| openros_auth::is_crypt_hash(pw))
+                        .cloned();
+                    if let Some(crypt_hash) = matched_hash {
+                        for r in rows {
+                            let is_actor =
+                                r.get("name").map(String::as_str) == Some(canonical.as_str());
+                            let same_hash =
+                                r.get("password").map(String::as_str) == Some(crypt_hash.as_str());
+                            if (is_actor || same_hash)
+                                && let Some(uid) = r.get(".id")
+                            {
+                                let mut patch = BTreeMap::new();
+                                patch.insert("password".into(), pass.to_string());
+                                let _ = eng.set_generic_entry("user", uid, patch);
+                            }
+                        }
+                    }
+                }
                 state.logged_in = true;
                 state.actor = canonical;
                 frames.push(encode_reply("!done", &[], tag.as_deref()));

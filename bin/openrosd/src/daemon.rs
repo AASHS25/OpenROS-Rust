@@ -408,8 +408,13 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         creds.sync_from_users(&users);
     }
 
-    // 2b. Sync SSH (/etc/passwd) credentials for Dropbear on minimal OpenROS rootfs
-    sync_ssh_passwd(&users);
+    // 2b. Sync SSH (/etc/passwd + per-user authorized_keys) for Dropbear on minimal OpenROS rootfs
+    let ssh_key_rows = snap
+        .generic_tables
+        .get("user/ssh-keys")
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    sync_ssh_passwd(&users, ssh_key_rows);
 
     // 3. Sync live DNS caching proxy
     {
@@ -813,7 +818,10 @@ fn sync_runtime_services(rt: &SharedRuntime) {
     }
 }
 
-fn sync_ssh_passwd(user_rows: &[BTreeMap<String, String>]) {
+fn sync_ssh_passwd(
+    user_rows: &[BTreeMap<String, String>],
+    ssh_key_rows: &[BTreeMap<String, String>],
+) {
     // Only rewrite /etc/passwd inside the OpenROS appliance rootfs (marker /bin/openrosd-ssh-shell)
     if !Path::new("/bin/openrosd-ssh-shell").exists() {
         return;
@@ -822,27 +830,10 @@ fn sync_ssh_passwd(user_rows: &[BTreeMap<String, String>]) {
         if pw.is_empty() {
             return String::new();
         }
-        let mut child = match std::process::Command::new("mkpasswd")
-            .args(["-m", "sha512"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return "*".to_string(),
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(pw.as_bytes());
-            let _ = stdin.write_all(b"\n");
+        if openros_auth::is_crypt_hash(pw) {
+            return pw.to_string();
         }
-        child
-            .wait_with_output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "*".to_string())
+        openros_auth::hash_linux_sha512_crypt(pw)
     };
 
     let admin_pw = user_rows
@@ -865,6 +856,24 @@ fn sync_ssh_passwd(user_rows: &[BTreeMap<String, String>]) {
             .status();
     }
 
+    let mut global_keys: Vec<String> = Vec::new();
+    if let Ok(raw) = std::fs::read_to_string("/rw/etc/openros/authorized_keys") {
+        for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            if !global_keys.iter().any(|k| k == line) {
+                global_keys.push(line.to_string());
+            }
+        }
+    }
+
+    let _ = std::fs::create_dir_all("/run/openros-ssh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions("/run/openros-ssh", std::fs::Permissions::from_mode(0o755));
+    }
+
+    let mut next_uid = 1001u32;
+    let mut added_any = false;
     for u in user_rows {
         if u.get("disabled").map(String::as_str) == Some("yes") {
             continue;
@@ -872,14 +881,65 @@ fn sync_ssh_passwd(user_rows: &[BTreeMap<String, String>]) {
         let Some(name) = u.get("name") else {
             continue;
         };
-        if name == "root" {
+        if name == "root" || name.trim().is_empty() {
             continue;
+        }
+        added_any = true;
+        // Assign non-zero UIDs (admin=1000, others=1001+) so Dropbear `-w` blocks root (UID 0)
+        // while allowing all RouterOS users to log in via SSH (password or public key).
+        let uid = if name == "admin" {
+            1000u32
+        } else {
+            let cur = next_uid;
+            next_uid = next_uid.saturating_add(1);
+            cur
+        };
+
+        let mut user_keys = global_keys.clone();
+        for kr in ssh_key_rows {
+            let key_owner = kr.get("user").map(String::as_str).unwrap_or("").trim();
+            let matches_user = key_owner.is_empty()
+                || key_owner == name.as_str()
+                || (key_owner == "root" && name == "admin");
+            if matches_user
+                && let Some(k) = kr.get("key").map(|s| s.trim()).filter(|s| !s.is_empty())
+                && !user_keys.iter().any(|existing| existing == k)
+            {
+                user_keys.push(k.to_string());
+            }
+        }
+
+        let home_dir = format!("/run/openros-ssh/{name}");
+        let ssh_dir = format!("{home_dir}/.ssh");
+        let _ = std::fs::create_dir_all(&ssh_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
+            let ak = format!("{ssh_dir}/authorized_keys");
+            if !user_keys.is_empty() {
+                let _ = std::fs::write(&ak, format!("{}\n", user_keys.join("\n")));
+                let _ = std::fs::set_permissions(&ak, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::process::Command::new("chown")
+                .args(["-R", &format!("{uid}:1000"), &home_dir])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
         let pw = u.get("password").map(String::as_str).unwrap_or("");
         let h = hash_for(pw);
         lines.push(format!(
-            "{name}:{h}:0:0:OpenROS User:/root:/bin/openrosd-ssh-shell"
+            "{name}:{h}:{uid}:1000:OpenROS User:{home_dir}:/bin/openrosd-ssh-shell"
         ));
+    }
+
+    if !added_any {
+        lines.push(
+            "admin::1000:1000:OpenROS Administrator:/run/openros-ssh/admin:/bin/openrosd-ssh-shell"
+                .to_string(),
+        );
     }
     lines.push(String::new());
     let _ = std::fs::write("/etc/passwd", lines.join("\n"));
@@ -1048,6 +1108,29 @@ pub fn run_unified_daemon(
         tokio::spawn(async move {
             openros_daemons::graphing::run_graphing_loop().await;
         });
+
+        // 4b3. Replay saved CGNAT PBA (Port Block Allocation) nftables ruleset on boot
+        {
+            let (profiles, pools) = {
+                let g = shared.engine.lock().expect("engine mutex poisoned");
+                let profs: Vec<openros_firewall::cgnat::CgnatPbaProfile> = g
+                    .backend()
+                    .list_generic(openros_firewall::cgnat::CGNAT_PBA_TABLE)
+                    .iter()
+                    .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
+                    .collect();
+                let pools: BTreeMap<String, String> = g
+                    .backend()
+                    .list_generic("ip/pool")
+                    .into_iter()
+                    .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                    .collect();
+                (profs, pools)
+            };
+            if profiles.iter().any(|p| !p.disabled) {
+                let _ = openros_firewall::cgnat::apply_cgnat_pba(&profiles, &pools, true);
+            }
+        }
 
         // 4c. Live CAPsMAN / CAPWAP Controller Daemon (UDP 5246 Control / UDP 5247 Data)
         {
@@ -1623,6 +1706,14 @@ pub fn run_unified_daemon(
             let _ = std::fs::remove_file(socket_path);
             let listener = UnixListener::bind(socket_path)
                 .map_err(|e| format!("failed to bind IPC socket '{}': {e}", socket_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    socket_path,
+                    std::fs::Permissions::from_mode(0o666),
+                );
+            }
             eprintln!("openrosd unified daemon listening on {}", socket_path.display());
 
             loop {

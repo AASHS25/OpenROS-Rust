@@ -439,7 +439,31 @@ async fn handle_client<B: SystemBackend>(
     let (server_cc, keys): ([u8; 32], StreamKeys) = match srp.stage1(&s1_body) {
         Ok(v) => v,
         Err(e) => {
-            let note = format!("WinBox [{peer}] login failed for '{}': {e}", srp.username);
+            let is_crypt_only = engine
+                .lock()
+                .ok()
+                .map(|g| {
+                    let canonical = if srp.username == "root" {
+                        "admin"
+                    } else {
+                        srp.username.as_str()
+                    };
+                    g.backend()
+                        .list_generic("user")
+                        .into_iter()
+                        .find(|r| r.get("name").map(String::as_str) == Some(canonical))
+                        .and_then(|r| r.get("password").cloned())
+                        .is_some_and(|pw| openros_auth::is_crypt_hash(&pw))
+                })
+                .unwrap_or(false);
+            let note = if is_crypt_only {
+                format!(
+                    "WinBox [{peer}] login failed for '{}': password is still a one-way Cloud-Init crypt hash; log in once via WebFig or run '/user set {} password=...' to unlock WinBox EC-SRP5",
+                    srp.username, srp.username
+                )
+            } else {
+                format!("WinBox [{peer}] login failed for '{}': {e}", srp.username)
+            };
             eprintln!("openros-winbox: {note}");
             if let Ok(mut g) = engine.lock() {
                 g.record_log("winbox,warning", note);
@@ -1893,27 +1917,21 @@ fn handle_users<B: SystemBackend>(
                 })
                 .and_then(|(_, g)| g.get("name").cloned())
                 .unwrap_or_else(|| "full".into());
-            let pw = msg.get_text(0x1D).unwrap_or_default();
-            let mut parts = vec![format!(
-                "/user add name=\"{}\" group={group_name}",
-                name.replace('"', "\\\"")
-            )];
-            if !pw.is_empty() {
-                parts.push(format!("password=\"{}\"", pw.replace('"', "\\\"")));
-            }
-            if let Some(c) = msg.get_text(STD_COMMENT)
-                && !c.is_empty()
-            {
-                parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
-            }
-            match guard.execute(&parts.join(" "), &session.username) {
-                Ok(out) => {
-                    let id = out
-                        .rows
-                        .first()
-                        .and_then(|r| r.get("ret"))
-                        .map(|s| stable_obj_id(s))
-                        .unwrap_or(1);
+            let pw = msg
+                .get_text(0x03)
+                .or_else(|| msg.get_text(0x1D))
+                .unwrap_or_default();
+            let comment = msg.get_text(STD_COMMENT).unwrap_or_default();
+            let disabled = msg.get_bool(STD_DISABLED).unwrap_or(false);
+            let mut fields = BTreeMap::new();
+            fields.insert("name".into(), name.clone());
+            fields.insert("group".into(), group_name);
+            fields.insert("password".into(), pw);
+            fields.insert("disabled".into(), if disabled { "yes" } else { "no" }.into());
+            fields.insert("comment".into(), comment);
+            match guard.add_generic_entry("user", fields) {
+                Ok(raw_id) => {
+                    let id = stable_obj_id(&raw_id);
                     let mut rep = base_reply(msg);
                     rep.add_u32(STD_ID, id);
                     rep
@@ -1938,13 +1956,13 @@ fn handle_users<B: SystemBackend>(
                     })
                     .map(|(_, r)| r.clone())
                 {
-                    let target = row.get(".id").or_else(|| row.get("name")).cloned().unwrap_or_default();
-                    let mut parts = vec![format!("/user set {target}")];
+                    let target = row.get(".id").cloned().unwrap_or_default();
+                    let mut patch = BTreeMap::new();
                     if let Some(dis) = msg.get_bool(STD_DISABLED) {
-                        parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                        patch.insert("disabled".into(), if dis { "yes" } else { "no" }.into());
                     }
                     if let Some(c) = msg.get_text(STD_COMMENT) {
-                        parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                        patch.insert("comment".into(), c);
                     }
                     if let Some(gid) = msg.get_u32(0x02)
                         && let Some(gname) = groups
@@ -1958,13 +1976,13 @@ fn handle_users<B: SystemBackend>(
                             })
                             .and_then(|(_, g)| g.get("name"))
                     {
-                        parts.push(format!("group={gname}"));
+                        patch.insert("group".into(), gname.clone());
                     }
                     if let Some(pw) = msg.get_text(0x03).or_else(|| msg.get_text(0x1D)) {
-                        parts.push(format!("password=\"{}\"", pw.replace('"', "\\\"")));
+                        patch.insert("password".into(), pw);
                     }
-                    if parts.len() > 1 {
-                        let _ = guard.execute(&parts.join(" "), &session.username);
+                    if !patch.is_empty() && !target.is_empty() {
+                        let _ = guard.set_generic_entry("user", &target, patch);
                     }
                 }
             }

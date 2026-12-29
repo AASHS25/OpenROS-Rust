@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hmac::Hmac;
 use pbkdf2::pbkdf2;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 
 const PBKDF2_ITERS: u32 = 100_000;
@@ -154,8 +154,349 @@ pub fn hash_password_with_salt(password: &str, salt: &[u8]) -> String {
     )
 }
 
-/// Verify a password against a stored `pbkdf2_sha256$...` hash in constant time.
+/// Returns true if `raw` is already a standard Linux `crypt(3)` hash (`$6$`, `$5$`, `$1$`, `$2*`, `$y$`),
+/// such as SHA-512 crypt hashes emitted by Proxmox VE / IDVE Cloud-Init.
+pub fn is_crypt_hash(raw: &str) -> bool {
+    raw.starts_with("$6$")
+        || raw.starts_with("$5$")
+        || raw.starts_with("$1$")
+        || raw.starts_with("$2a$")
+        || raw.starts_with("$2b$")
+        || raw.starts_with("$2y$")
+        || raw.starts_with("$y$")
+}
+
+const CRYPT_B64_ALPHABET: &[u8; 64] =
+    b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+fn crypt_b64_from_24bit(out: &mut String, b2: u8, b1: u8, b0: u8, n: usize) {
+    let mut w: u32 = ((b2 as u32) << 16) | ((b1 as u32) << 8) | (b0 as u32);
+    for _ in 0..n {
+        out.push(CRYPT_B64_ALPHABET[(w & 0x3f) as usize] as char);
+        w >>= 6;
+    }
+}
+
+fn crypt_repeat_bytes(digest: &[u8], target_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(target_len);
+    let mut rem = target_len;
+    while rem >= digest.len() {
+        out.extend_from_slice(digest);
+        rem -= digest.len();
+    }
+    if rem > 0 {
+        out.extend_from_slice(&digest[..rem]);
+    }
+    out
+}
+
+fn sha512_crypt_raw(password: &[u8], salt: &[u8], rounds: usize) -> [u8; 64] {
+    let salt = &salt[..salt.len().min(16)];
+    let rounds = rounds.clamp(1000, 999_999_999);
+
+    let mut ctx_b = Sha512::new();
+    ctx_b.update(password);
+    ctx_b.update(salt);
+    ctx_b.update(password);
+    let b: [u8; 64] = ctx_b.finalize().into();
+
+    let mut ctx_a = Sha512::new();
+    ctx_a.update(password);
+    ctx_a.update(salt);
+    let mut rem = password.len();
+    while rem >= 64 {
+        ctx_a.update(b);
+        rem -= 64;
+    }
+    if rem > 0 {
+        ctx_a.update(&b[..rem]);
+    }
+    let mut n = password.len();
+    while n > 0 {
+        if (n & 1) != 0 {
+            ctx_a.update(b);
+        } else {
+            ctx_a.update(password);
+        }
+        n >>= 1;
+    }
+    let mut c: [u8; 64] = ctx_a.finalize().into();
+
+    let mut ctx_dp = Sha512::new();
+    for _ in 0..password.len() {
+        ctx_dp.update(password);
+    }
+    let dp: [u8; 64] = ctx_dp.finalize().into();
+    let p_bytes = crypt_repeat_bytes(&dp, password.len());
+
+    let mut ctx_ds = Sha512::new();
+    for _ in 0..(16 + c[0] as usize) {
+        ctx_ds.update(salt);
+    }
+    let ds: [u8; 64] = ctx_ds.finalize().into();
+    let s_bytes = crypt_repeat_bytes(&ds, salt.len());
+
+    for i in 0..rounds {
+        let mut ctx_c = Sha512::new();
+        if (i & 1) != 0 {
+            ctx_c.update(&p_bytes);
+        } else {
+            ctx_c.update(c);
+        }
+        if i % 3 != 0 {
+            ctx_c.update(&s_bytes);
+        }
+        if i % 7 != 0 {
+            ctx_c.update(&p_bytes);
+        }
+        if (i & 1) != 0 {
+            ctx_c.update(c);
+        } else {
+            ctx_c.update(&p_bytes);
+        }
+        c = ctx_c.finalize().into();
+    }
+    c
+}
+
+fn sha256_crypt_raw(password: &[u8], salt: &[u8], rounds: usize) -> [u8; 32] {
+    let salt = &salt[..salt.len().min(16)];
+    let rounds = rounds.clamp(1000, 999_999_999);
+
+    let mut ctx_b = Sha256::new();
+    ctx_b.update(password);
+    ctx_b.update(salt);
+    ctx_b.update(password);
+    let b: [u8; 32] = ctx_b.finalize().into();
+
+    let mut ctx_a = Sha256::new();
+    ctx_a.update(password);
+    ctx_a.update(salt);
+    let mut rem = password.len();
+    while rem >= 32 {
+        ctx_a.update(b);
+        rem -= 32;
+    }
+    if rem > 0 {
+        ctx_a.update(&b[..rem]);
+    }
+    let mut n = password.len();
+    while n > 0 {
+        if (n & 1) != 0 {
+            ctx_a.update(b);
+        } else {
+            ctx_a.update(password);
+        }
+        n >>= 1;
+    }
+    let mut c: [u8; 32] = ctx_a.finalize().into();
+
+    let mut ctx_dp = Sha256::new();
+    for _ in 0..password.len() {
+        ctx_dp.update(password);
+    }
+    let dp: [u8; 32] = ctx_dp.finalize().into();
+    let p_bytes = crypt_repeat_bytes(&dp, password.len());
+
+    let mut ctx_ds = Sha256::new();
+    for _ in 0..(16 + c[0] as usize) {
+        ctx_ds.update(salt);
+    }
+    let ds: [u8; 32] = ctx_ds.finalize().into();
+    let s_bytes = crypt_repeat_bytes(&ds, salt.len());
+
+    for i in 0..rounds {
+        let mut ctx_c = Sha256::new();
+        if (i & 1) != 0 {
+            ctx_c.update(&p_bytes);
+        } else {
+            ctx_c.update(c);
+        }
+        if i % 3 != 0 {
+            ctx_c.update(&s_bytes);
+        }
+        if i % 7 != 0 {
+            ctx_c.update(&p_bytes);
+        }
+        if (i & 1) != 0 {
+            ctx_c.update(c);
+        } else {
+            ctx_c.update(&p_bytes);
+        }
+        c = ctx_c.finalize().into();
+    }
+    c
+}
+
+fn format_sha512_crypt(password: &str, salt: &str, rounds: Option<usize>) -> String {
+    let salt_trim = &salt[..salt.len().min(16)];
+    let effective_rounds = rounds.unwrap_or(5000).clamp(1000, 999_999_999);
+    let c = sha512_crypt_raw(password.as_bytes(), salt_trim.as_bytes(), effective_rounds);
+    let mut out = String::with_capacity(128);
+    out.push_str("$6$");
+    if let Some(r) = rounds {
+        out.push_str(&format!("rounds={}$", r.clamp(1000, 999_999_999)));
+    }
+    out.push_str(salt_trim);
+    out.push('$');
+    const GROUPS: [(usize, usize, usize); 21] = [
+        (0, 21, 42),
+        (22, 43, 1),
+        (44, 2, 23),
+        (3, 24, 45),
+        (25, 46, 4),
+        (47, 5, 26),
+        (6, 27, 48),
+        (28, 49, 7),
+        (50, 8, 29),
+        (9, 30, 51),
+        (31, 52, 10),
+        (53, 11, 32),
+        (12, 33, 54),
+        (34, 55, 13),
+        (56, 14, 35),
+        (15, 36, 57),
+        (37, 58, 16),
+        (59, 17, 38),
+        (18, 39, 60),
+        (40, 61, 19),
+        (62, 20, 41),
+    ];
+    for (b2, b1, b0) in GROUPS {
+        crypt_b64_from_24bit(&mut out, c[b2], c[b1], c[b0], 4);
+    }
+    crypt_b64_from_24bit(&mut out, 0, 0, c[63], 2);
+    out
+}
+
+fn format_sha256_crypt(password: &str, salt: &str, rounds: Option<usize>) -> String {
+    let salt_trim = &salt[..salt.len().min(16)];
+    let effective_rounds = rounds.unwrap_or(5000).clamp(1000, 999_999_999);
+    let c = sha256_crypt_raw(password.as_bytes(), salt_trim.as_bytes(), effective_rounds);
+    let mut out = String::with_capacity(80);
+    out.push_str("$5$");
+    if let Some(r) = rounds {
+        out.push_str(&format!("rounds={}$", r.clamp(1000, 999_999_999)));
+    }
+    out.push_str(salt_trim);
+    out.push('$');
+    const GROUPS: [(usize, usize, usize); 10] = [
+        (0, 10, 20),
+        (21, 1, 11),
+        (12, 22, 2),
+        (3, 13, 23),
+        (24, 4, 14),
+        (15, 25, 5),
+        (6, 16, 26),
+        (27, 7, 17),
+        (18, 28, 8),
+        (9, 19, 29),
+    ];
+    for (b2, b1, b0) in GROUPS {
+        crypt_b64_from_24bit(&mut out, c[b2], c[b1], c[b0], 4);
+    }
+    crypt_b64_from_24bit(&mut out, 0, c[31], c[30], 3);
+    out
+}
+
+/// Generate a pure-Rust Linux SHA-512 `crypt(3)` (`$6$...`) password hash suitable for `/etc/passwd`.
+/// Does not invoke external `mkpasswd` (avoiding BusyBox prompt output corruption).
+pub fn hash_linux_sha512_crypt(password: &str) -> String {
+    let raw_salt = derive_salt(password);
+    let salt: String = raw_salt
+        .iter()
+        .map(|&b| CRYPT_B64_ALPHABET[(b & 0x3f) as usize] as char)
+        .collect();
+    format_sha512_crypt(password, &salt, None)
+}
+
+fn parse_sha_crypt_salt(rest: &str) -> Option<(Option<usize>, &str)> {
+    let (salt_part, digest) = rest.rsplit_once('$')?;
+    if salt_part.is_empty() || digest.is_empty() {
+        return None;
+    }
+    if let Some(after_rounds) = salt_part.strip_prefix("rounds=") {
+        let (r_str, salt) = after_rounds.split_once('$')?;
+        let r = r_str.parse::<usize>().ok()?;
+        if salt.is_empty() {
+            return None;
+        }
+        Some((Some(r), salt))
+    } else {
+        Some((None, salt_part))
+    }
+}
+
+fn verify_linux_crypt(password: &str, stored_hash: &str) -> bool {
+    if let Some(rest) = stored_hash.strip_prefix("$6$") {
+        let Some((rounds, salt)) = parse_sha_crypt_salt(rest) else {
+            return false;
+        };
+        let computed = format_sha512_crypt(password, salt, rounds);
+        return computed.as_bytes().len() == stored_hash.as_bytes().len()
+            && bool::from(computed.as_bytes().ct_eq(stored_hash.as_bytes()));
+    }
+    if let Some(rest) = stored_hash.strip_prefix("$5$") {
+        let Some((rounds, salt)) = parse_sha_crypt_salt(rest) else {
+            return false;
+        };
+        let computed = format_sha256_crypt(password, salt, rounds);
+        return computed.as_bytes().len() == stored_hash.as_bytes().len()
+            && bool::from(computed.as_bytes().ct_eq(stored_hash.as_bytes()));
+    }
+
+    let Some(rest) = stored_hash.strip_prefix("$1$") else {
+        return false;
+    };
+    let Some((salt_part, _digest)) = rest.rsplit_once('$') else {
+        return false;
+    };
+    if salt_part.is_empty() {
+        return false;
+    }
+
+    let run_mkpasswd = |prog: &str, extra_arg: Option<&str>| -> Option<String> {
+        let mut cmd = std::process::Command::new(prog);
+        if let Some(sub) = extra_arg {
+            cmd.arg(sub);
+        }
+        let mut child = cmd
+            .args(["-m", "md5", "-S", salt_part])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(password.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+        let out = child.wait_with_output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        // Strip any BusyBox "Password: " prompt emitted to stdout
+        let raw = String::from_utf8_lossy(&out.stdout);
+        raw.split_whitespace()
+            .rfind(|tok| tok.starts_with("$1$"))
+            .map(ToString::to_string)
+    };
+
+    let computed = run_mkpasswd("mkpasswd", None)
+        .or_else(|| run_mkpasswd("busybox", Some("mkpasswd")));
+    let Some(computed) = computed else {
+        return false;
+    };
+    computed.as_bytes().len() == stored_hash.as_bytes().len()
+        && bool::from(computed.as_bytes().ct_eq(stored_hash.as_bytes()))
+}
+
+/// Verify a password against a stored `pbkdf2_sha256$...` or Linux `crypt(3)` (`$6$`/`$5$`/`$1$`) hash in constant time.
 pub fn verify_password(password: &str, stored_hash: &str) -> bool {
+    if is_crypt_hash(stored_hash) {
+        return verify_linux_crypt(password, stored_hash);
+    }
     let parts: Vec<&str> = stored_hash.split('$').collect();
     if parts.len() != 4 || parts[0] != "pbkdf2_sha256" {
         return false;
@@ -334,13 +675,18 @@ impl AuthStore {
         {
             return Err("password cannot contain NUL, colon, or newline".into());
         }
-        let salt = derive_salt(name);
+        let password_hash = if is_crypt_hash(password) {
+            password.to_string()
+        } else {
+            let salt = derive_salt(name);
+            hash_password_with_salt(password, &salt)
+        };
         self.users.insert(
             name.to_string(),
             UserAccount {
                 name: name.to_string(),
                 group: group.to_string(),
-                password_hash: hash_password_with_salt(password, &salt),
+                password_hash,
                 disabled: false,
                 comment: comment.to_string(),
             },
@@ -541,5 +887,27 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.list_certificates().len(), 1);
+    }
+
+    #[test]
+    fn verifies_proxmox_sha512_crypt_hash() {
+        // Exact SHA-512 crypt hash for "hello" with rounds=4096$testsalt
+        let hash = "$6$rounds=4096$testsalt$7T7zDYN/7i9k9DrQ5ozs5WYJ4KP0TH/jHwOYU4Yl5idWOMGsBCuHn/IYroZ0YrbiEpzDQ54Z8oPe/sdM0Hs7x0";
+        assert!(is_crypt_hash(hash));
+        let mut store = AuthStore::default();
+        store.add_user("dionipe", "full", hash, "cloud-init").unwrap();
+        assert_eq!(
+            store.authenticate("dionipe", "hello", Policy::Web).unwrap(),
+            "dionipe"
+        );
+        assert!(store.authenticate("dionipe", "wrong", Policy::Web).is_err());
+
+        // Generated SHA-512 crypt hash roundtrip (used for Dropbear /etc/passwd)
+        let generated = hash_linux_sha512_crypt("OpenROS-Secret!42");
+        assert!(generated.starts_with("$6$"));
+        assert!(!generated.contains(':'));
+        assert!(!generated.contains(' '));
+        assert!(verify_password("OpenROS-Secret!42", &generated));
+        assert!(!verify_password("wrong", &generated));
     }
 }

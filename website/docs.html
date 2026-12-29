@@ -371,7 +371,7 @@
           </svg>
           <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
         </a>
-        <span class="doc-badge">Docs v0.5.0</span>
+        <span class="doc-badge">Docs v0.5.8</span>
       </div>
       <nav class="nav-links" aria-label="Navigasi utama">
         <a href="index.html">Beranda</a>
@@ -391,6 +391,7 @@
         <div class="sb-group-title">Mulai</div>
         <a class="sb-link active" href="#pengenalan">Pengenalan &amp; Port Default</a>
         <a class="sb-link" href="#instalasi">Instalasi ISO &amp; Disk (BIOS/UEFI)</a>
+        <a class="sb-link" href="#cloud-init">Instalasi Cloud Image (.qcow2)</a>
         <a class="sb-link" href="#akses">Akses (CLI, WebFig, WinBox 4, API)</a>
       </div>
 
@@ -473,7 +474,7 @@
         <h2>Instalasi ISO &amp; Disk (BIOS / UEFI)</h2>
         <p>
           Unduh file ISO dari halaman <a href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>
-          (mis. <code>openros-rust-0.5.0-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
+          (mis. <code>openros-rust-0.5.8-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
           OpenROS-Rust mendukung boot <strong>Legacy BIOS (ISOLINUX)</strong> maupun <strong>UEFI (GRUB2)</strong>.
         </p>
 
@@ -498,6 +499,26 @@
         <ol start="3">
           <li>Setelah instalasi selesai, jalankan <code>/system shutdown</code>, <strong>lepas CD-ROM ISO</strong>, lalu nyalakan kembali router dari disk.</li>
         </ol>
+
+        <h3 id="cloud-init">Instalasi Cloud Image (.qcow2 &amp; Cloud-Init — Proxmox VE / IDVE / KVM)</h3>
+        <p>
+          Untuk deployment cepat di hypervisor (<strong>Proxmox VE</strong>, <strong>IDVE</strong>, <strong>KVM/QEMU</strong>, atau <strong>OpenStack</strong>),
+          unduh image cloud <code>openros-rust-0.5.8-x86_64.qcow2</code> (Hybrid BIOS + UEFI, dilengkapi <strong>QEMU Guest Agent</strong>, auto-resize partisi <code>/rw</code>, dan <strong>Native Cloud-Init</strong> tanpa Python).
+        </p>
+        <ol>
+          <li>Impor file <code>openros-rust-0.5.8-x86_64.qcow2</code> sebagai disk VM dan tambahkan drive <strong>Cloud-Init (<code>cidata</code> / <code>config-2</code>)</strong>.</li>
+          <li>Atur <strong>hostname</strong>, <strong>user</strong>, <strong>password</strong>, <strong>SSH public key</strong> (mendukung key satu baris maupun multi-baris), serta <strong>IP statis / gateway / DNS</strong> (Cloud-Init v1 maupun Netplan v2). Jika IP tidak diset, DHCP Client aktif otomatis pada <code>ether1</code>.</li>
+          <li>Boot VM — akses <strong>SSH</strong> (password maupun SSH key) dan <strong>WebFig</strong> langsung siap digunakan.</li>
+        </ol>
+        <div class="callout">
+          <strong>Catatan Login WinBox 4 pada Cloud-Init (<code>$6$</code> hash):</strong>
+          Hypervisor seperti Proxmox VE dan IDVE secara default mengirim password Cloud-Init sebagai hash satu arah SHA-512 (<code>$6$...</code>).
+          Karena protokol <strong>WinBox 4 (EC-SRP5)</strong> tidak dapat memverifikasi password dari hash satu arah, lakukan salah satu langkah berikut sekali saja setelah boot pertama untuk membuka WinBox 4 secara permanen:
+          <ul style="margin:8px 0 0 18px">
+            <li>Jalankan melalui SSH/Console: <code>/user set &lt;username&gt; password=&lt;password-anda&gt;</code> (atau <code>/user set name=&lt;username&gt; password=&lt;password-anda&gt;</code>), <strong>atau</strong></li>
+            <li>Login 1× melalui <strong>WebFig</strong> (<code>http://&lt;IP-Router&gt;</code>) dengan user &amp; password Cloud-Init Anda.</li>
+          </ul>
+        </div>
       </section>
 
       <!-- 3. Akses -->

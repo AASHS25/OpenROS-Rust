@@ -638,6 +638,16 @@ pub(crate) fn handle_web_portals<B: SystemBackend>(
         ));
     }
 
+    if req.method == "GET" && matches!(path_only, "/cgnat" | "/cgnat/") {
+        return Some(HttpResponse {
+            status: 302,
+            reason: "Found".into(),
+            content_type: "text/plain; charset=utf-8".into(),
+            body: b"Redirecting to /webfig/#ip/cgnat-pba".to_vec(),
+            extra_headers: vec![("Location".into(), "/webfig/#ip/cgnat-pba".into())],
+        });
+    }
+
     if req.method == "GET" && matches!(path_only, "/userman" | "/userman/" | "/um" | "/um/") {
         let identity = engine.lock().expect("engine mutex poisoned").identity();
         let html = render_userman_portal_html(&identity);

@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.5.0-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.5.8-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -12,7 +12,7 @@
 > - **Website**: https://dionipe.github.io/OpenROS-Rust
 > - **Dokumentasi / User Guide (Online)**: https://dionipe.github.io/OpenROS-Rust/docs.html
 > - **User Guide (Markdown)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-> - **Releases (ISO & `.orospkg`)**: https://github.com/dionipe/OpenROS-Rust/releases/latest
+> - **Releases (ISO, `.qcow2` & `.orospkg`)**: https://github.com/dionipe/OpenROS-Rust/releases/latest
 
 ## Goals
 
@@ -20,8 +20,13 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (v0.5.0 Milestone)
+## What's New (v0.5.x Milestone)
 
+- **Cloud Image (`.qcow2`), Native Cloud-Init & Deterministic CGNAT PBA (`v0.5.1`–`v0.5.8`)**:
+  - **Hybrid BIOS + UEFI Cloud Image (`openros-rust-0.5.8-x86_64.qcow2`)** with bundled **QEMU Guest Agent (`qemu-ga`)** and automatic `/rw` disk expansion (`resize2fs`) for Proxmox VE, IDVE, KVM/QEMU, OpenStack, and CloudStack.
+  - **Native Python-less Cloud-Init (NoCloud / ConfigDrive)**: applies hostname, users (`passwd` SHA-512 `$6$` & `plain_text_passwd`), SSH `authorized_keys` (including line-wrapped multi-line RSA/ED25519 keys), static IPv4 / gateway / DNS (v1 & v2 Netplan), and default DHCP Client ON on `ether1`.
+  - **Per-User Dropbear SSH & WinBox 4 EC-SRP5 Unlock**: non-zero UID SSH accounts (`admin`=1000, Cloud-Init users=1001+) with per-user `authorized_keys` while keeping `root` locked; seamless WinBox 4 EC-SRP5 unlock from one-way Cloud-Init `$6$` hashes via WebFig login or `/user set <user> password=...` (and `set name=<item> ...` selector support across all CLI menus).
+  - **Deterministic CGNAT PBA (RFC 6431)**: hierarchical `nftables` (`table ip openros_cgnat_pba`) deterministic Port Block Allocation, O(1) Reverse Lookup (`public_ip + port -> private_ip`), CSV export, and WebFig **IP → CGNAT (PBA)** dashboard.
 - **Public-IP Security Hardening (`v0.5.0`)**:
   - Locked `root` SSH login permanently (`root:!:...:/sbin/nologin` + Dropbear `-w`); blank-password SSH (`-B`) is automatically disabled as soon as `admin` sets a password.
   - Disabled arbitrary Linux shell escape (`!cmd` / `sh`) by default (opt-in only via `/rw/etc/openros/allow-shell-escape`), added validated native **`/tool iperf3`** (zero `sh -c`), and strict host token validation on `/ping` & `/traceroute`.
@@ -95,7 +100,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.5.0)
+├── Cargo.toml                    # Cargo workspace (v0.5.8)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend

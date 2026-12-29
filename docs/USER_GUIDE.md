@@ -38,6 +38,23 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 3. Installer membuat partisi boot FAT32 (`OPENROSBOOT`) dan partisi data persisten ext4 (`OPENROSRW` → `/rw`).
 4. Jalankan `/system shutdown`, lepas CD-ROM ISO, lalu boot ulang dari disk.
 
+### Instalasi Cloud Image (`.qcow2` + Cloud-Init — Proxmox VE / IDVE / KVM)
+
+OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.5.8-x86_64.qcow2`, Hybrid BIOS + UEFI, dilengkapi **QEMU Guest Agent** dan auto-resize partisi `/rw`):
+
+1. Unduh `openros-rust-0.5.8-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
+2. Pasang drive **Cloud-Init (`cidata` / `config-2`)** dan atur hostname, user, password, SSH public key, serta konfigurasi IP statis / DHCP (mendukung Cloud-Init v1 maupun Netplan v2). Jika tidak ada konfigurasi IP, DHCP Client otomatis aktif di `ether1`.
+3. Boot VM — akses SSH (menggunakan password maupun SSH key) dan WebFig langsung aktif sesuai parameter Cloud-Init.
+4. **Catatan Login WinBox 4 pada Cloud-Init (`$6$` hash)**:
+   Hypervisor seperti Proxmox VE dan IDVE secara default mengirim password Cloud-Init dalam bentuk hash satu arah SHA-512 (`$6$...`). Karena protokol **WinBox 4 (EC-SRP5)** tidak dapat memverifikasi password dari hash satu arah, lakukan salah satu langkah berikut sekali saja setelah boot pertama untuk membuka WinBox 4 secara permanen:
+   - Jalankan di CLI/SSH:
+     ```text
+     /user set <username> password=<password-anda>
+     ```
+     *(mendukung baik `/user set dionipe password=...` maupun `/user set name=dionipe password=...`)*, **atau**
+   - Login 1× lewat **WebFig** (`http://<IP-Router>`) menggunakan username & password Cloud-Init Anda.
+   - *(Opsional untuk template Cloud-Init kustom)*: jika template mengirimkan `plain_text_passwd`, WinBox 4 langsung dapat digunakan sejak boot pertama tanpa langkah tambahan.
+
 ---
 
 ## 3. Konfigurasi Jaringan Dasar

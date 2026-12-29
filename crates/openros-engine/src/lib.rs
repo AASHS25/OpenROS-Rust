@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 pub mod accel_ppp;
+pub mod cloud_init;
 pub mod container;
 pub mod hotspot;
 pub mod packages;
@@ -1324,6 +1325,31 @@ impl<B: SystemBackend> Engine<B> {
             return Ok(matched);
         }
 
+        if raw_tokens.is_empty() && !allow_kv_match {
+            // Allow `set name=<existing> <field>=<val>` (and `set interface=<existing> ...`)
+            // when no positional index/id or `numbers=` was passed.
+            for key in ["name", "interface"] {
+                if let Some(val) = kv.get(key)
+                    && (key == "name" || kv.len() > 1)
+                {
+                    let mut matched = Vec::new();
+                    for (idx, row) in rows.iter().enumerate() {
+                        if row.get(key).map(String::as_str) == Some(val.as_str()) {
+                            matched.push(
+                                row.get(".id")
+                                    .or_else(|| row.get("name"))
+                                    .cloned()
+                                    .unwrap_or_else(|| idx.to_string()),
+                            );
+                        }
+                    }
+                    if !matched.is_empty() {
+                        return Ok(matched);
+                    }
+                }
+            }
+        }
+
         if raw_tokens.is_empty() {
             return Err("missing item index or id".into());
         }
@@ -1388,6 +1414,7 @@ impl<B: SystemBackend> Engine<B> {
             positional
                 .first()
                 .or_else(|| kv.get("numbers"))
+                .or_else(|| kv.get("name"))
                 .ok_or_else(|| "missing item index or id".to_string())
         };
 

@@ -116,7 +116,18 @@ fn main() -> ExitCode {
                 }
             }
             // Replay saved configuration (hostname, bridges, VLANs, IPs, routes, firewall, QoS, BIRD 3 + FRR routing)
-            if let Err(err) = make_engine(config_path).and_then(|e| {
+            // + apply Cloud-Init (NoCloud/ConfigDrive) & Default DHCP Client on first boot
+            if let Err(err) = make_engine(config_path).and_then(|mut e| {
+                match openros_engine::cloud_init::apply_cloud_init_and_default_dhcp(&mut e) {
+                    Ok(actions) => {
+                        for a in actions {
+                            eprintln!("openros: {a}");
+                        }
+                    }
+                    Err(ci_err) => {
+                        eprintln!("warning: cloud-init/default-dhcp skipped ({ci_err})");
+                    }
+                }
                 let snap = e.backend().snapshot();
                 let _ = openros_firewall::apply_nftables(&snap);
                 let _ = openros_firewall::conntrack::apply_conntrack_from_tables(

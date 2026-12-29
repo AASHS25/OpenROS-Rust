@@ -580,6 +580,48 @@ pub fn handle_http_request<B: SystemBackend>(
         }
     };
 
+    // Seamless WinBox EC-SRP5 unlock: if this user's stored password came from a one-way
+    // Cloud-Init crypt hash (`$6$...`), upgrade it (and any sibling account such as `admin`
+    // that shares the identical Cloud-Init hash) to the just-verified plaintext password
+    // so WinBox 4 EC-SRP5 login works immediately with the exact same Cloud-Init password.
+    if !pass.is_empty() {
+        let mut eng = engine.lock().expect("engine mutex poisoned");
+        let rows = eng.backend().list_generic("user");
+        let matched_hash = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some(actor.as_str()))
+            .and_then(|r| r.get("password"))
+            .filter(|pw| openros_auth::is_crypt_hash(pw))
+            .cloned();
+        if let Some(crypt_hash) = matched_hash {
+            let mut unlocked_users = Vec::new();
+            for r in rows {
+                let is_actor = r.get("name").map(String::as_str) == Some(actor.as_str());
+                let same_hash = r.get("password").map(String::as_str) == Some(crypt_hash.as_str());
+                if (is_actor || same_hash)
+                    && let Some(uid) = r.get(".id")
+                {
+                    let mut patch = BTreeMap::new();
+                    patch.insert("password".into(), pass.clone());
+                    if eng.set_generic_entry("user", uid, patch).is_ok()
+                        && let Some(uname) = r.get("name")
+                    {
+                        unlocked_users.push(uname.clone());
+                    }
+                }
+            }
+            if !unlocked_users.is_empty() {
+                eng.record_log(
+                    "system,info",
+                    format!(
+                        "WinBox EC-SRP5 unlocked for {} (upgraded Cloud-Init crypt hash via WebFig/REST login)",
+                        unlocked_users.join(", ")
+                    ),
+                );
+            }
+        }
+    }
+
     // CSRF protection for browser requests carrying Origin or Cookie
     if is_write
         && (req.headers.contains_key("origin") || req.headers.contains_key("cookie"))
@@ -1126,6 +1168,196 @@ pub fn handle_http_request<B: SystemBackend>(
         return match res {
             Ok(msg) => HttpResponse::json(200, "OK", &json!({"ok": true, "message": msg})),
             Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),
+        };
+    }
+
+    // CGNAT Deterministic PBA (Port Block Allocation based on IP Pools) REST API
+    if menu_path == "ip/cgnat/status" && req.method == "GET" {
+        let (profiles, pools, ifaces) = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            let profs: Vec<openros_firewall::cgnat::CgnatPbaProfile> = g
+                .backend()
+                .list_generic(openros_firewall::cgnat::CGNAT_PBA_TABLE)
+                .iter()
+                .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
+                .collect();
+            let pools: BTreeMap<String, String> = g
+                .backend()
+                .list_generic("ip/pool")
+                .into_iter()
+                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .collect();
+            let ifaces: Vec<String> = g
+                .backend()
+                .list_interfaces()
+                .into_iter()
+                .map(|i| i.name)
+                .collect();
+            (profs, pools, ifaces)
+        };
+        let summaries: Vec<_> = profiles
+            .iter()
+            .map(|p| openros_firewall::cgnat::compute_profile_pba(p, &pools).0)
+            .collect();
+        let nft_preview = openros_firewall::cgnat::render_nft_ruleset(&profiles, &pools);
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "profiles": summaries,
+                "ip_pools": pools,
+                "interfaces": ifaces,
+                "nft_preview": nft_preview,
+            }),
+        );
+    }
+
+    if menu_path == "ip/cgnat/apply" && req.method == "POST" {
+        let (live, profiles, pools) = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            let profs: Vec<openros_firewall::cgnat::CgnatPbaProfile> = g
+                .backend()
+                .list_generic(openros_firewall::cgnat::CGNAT_PBA_TABLE)
+                .iter()
+                .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
+                .collect();
+            let pools: BTreeMap<String, String> = g
+                .backend()
+                .list_generic("ip/pool")
+                .into_iter()
+                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .collect();
+            (g.files_dir() == std::path::Path::new("/rw/files"), profs, pools)
+        };
+        return match openros_firewall::cgnat::apply_cgnat_pba(&profiles, &pools, live) {
+            Ok(nft) => HttpResponse::json(
+                200,
+                "OK",
+                &json!({"ok": true, "message": "CGNAT PBA nftables ruleset applied.", "nft": nft}),
+            ),
+            Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),
+        };
+    }
+
+    if menu_path == "ip/cgnat/lookup" && req.method == "POST" {
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON {\"public_ip\":\"...\",\"port\":1234}"}),
+            );
+        };
+        let pub_s = val.get("public_ip").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let port = val
+            .get("port")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(0) as u16;
+        let Ok(pub_ip) = pub_s.parse::<std::net::Ipv4Addr>() else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": format!("invalid public IPv4 '{pub_s}'")}),
+            );
+        };
+        let (profiles, pools) = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            let profs: Vec<openros_firewall::cgnat::CgnatPbaProfile> = g
+                .backend()
+                .list_generic(openros_firewall::cgnat::CGNAT_PBA_TABLE)
+                .iter()
+                .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
+                .collect();
+            let pools: BTreeMap<String, String> = g
+                .backend()
+                .list_generic("ip/pool")
+                .into_iter()
+                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .collect();
+            (profs, pools)
+        };
+        let hit = openros_firewall::cgnat::reverse_lookup(&profiles, &pools, pub_ip, port);
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({ "found": hit.is_some(), "allocation": hit }),
+        );
+    }
+
+    if menu_path == "ip/cgnat/allocations" && req.method == "GET" {
+        let q_part = req.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let mut filter_prof = String::new();
+        let mut limit = 250usize;
+        for kv in q_part.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                match k {
+                    "profile" => filter_prof = v.to_string(),
+                    "limit" => {
+                        if let Ok(n) = v.parse::<usize>() {
+                            limit = n.clamp(1, 2000);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (profiles, pools) = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            let profs: Vec<openros_firewall::cgnat::CgnatPbaProfile> = g
+                .backend()
+                .list_generic(openros_firewall::cgnat::CGNAT_PBA_TABLE)
+                .iter()
+                .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
+                .collect();
+            let pools: BTreeMap<String, String> = g
+                .backend()
+                .list_generic("ip/pool")
+                .into_iter()
+                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .collect();
+            (profs, pools)
+        };
+        let mut allocs = Vec::new();
+        for p in profiles.iter().filter(|p| !p.disabled) {
+            if !filter_prof.is_empty() && p.name != filter_prof {
+                continue;
+            }
+            let (_, mut list) = openros_firewall::cgnat::compute_profile_pba(p, &pools);
+            allocs.append(&mut list);
+            if allocs.len() >= limit {
+                allocs.truncate(limit);
+                break;
+            }
+        }
+        return HttpResponse::json(200, "OK", &json!({ "allocations": allocs }));
+    }
+
+    if menu_path == "ip/cgnat/export.csv" && req.method == "GET" {
+        let (profiles, pools) = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            let profs: Vec<openros_firewall::cgnat::CgnatPbaProfile> = g
+                .backend()
+                .list_generic(openros_firewall::cgnat::CGNAT_PBA_TABLE)
+                .iter()
+                .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
+                .collect();
+            let pools: BTreeMap<String, String> = g
+                .backend()
+                .list_generic("ip/pool")
+                .into_iter()
+                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .collect();
+            (profs, pools)
+        };
+        let csv = openros_firewall::cgnat::export_csv(&profiles, &pools);
+        return HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            content_type: "text/csv; charset=utf-8".into(),
+            body: csv.into_bytes(),
+            extra_headers: vec![(
+                "Content-Disposition".into(),
+                "attachment; filename=\"openros-cgnat-pba.csv\"".into(),
+            )],
         };
     }
 

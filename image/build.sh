@@ -144,7 +144,7 @@ ln -sf /rw/etc/openros/modprobe-blacklist.conf "$ROOTFS_DIR/etc/modprobe.d/openr
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
-for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill awk sed tr chmod rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk syslogd modprobe insmod rmmod lsmod timeout uname; do
+for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill killall awk sed tr chmod chown rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk syslogd modprobe insmod rmmod lsmod timeout uname; do
     ln -sf busybox "$ROOTFS_DIR/bin/$cmd"
 done
 
@@ -538,6 +538,41 @@ if [ -x /usr/bin/script ]; then
     bundle_bin_with_libs /usr/bin/script "$ROOTFS_DIR/usr/bin/script"
 fi
 
+# Bundle QEMU Guest Agent (qemu-ga) + shutdown wrapper for Proxmox VE, IDVE, KVM, OpenStack
+if [ -x /usr/sbin/qemu-ga ]; then
+    log "Bundling QEMU Guest Agent (/usr/sbin/qemu-ga) for Proxmox/IDVE/KVM integration..."
+    mkdir -p "$ROOTFS_DIR/usr/sbin" "$ROOTFS_DIR/var/run" "$ROOTFS_DIR/etc/qemu"
+    bundle_bin_with_libs /usr/sbin/qemu-ga "$ROOTFS_DIR/usr/sbin/qemu-ga"
+    cat > "$ROOTFS_DIR/sbin/shutdown" <<'EOF'
+#!/bin/sh
+# Minimal shutdown wrapper for qemu-ga guest-shutdown (maps -r -> reboot, -h/-P -> poweroff)
+ACTION="poweroff"
+for arg in "$@"; do
+    case "$arg" in
+        -r|--reboot) ACTION="reboot" ;;
+        -h|-P|--poweroff|--halt) ACTION="poweroff" ;;
+    esac
+done
+sync
+exec /bin/"$ACTION" -f
+EOF
+    chmod +x "$ROOTFS_DIR/sbin/shutdown"
+fi
+
+# Bundle resize2fs + resizepart for automatic /rw (OPENROS-DATA) expansion when qcow2 disk is resized
+if [ -x /usr/sbin/resize2fs ]; then
+    log "Bundling resize2fs for automatic /rw partition expansion..."
+    bundle_bin_with_libs /usr/sbin/resize2fs "$ROOTFS_DIR/sbin/resize2fs"
+elif [ -x /sbin/resize2fs ]; then
+    log "Bundling resize2fs for automatic /rw partition expansion..."
+    bundle_bin_with_libs /sbin/resize2fs "$ROOTFS_DIR/sbin/resize2fs"
+fi
+if [ -x /usr/sbin/resizepart ]; then
+    bundle_bin_with_libs /usr/sbin/resizepart "$ROOTFS_DIR/sbin/resizepart"
+elif [ -x /sbin/resizepart ]; then
+    bundle_bin_with_libs /sbin/resizepart "$ROOTFS_DIR/sbin/resizepart"
+fi
+
 # Generate embedded CycloneDX SBOM (/etc/openros/sbom.json) for WebFig System -> Security & CVE/KEV
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/scripts/cve_kev_audit.py" ]; then
     log "Generating embedded CycloneDX SBOM (/etc/openros/sbom.json)..."
@@ -558,15 +593,16 @@ if command -v openssl >/dev/null 2>&1; then
     chmod 600 "$ROOTFS_DIR/etc/openros/webfig.key"
 fi
 
-# Minimal /etc files for Dropbear SSH + BusyBox (root account locked; admin uses RouterOS CLI shell)
+# Minimal /etc files for Dropbear SSH + BusyBox (root UID 0 locked; RouterOS users use UID 1000+)
 cat > "$ROOTFS_DIR/etc/passwd" <<'EOF'
 root:!:0:0:root:/root:/sbin/nologin
-admin::0:0:OpenROS Administrator:/root:/bin/openrosd-ssh-shell
+admin::1000:1000:OpenROS Administrator:/run/openros-ssh/admin:/bin/openrosd-ssh-shell
 EOF
 cat > "$ROOTFS_DIR/etc/group" <<'EOF'
 root:x:0:
 frr:x:100:root
 frrvty:x:101:root
+openros:x:1000:admin
 EOF
 cat > "$ROOTFS_DIR/etc/shells" <<'EOF'
 /bin/sh
@@ -585,7 +621,7 @@ EOF
 cat > "$ROOTFS_DIR/bin/openrosd-ssh-shell" <<'EOF'
 #!/bin/sh
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-export HOME=/root
+export HOME="${HOME:-/tmp}"
 export TERM="${TERM:-xterm-256color}"
 export OPENROS_CONFIG=/rw/etc/openros/config.json
 export OPENROS_IPC_SOCKET=/run/openrosd.sock
@@ -672,7 +708,9 @@ export HOME=/root
 export OPENROS_CONFIG=/rw/etc/openros/config.json
 export OPENROS_IPC_SOCKET=/run/openrosd.sock
 
-mkdir -p /dev/pts /rw/etc/openros /rw/etc/dropbear /rw/files /rw/packages /rw/upgrade /etc/openros/packages.d /run/bird /etc/bird /run/frr /var/run/frr /var/tmp/frr /var/lib/frr /etc/frr /etc/swanctl/conf.d /etc/ppp/peers
+mkdir -p /dev/pts /rw/etc/openros /rw/etc/dropbear /rw/files /rw/packages /rw/upgrade /run/openros-ssh/admin/.ssh /etc/openros/packages.d /run/bird /etc/bird /run/frr /var/run/frr /var/tmp/frr /var/lib/frr /etc/frr /etc/swanctl/conf.d /etc/ppp/peers
+chmod 1777 /rw/files 2>/dev/null || true
+chown -R 1000:1000 /run/openros-ssh/admin 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 hostname OpenROS 2>/dev/null || true
 ip link set lo up 2>/dev/null || true
@@ -726,6 +764,54 @@ if ! grep -qw 'nomodprobe=1' /proc/cmdline 2>/dev/null && [ -d "/lib/modules/$(u
             w=$((w + 1))
         done
     fi
+fi
+
+# Auto-expand persistent /rw (OPENROS-DATA) partition if virtual disk (qcow2) was grown
+if [ -f /run/openros-persistent ] && [ -x /sbin/resize2fs ]; then
+    DATA_DEV="$(cat /run/openros-persistent 2>/dev/null)"
+    case "$DATA_DEV" in
+        /dev/vd?2|/dev/sd?2)
+            DISK_DEV="${DATA_DEV%2}"
+            if [ -x /sbin/sfdisk ] && [ -x /sbin/resizepart ]; then
+                echo ", +" | /sbin/sfdisk -N 2 --no-reread --force "$DISK_DEV" >/dev/null 2>&1 || true
+                NEW_SZ="$(/sbin/sfdisk -l -o Device,Sectors "$DISK_DEV" 2>/dev/null | awk -v d="$DATA_DEV" '$1==d {print $2}')"
+                if [ -n "$NEW_SZ" ]; then
+                    /sbin/resizepart "$DISK_DEV" 2 "$NEW_SZ" >/dev/null 2>&1 || true
+                fi
+            fi
+            /sbin/resize2fs "$DATA_DEV" >/run/openros-resize2fs.log 2>&1 || true
+            ;;
+        /dev/nvme*p2)
+            DISK_DEV="${DATA_DEV%p2}"
+            if [ -x /sbin/sfdisk ] && [ -x /sbin/resizepart ]; then
+                echo ", +" | /sbin/sfdisk -N 2 --no-reread --force "$DISK_DEV" >/dev/null 2>&1 || true
+                NEW_SZ="$(/sbin/sfdisk -l -o Device,Sectors "$DISK_DEV" 2>/dev/null | awk -v d="$DATA_DEV" '$1==d {print $2}')"
+                if [ -n "$NEW_SZ" ]; then
+                    /sbin/resizepart "$DISK_DEV" 2 "$NEW_SZ" >/dev/null 2>&1 || true
+                fi
+            fi
+            /sbin/resize2fs "$DATA_DEV" >/run/openros-resize2fs.log 2>&1 || true
+            ;;
+    esac
+fi
+
+# Populate /dev/virtio-ports/* symlinks (no udev) and start QEMU Guest Agent if present
+if [ -d /sys/class/virtio-ports ]; then
+    mkdir -p /dev/virtio-ports
+    for vp in /sys/class/virtio-ports/vport*; do
+        [ -f "$vp/name" ] || continue
+        VNAME="$(cat "$vp/name" 2>/dev/null | tr -d '\r\n')"
+        VDEV="/dev/$(basename "$vp")"
+        [ -n "$VNAME" ] && [ -c "$VDEV" ] && ln -sf "$VDEV" "/dev/virtio-ports/$VNAME"
+    done
+fi
+if [ -x /usr/sbin/qemu-ga ] && [ -c /dev/virtio-ports/org.qemu.guest_agent.0 ]; then
+    (
+        while true; do
+            /usr/sbin/qemu-ga -m virtio-serial -p /dev/virtio-ports/org.qemu.guest_agent.0 -l /run/openros-qemu-ga.log >/dev/null 2>&1 || true
+            sleep 3
+        done
+    ) &
 fi
 
 /bin/openrosd boot-init || true
@@ -944,18 +1030,81 @@ EOF
 tar -cf "$OUT/$PKG_NAME" -C "$PKG_STAGE" "${PKG_FILES[@]}"
 rm -rf "$PKG_STAGE"
 
+QCOW2_NAME="openros-rust-${PKG_VERSION}-x86_64.qcow2"
+QCOW2_BUILT=0
+if [ "${SKIP_QCOW2:-0}" != "1" ] && command -v qemu-img >/dev/null 2>&1 && command -v sfdisk >/dev/null 2>&1 && command -v mkfs.vfat >/dev/null 2>&1 && command -v mkfs.ext4 >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1; then
+    QCOW2_SIZE_MB="${QCOW2_SIZE_MB:-2048}"
+    log "Building Hybrid BIOS+UEFI cloud disk image (${QCOW2_NAME}, virtual ${QCOW2_SIZE_MB} MiB)..."
+    QCOW2_STAGE="$OUT/.qcow2-stage.$$"
+    rm -rf "$QCOW2_STAGE"
+    mkdir -p "$QCOW2_STAGE"
+    RAW_IMG="$QCOW2_STAGE/disk.raw"
+    P1_IMG="$QCOW2_STAGE/p1.vfat"
+    P2_IMG="$QCOW2_STAGE/p2.ext4"
+    P2_DIR="$QCOW2_STAGE/data"
+
+    P1_START=2048
+    P1_SECTORS=524288 # 256 MiB FAT32 OPENROSBOOT
+    P2_START=$((P1_START + P1_SECTORS))
+    TOTAL_SECTORS=$((QCOW2_SIZE_MB * 2048))
+    P2_SECTORS=$((TOTAL_SECTORS - P2_START))
+
+    truncate -s "${QCOW2_SIZE_MB}M" "$RAW_IMG"
+    sfdisk -q "$RAW_IMG" <<EOF >/dev/null
+label: dos
+start=${P1_START}, size=${P1_SECTORS}, type=c, bootable
+start=${P2_START}, size=${P2_SECTORS}, type=83
+EOF
+
+    # Partition 1: FAT32 OPENROSBOOT (BIOS GRUB + UEFI BOOTX64.EFI + kernel/initramfs/system.sqfs)
+    truncate -s $((P1_SECTORS * 512)) "$P1_IMG"
+    mkfs.vfat -F 32 -n OPENROSBOOT "$P1_IMG" >/dev/null
+    mmd -i "$P1_IMG" ::/boot ::/boot/grub ::/EFI ::/EFI/BOOT
+    mcopy -i "$P1_IMG" "$VMLINUZ" ::/boot/vmlinuz
+    mcopy -i "$P1_IMG" "$OUT/initramfs.cpio.xz" ::/boot/initramfs.cpio.xz
+    mcopy -i "$P1_IMG" "$OUT/system.sqfs" ::/boot/system.sqfs
+    mcopy -i "$P1_IMG" "$HERE/grub.cfg" ::/boot/grub/grub.cfg
+    if [ -f "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" ]; then
+        mcopy -i "$P1_IMG" "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+    fi
+
+    # Partition 2: ext4 OPENROS-DATA (persistent /rw)
+    mkdir -p "$P2_DIR/etc/openros" "$P2_DIR/files" "$P2_DIR/packages" "$P2_DIR/upgrade"
+    printf 'openros-data\n' > "$P2_DIR/.openros-data"
+    truncate -s $((P2_SECTORS * 512)) "$P2_IMG"
+    mkfs.ext4 -F -q -L OPENROS-DATA -d "$P2_DIR" "$P2_IMG"
+
+    # Splice partitions into raw disk image (sparse-aware so empty blocks consume zero space)
+    dd if="$P1_IMG" of="$RAW_IMG" bs=512 seek="$P1_START" conv=notrunc,sparse status=none
+    dd if="$P2_IMG" of="$RAW_IMG" bs=512 seek="$P2_START" conv=notrunc,sparse status=none
+
+    # Install GRUB2 BIOS MBR (440 bytes, preserving partition table) + core.img (sector 1+)
+    if [ -f "$ROOTFS_DIR/usr/lib/openros-boot/boot.img" ] && [ -f "$ROOTFS_DIR/usr/lib/openros-boot/core.img" ]; then
+        dd if="$ROOTFS_DIR/usr/lib/openros-boot/boot.img" of="$RAW_IMG" bs=440 count=1 conv=notrunc status=none
+        dd if="$ROOTFS_DIR/usr/lib/openros-boot/core.img" of="$RAW_IMG" bs=512 seek=1 conv=notrunc status=none
+    fi
+
+    qemu-img convert -f raw -O qcow2 -c -o compat=1.1 "$RAW_IMG" "$OUT/$QCOW2_NAME"
+    rm -rf "$QCOW2_STAGE"
+    QCOW2_BUILT=1
+fi
+
 PKG_MB="$(du -m "$OUT/$PKG_NAME" | awk '{print $1}')"
-if [ "${SKIP_ISO:-0}" = "1" ]; then
-    (cd "$OUT" && sha256sum "$PKG_NAME" > SHA256SUMS)
-    log "Upgrade package built (ISO skipped): $OUT/$PKG_NAME (${PKG_MB} MiB)"
-    ls -lh "$OUT/$PKG_NAME" "$OUT/SHA256SUMS"
-else
-    (cd "$OUT" && sha256sum "$ISO_NAME" "$PKG_NAME" > SHA256SUMS)
+SHA_TARGETS=("$PKG_NAME")
+[ "${SKIP_ISO:-0}" != "1" ] && [ -f "$OUT/$ISO_NAME" ] && SHA_TARGETS=("$ISO_NAME" "${SHA_TARGETS[@]}")
+[ "$QCOW2_BUILT" = "1" ] && [ -f "$OUT/$QCOW2_NAME" ] && SHA_TARGETS+=("$QCOW2_NAME")
+(cd "$OUT" && sha256sum "${SHA_TARGETS[@]}" > SHA256SUMS)
+
+if [ "${SKIP_ISO:-0}" != "1" ] && [ -f "$OUT/$ISO_NAME" ]; then
     ISO_MB="$(du -m "$OUT/$ISO_NAME" | awk '{print $1}')"
     log "ISO built: $OUT/$ISO_NAME (${ISO_MB} MiB)"
-    log "Upgrade package built: $OUT/$PKG_NAME (${PKG_MB} MiB)"
-    ls -lh "$OUT/$ISO_NAME" "$OUT/$PKG_NAME" "$OUT/SHA256SUMS"
 fi
+log "Upgrade package built: $OUT/$PKG_NAME (${PKG_MB} MiB)"
+if [ "$QCOW2_BUILT" = "1" ] && [ -f "$OUT/$QCOW2_NAME" ]; then
+    QCOW2_MB="$(du -m "$OUT/$QCOW2_NAME" | awk '{print $1}')"
+    log "Cloud qcow2 image built: $OUT/$QCOW2_NAME (${QCOW2_MB} MiB)"
+fi
+(cd "$OUT" && ls -lh "${SHA_TARGETS[@]}" SHA256SUMS)
 
 if [ "${BUILD_EXTRA_PKGS:-0}" = "1" ] && [ -x "$HERE/build-all-extra-pkgs.sh" ]; then
     log "Building modular extra packages (BUILD_EXTRA_PKGS=1)..."

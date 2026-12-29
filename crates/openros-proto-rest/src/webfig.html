@@ -421,6 +421,7 @@ const NAV = [
     { id:'ip/dhcp-server', label:'DHCP Server' },
     { id:'ip/dns', label:'DNS' },
     { id:'ip/firewall', label:'Firewall' },
+    { id:'ip/cgnat-pba', label:'CGNAT (PBA)' },
     { id:'ip/hotspot', label:'Hotspot' },
     { id:'ip/pool', label:'Pool' },
     { id:'ip/routes', label:'Routes' },
@@ -879,6 +880,36 @@ const VIEWS = {
     ]
   },
 
+  'ip/cgnat-pba': {
+    title:'CGNAT — Deterministic PBA (IP Pool)', icon:'ip',
+    tabs:[
+      { id:'profiles', label:'PBA Profiles', endpoint:'/rest/generic/ip/firewall/cgnat-pba', cols:[
+        {k:'name',l:'Name'},{k:'private-pool',l:'Private Pool / CIDR'},{k:'public-pool',l:'Public IP Pool / CIDR'},{k:'out-interface',l:'Out Interface'},{k:'port-start',l:'Port Start'},{k:'port-end',l:'Port End'},{k:'block-size',l:'Block Size'},{k:'disabled',l:'Disabled'}
+      ], fields:[
+        {k:'name',l:'Profile Name',req:true,def:'cgnat-isp1'},
+        {k:'private-pool',l:'Private Pool / CIDR (or /ip pool name)',req:true,def:'100.64.0.0/24',placeholder:'100.64.0.0/22 or pool-cgnat-priv'},
+        {k:'public-pool',l:'Public IP Pool / CIDR (or /ip pool name)',req:true,def:'203.0.113.1-203.0.113.4',placeholder:'203.0.113.0/28 or pool-public'},
+        {k:'out-interface',l:'Out Interface (WAN)',def:'ether1'},
+        {k:'port-start',l:'Port Start',def:'1024'},
+        {k:'port-end',l:'Port End',def:'65535'},
+        {k:'block-size',l:'Ports / User (Block Size)',type:'select',opts:['auto','512','1024','2048','4096']},
+        {k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},
+        {k:'comment',l:'Comment'}
+      ]},
+      { id:'capacity', label:'Capacity & Reverse Lookup', kind:'cgnat_lookup' },
+      { id:'allocs', label:'Allocation Table', kind:'cgnat_allocs' },
+      { id:'nft', label:'Generated nftables', kind:'cgnat_nft' }
+    ],
+    actions:[
+      { label:'Apply PBA to nftables', fn:()=>applyCgnatPba() },
+      { label:'Export PBA CSV', fn:()=>exportCgnatCsv() },
+      { label:'Reverse Lookup', fn:()=>switchSubTab('capacity') }
+    ],
+    configs:[
+      { label:'Manage /ip pool', fn:()=>navigate('ip/pool') },
+      { label:'Firewall & NAT', fn:()=>navigate('ip/firewall') }
+    ]
+  },
   'ip/traffic-flow': {
     title:'Traffic Flow', icon:'ip',
     tabs:[
@@ -1693,6 +1724,12 @@ async function refreshCurrent(){
       await renderSecurityRemediation();
     }else if(tab.kind === 'graphing_live'){
       pane.innerHTML = `<iframe src="/graphs/?embed=1" style="width:100%;height:100%;min-height:calc(100vh - 115px);border:0;background:var(--bg-app)"></iframe>`;
+    }else if(tab.kind === 'cgnat_lookup'){
+      await renderCgnatLookup();
+    }else if(tab.kind === 'cgnat_allocs'){
+      await renderCgnatAllocs();
+    }else if(tab.kind === 'cgnat_nft'){
+      await renderCgnatNft();
     }else if(tab.kind === 'files'){
       await renderFilesView();
     }else if(tab.kind === 'tool_cmd'){
@@ -2901,6 +2938,197 @@ async function saveConntrackTracking(){
     toast('Connection Tracking applied to kernel');
     renderConntrackTracking();
   }catch(e){ toast(e.message, true); }
+}
+
+// ======================== CGNAT Deterministic PBA (RFC 6431) ========================
+async function applyCgnatPba(){
+  try{
+    const r = await api('POST','/rest/ip/cgnat/apply',{});
+    toast(r.message || 'CGNAT PBA nftables ruleset applied');
+    refreshCurrent();
+  }catch(e){ toast(e.message, true); }
+}
+
+async function exportCgnatCsv(){
+  try{
+    const res = await fetch('/rest/ip/cgnat/export.csv', {
+      headers: {
+        'Authorization': 'Basic ' + btoa(creds.user + ':' + creds.pass),
+        'X-OpenROS-Request': '1'
+      }
+    });
+    if(!res.ok) throw new Error('Failed to export CGNAT CSV');
+    const txt = await res.text();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([txt], {type: 'text/csv;charset=utf-8'}));
+    a.download = 'openros-cgnat-pba.csv';
+    a.click();
+    toast('Exported openros-cgnat-pba.csv');
+  }catch(e){ toast(e.message, true); }
+}
+
+async function renderCgnatLookup(){
+  const pane = document.getElementById('content-pane');
+  const st = await api('GET','/rest/ip/cgnat/status');
+  const profs = st.profiles || [];
+  const pools = st.ip_pools || {};
+  const poolEntries = Object.entries(pools);
+
+  const cardsHtml = profs.length ? profs.map(p => {
+    const statusBadge = p.disabled
+      ? `<span class="badge">disabled</span>`
+      : (p.error
+        ? `<span class="badge err">${esc(p.error)}</span>`
+        : (p.overflow_count > 0
+          ? `<span class="badge warn">overflow: ${p.overflow_count} IPs</span>`
+          : `<span class="badge ok">ready · ${p.allocated_count} subscribers</span>`));
+    return `
+      <div class="card" style="margin-bottom:10px">
+        <h3 style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span>${esc(p.name)} <code style="font-size:11px;font-weight:400">${esc(p.private_pool)} &rarr; ${esc(p.public_pool)}</code></span>
+          ${statusBadge}
+        </h3>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;font-size:12px">
+          <div><div style="color:var(--text-muted);font-size:11px">Private IPs</div><b>${p.total_private_ips}</b></div>
+          <div><div style="color:var(--text-muted);font-size:11px">Public IPs</div><b>${p.total_public_ips}</b></div>
+          <div><div style="color:var(--text-muted);font-size:11px">Ports / Subscriber</div><b>${p.effective_block_size}</b> <span style="color:var(--text-muted)">(${p.configured_block_size ? 'fixed' : 'auto'})</span></div>
+          <div><div style="color:var(--text-muted);font-size:11px">Subscribers / Public IP</div><b>${p.blocks_per_public_ip}</b></div>
+          <div><div style="color:var(--text-muted);font-size:11px">Max Capacity</div><b>${p.max_subscribers}</b></div>
+          <div><div style="color:var(--text-muted);font-size:11px">Port Window</div><code>${p.port_start}-${p.port_end}</code></div>
+          <div><div style="color:var(--text-muted);font-size:11px">Out Interface</div><code>${esc(p.out_interface || 'any')}</code></div>
+        </div>
+      </div>`;
+  }).join('') : `<div class="card"><div style="color:var(--text-muted);font-size:13px">Belum ada profil CGNAT PBA. Buka tab <b>PBA Profiles</b> &rarr; klik <b>+ New</b> untuk membuat profil berbasis <code>/ip pool</code>, CIDR, atau IP range.</div></div>`;
+
+  const poolsHtml = poolEntries.length
+    ? poolEntries.map(([k, v]) => `<span class="badge" style="margin:2px 4px 2px 0"><b>${esc(k)}</b>: <code>${esc(v)}</code></span>`).join('')
+    : `<span style="color:var(--text-muted);font-size:12px">Belum ada /ip pool. Anda bisa membuat pool di <b>IP &rarr; Pool</b> atau langsung isi CIDR/range pada profil PBA.</span>`;
+
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3>Instant Reverse Lookup (Compliance / Abuse Tracking)</h3>
+        <p style="margin:0 0 10px;font-size:12px;color:var(--text-muted)">
+          Masukkan <b>Public IP</b> dan <b>Source Port</b> dari log abuse/ISP untuk langsung menemukan <b>Private Subscriber IP</b> secara deterministik (O(1), tanpa menyimpan log NAT per-sesi).
+        </p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+          <div>
+            <label style="font-size:11px;display:block;margin-bottom:2px">Public IPv4</label>
+            <input id="cgnat-lk-ip" class="f-in" placeholder="e.g. 203.0.113.1" style="min-width:180px">
+          </div>
+          <div>
+            <label style="font-size:11px;display:block;margin-bottom:2px">Source Port (1–65535)</label>
+            <input id="cgnat-lk-port" class="f-in" type="number" min="1" max="65535" placeholder="e.g. 4200" style="width:140px">
+          </div>
+          <button class="btn primary" onclick="runCgnatLookup()">Lookup Subscriber</button>
+          <button class="btn" onclick="applyCgnatPba()">Apply PBA to nftables</button>
+          <button class="btn" onclick="exportCgnatCsv()">Export CSV</button>
+        </div>
+        <div id="cgnat-lk-res" style="margin-top:12px"></div>
+      </div>
+
+      <div class="card">
+        <h3>Available <code>/ip pool</code> Entries</h3>
+        <div style="display:flex;flex-wrap:wrap;align-items:center">${poolsHtml}</div>
+      </div>
+
+      <h3 style="margin:14px 0 8px;font-size:13px">PBA Profile Capacity Summary</h3>
+      ${cardsHtml}
+    </div>`;
+}
+
+async function runCgnatLookup(){
+  const ip = (document.getElementById('cgnat-lk-ip')?.value || '').trim();
+  const port = parseInt(document.getElementById('cgnat-lk-port')?.value || '0', 10);
+  const out = document.getElementById('cgnat-lk-res');
+  if(!ip || !port || port < 1 || port > 65535){
+    out.innerHTML = `<div class="badge err">Masukkan Public IPv4 dan Port yang valid (1–65535).</div>`;
+    return;
+  }
+  try{
+    const r = await api('POST','/rest/ip/cgnat/lookup',{public_ip: ip, port});
+    if(r.found && r.allocation){
+      const a = r.allocation;
+      out.innerHTML = `
+        <div style="padding:10px 12px;border:1px solid var(--accent);border-radius:6px;background:rgba(44,123,229,0.06);font-size:13px">
+          <div><b>MATCH FOUND</b> &mdash; Profile: <code>${esc(a.profile)}</code></div>
+          <div style="margin-top:4px">Private Subscriber IP: <b style="font-size:15px;color:var(--accent)">${esc(a.private_ip)}</b></div>
+          <div style="margin-top:2px;color:var(--text-muted);font-size:12px">Public Mapping: <code>${esc(a.public_ip)}:${a.port_start}-${a.port_end}</code></div>
+        </div>`;
+    }else{
+      out.innerHTML = `<div class="badge warn">Tidak ada alokasi PBA aktif yang cocok dengan ${esc(ip)}:${port}.</div>`;
+    }
+  }catch(e){
+    out.innerHTML = `<div class="badge err">${esc(e.message)}</div>`;
+  }
+}
+
+let _cgnatAllocCache = [];
+
+async function renderCgnatAllocs(){
+  const pane = document.getElementById('content-pane');
+  const r = await api('GET','/rest/ip/cgnat/allocations?limit=500');
+  _cgnatAllocCache = Array.isArray(r.allocations) ? r.allocations : [];
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3 style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span>Deterministic PBA Allocation Table (showing up to 500 rows)</span>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input id="cgnat-alloc-q" class="f-in" placeholder="Filter private/public IP or profile..." oninput="filterCgnatAllocs()" style="min-width:220px">
+            <button class="btn primary" onclick="exportCgnatCsv()">Export Full CSV</button>
+          </div>
+        </h3>
+        <div style="overflow:auto;max-height:65vh">
+          <table class="ros-table">
+            <thead><tr><th>Profile</th><th>Private Subscriber IP</th><th>Public IP</th><th>Port Block</th><th>Ports</th></tr></thead>
+            <tbody id="cgnat-alloc-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>`;
+  filterCgnatAllocs();
+}
+
+function filterCgnatAllocs(){
+  const q = (document.getElementById('cgnat-alloc-q')?.value || '').trim().toLowerCase();
+  const tbody = document.getElementById('cgnat-alloc-tbody');
+  if(!tbody) return;
+  const rows = q
+    ? _cgnatAllocCache.filter(a =>
+        a.profile.toLowerCase().includes(q) ||
+        a.private_ip.toLowerCase().includes(q) ||
+        a.public_ip.toLowerCase().includes(q) ||
+        `${a.port_start}-${a.port_end}`.includes(q))
+    : _cgnatAllocCache;
+  tbody.innerHTML = rows.length
+    ? rows.map(a => `<tr>
+        <td>${esc(a.profile)}</td>
+        <td><code>${esc(a.private_ip)}</code></td>
+        <td><code>${esc(a.public_ip)}</code></td>
+        <td><code>${a.port_start}-${a.port_end}</code></td>
+        <td>${a.port_end - a.port_start + 1}</td>
+      </tr>`).join('')
+    : `<tr><td colspan="5" style="padding:18px;text-align:center;color:var(--text-muted)">Belum ada alokasi aktif. Tambahkan profil pada tab <b>PBA Profiles</b>.</td></tr>`;
+}
+
+async function renderCgnatNft(){
+  const pane = document.getElementById('content-pane');
+  const st = await api('GET','/rest/ip/cgnat/status');
+  const preview = st.nft_preview || '# No active CGNAT PBA profiles\n';
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="card">
+        <h3 style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span>Generated Linux <code>nftables</code> Ruleset (<code>table ip openros_cgnat_pba</code>)</span>
+          <div style="display:flex;gap:8px">
+            <button class="btn primary" onclick="applyCgnatPba()">Apply PBA to nftables</button>
+            <button class="btn" onclick="renderCgnatNft()">Refresh</button>
+          </div>
+        </h3>
+        <textarea class="code-area" readonly style="min-height:460px">${esc(preview)}</textarea>
+      </div>
+    </div>`;
 }
 
 async function renderFilesView(){

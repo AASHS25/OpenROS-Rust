@@ -13,6 +13,7 @@ use std::str::FromStr;
 
 use openros_sys::{FirewallRuleRecord, StateSnapshot};
 
+pub mod cgnat;
 pub mod conntrack;
 
 /// Encode an address-list name into a safe nftables set identifier (`addr_<hex>`).
