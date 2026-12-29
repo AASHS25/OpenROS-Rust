@@ -14738,6 +14738,7 @@ pub(crate) fn handle_graphing_interface_graphs<B: SystemBackend>(
         .map(|r| r.get("interface").map(String::as_str).unwrap_or("all"))
         .collect();
 
+    let store = openros_daemons::graphing::GraphingStore::load_live();
     let now_ts = unix_now_u32();
     let mut objs = Vec::new();
     for (idx, ifc) in ifaces.iter().enumerate() {
@@ -14761,13 +14762,23 @@ pub(crate) fn handle_graphing_interface_graphs<B: SystemBackend>(
 
         let mut o = M2Message::new();
         o.add_u32(STD_ID, id);
-        let series: Vec<u32> = std::iter::repeat_n([rx_bps, tx_bps], 24)
-            .flatten()
-            .collect();
-        o.add_u32_array(0x5B, series.clone());
-        o.add_u32_array(0x5C, series.clone());
-        o.add_u32_array(0x5D, series.clone());
-        o.add_u32_array(0x5E, series);
+        if let Some(tf) = store.interfaces.get(&ifc.name)
+            && !tf.daily.rx.is_empty()
+        {
+            o.add_u32_array(0x5B, tf.daily.to_winbox_planar());
+            o.add_u32_array(0x5C, tf.weekly.to_winbox_planar());
+            o.add_u32_array(0x5D, tf.monthly.to_winbox_planar());
+            o.add_u32_array(0x5E, tf.yearly.to_winbox_planar());
+        } else {
+            // Fixed-384 planar 2-curve fallback: [0..0, rx, 0..0, tx] (768 u32s)
+            let mut ds = openros_daemons::graphing::DualSeries::default();
+            ds.push(rx_bps, tx_bps);
+            let series = ds.to_winbox_planar();
+            o.add_u32_array(0x5B, series.clone());
+            o.add_u32_array(0x5C, series.clone());
+            o.add_u32_array(0x5D, series.clone());
+            o.add_u32_array(0x5E, series);
+        }
         o.add_u32(0x65, now_ts);
         o.add_u32(0x66, 0);
         objs.push(o);
@@ -14828,7 +14839,7 @@ pub(crate) fn handle_graphing_queue_graphs<B: SystemBackend>(
             .unwrap_or((idx + 1) as u32);
         let mut o = M2Message::new();
         o.add_u32(STD_ID, id);
-        let series = vec![0u32; 48];
+        let series = vec![0u32; openros_daemons::graphing::MAX_POINTS * 2];
         o.add_u32_array(0x5B, series.clone());
         o.add_u32_array(0x5C, series.clone());
         o.add_u32_array(0x5D, series.clone());
@@ -14873,47 +14884,60 @@ pub(crate) fn handle_graphing_resource_graphs<B: SystemBackend>(
         (active, g.backend().resources())
     };
 
+    let store = openros_daemons::graphing::GraphingStore::load_live();
     let now_ts = unix_now_u32();
     let mut objs = Vec::new();
     if has_active_rule {
-        let mem_total_kib = res.total_memory_kib.min(u32::MAX as u64) as u32;
+        let mem_total_kib = if store.memory.total > 0 {
+            store.memory.total
+        } else {
+            res.total_memory_kib.min(u32::MAX as u64) as u32
+        };
         let mem_used_kib = res
             .total_memory_kib
             .saturating_sub(res.free_memory_kib)
             .min(u32::MAX as u64) as u32;
-        let cpu_pct = std::fs::read_to_string("/proc/loadavg")
-            .ok()
-            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
-            .map(|l| ((l * 100.0) / (res.cpu_count.max(1) as f64)).round().clamp(0.0, 100.0) as u32)
-            .unwrap_or(1);
-        let (hdd_total_kib, hdd_used_kib) = std::process::Command::new("df")
-            .args(["-k", "/rw"])
-            .output()
-            .or_else(|_| std::process::Command::new("df").args(["-k", "/"]).output())
-            .ok()
-            .and_then(|out| {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let line = s.lines().nth(1)?;
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                let tot = cols.get(1)?.parse::<u32>().ok()?;
-                let used = cols.get(2)?.parse::<u32>().ok()?;
-                Some((tot, used))
-            })
-            .unwrap_or((1024 * 1024, 64 * 1024));
+        let cpu_pct = store.cpu.daily.last().copied().unwrap_or(1);
+        let hdd_total_kib = if store.hdd.total > 0 {
+            store.hdd.total
+        } else {
+            1024 * 1024
+        };
+        let hdd_used_kib = store.hdd.daily.last().copied().unwrap_or(64 * 1024);
 
-        for (id, total, cur) in [
-            (1u32, 100u32, cpu_pct),
-            (2u32, mem_total_kib, mem_used_kib),
-            (3u32, hdd_total_kib, hdd_used_kib),
+        for (id, total, tf, fallback) in [
+            (1u32, 100u32, &store.cpu, cpu_pct),
+            (2u32, mem_total_kib, &store.memory, mem_used_kib),
+            (3u32, hdd_total_kib, &store.hdd, hdd_used_kib),
         ] {
             let mut o = M2Message::new();
             o.add_u32(STD_ID, id);
             o.add_u32(0x0C94, total);
-            let series = vec![cur; 24];
-            o.add_u32_array(0x5B, series.clone());
-            o.add_u32_array(0x5C, series.clone());
-            o.add_u32_array(0x5D, series.clone());
-            o.add_u32_array(0x5E, series);
+            let fb = [fallback];
+            let d = openros_daemons::graphing::pad_single_winbox(if tf.daily.is_empty() {
+                &fb
+            } else {
+                &tf.daily
+            });
+            let w = openros_daemons::graphing::pad_single_winbox(if tf.weekly.is_empty() {
+                &fb
+            } else {
+                &tf.weekly
+            });
+            let m = openros_daemons::graphing::pad_single_winbox(if tf.monthly.is_empty() {
+                &fb
+            } else {
+                &tf.monthly
+            });
+            let y = openros_daemons::graphing::pad_single_winbox(if tf.yearly.is_empty() {
+                &fb
+            } else {
+                &tf.yearly
+            });
+            o.add_u32_array(0x5B, d);
+            o.add_u32_array(0x5C, w);
+            o.add_u32_array(0x5D, m);
+            o.add_u32_array(0x5E, y);
             o.add_u32(0x65, now_ts);
             o.add_u32(0x66, 0);
             objs.push(o);

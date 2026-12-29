@@ -310,6 +310,14 @@ a{color:var(--accent);text-decoration:none}
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
           Advanced
         </button>
+        <button id="btn-graphs" title="MRTG / Graphing (/graphs)" onclick="location.href='/graphs/'">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 17 9 11 13 15 21 7"/><polyline points="14 7 21 7 21 14"/></svg>
+          Graphs
+        </button>
+        <button id="btn-userman" title="User Manager Portal (/userman)" onclick="location.href='/userman'">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          UserMan
+        </button>
         <button id="btn-terminal" onclick="toggleTerminal()">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           Terminal
@@ -462,6 +470,7 @@ const NAV = [
   { id:'files', label:'Files', icon:'files' },
   { id:'log', label:'Log', icon:'log' },
   { id:'tools', label:'Tools', icon:'tools', children:[
+    { id:'tools/graphing', label:'Graphing (MRTG)' },
     { id:'tools/ping', label:'Ping' },
     { id:'tools/traceroute', label:'Traceroute' },
     { id:'tools/torch', label:'Torch' },
@@ -1258,7 +1267,8 @@ const VIEWS = {
     ],
     actions:[
       { label:'Apply & Reload FreeRADIUS', fn:()=>reloadUserManager() },
-      { label:'Open Test Auth (radtest)', fn:()=>switchSubTab('overview') }
+      { label:'Open Test Auth (radtest)', fn:()=>switchSubTab('overview') },
+      { label:'Open /userman Portal', fn:()=>{ location.href='/userman'; } }
     ]
   },
 
@@ -1281,6 +1291,33 @@ const VIEWS = {
   'files': { title:'Files', icon:'files', tabs:[{ id:'list', label:'File List', kind:'files' }] },
   'log': { title:'Log', icon:'log', tabs:[{ id:'log', label:'Log', endpoint:'/rest/log', readonly:true, cols:[{k:'time',l:'Time'},{k:'topics',l:'Topics'},{k:'message',l:'Message'}] }] },
 
+  'tools/graphing': {
+    title:'Graphing (MRTG)', icon:'tools',
+    tabs:[
+      { id:'live', label:'Live Graphs (MRTG)', kind:'graphing_live' },
+      { id:'iface_rules', label:'Interface Rules', endpoint:'/rest/generic/tool/graphing/interface', cols:[
+        {k:'interface',l:'Interface'},{k:'allow-address',l:'Allow Address'},{k:'store-on-disk',l:'Store on Disk'},{k:'disabled',l:'Disabled'}
+      ], fields:[
+        {k:'interface',l:'Interface',def:'all',req:true},{k:'allow-address',l:'Allow Address',def:'0.0.0.0/0'},{k:'store-on-disk',l:'Store on Disk',type:'select',opts:['yes','no']},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']}
+      ]},
+      { id:'queue_rules', label:'Queue Rules', endpoint:'/rest/generic/tool/graphing/queue', cols:[
+        {k:'simple-queue',l:'Simple Queue'},{k:'allow-address',l:'Allow Address'},{k:'store-on-disk',l:'Store on Disk'},{k:'allow-target',l:'Allow Target'}
+      ], fields:[
+        {k:'simple-queue',l:'Simple Queue',def:'all',req:true},{k:'allow-address',l:'Allow Address',def:'0.0.0.0/0'},{k:'store-on-disk',l:'Store on Disk',type:'select',opts:['yes','no']},{k:'allow-target',l:'Allow Target',type:'select',opts:['yes','no']}
+      ]},
+      { id:'res_rules', label:'Resource Rules', endpoint:'/rest/generic/tool/graphing/resource', cols:[
+        {k:'allow-address',l:'Allow Address'},{k:'store-on-disk',l:'Store on Disk'},{k:'disabled',l:'Disabled'}
+      ], fields:[
+        {k:'allow-address',l:'Allow Address',def:'0.0.0.0/0'},{k:'store-on-disk',l:'Store on Disk',type:'select',opts:['yes','no']},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']}
+      ]},
+      { id:'settings', label:'Settings', kind:'singleton', endpoint:'/rest/generic/tool/graphing', fields:[
+        {k:'store-every',l:'Store Every',type:'select',opts:['5min','hour','24hours']},{k:'page-refresh',l:'Page Refresh (s)',def:'300'}
+      ]}
+    ],
+    actions:[
+      { label:'Open /graphs/ (Standalone)', fn:()=>{ location.href='/graphs/'; } }
+    ]
+  },
   'tools/ping': { title:'Ping', icon:'tools', tabs:[{ id:'ping', label:'Ping', kind:'tool_cmd', cmdPrefix:'/ping', fields:[{k:'address',l:'Ping To',def:'1.1.1.1',req:true},{k:'count',l:'Count',def:'4'}]}] },
   'tools/traceroute': { title:'Traceroute', icon:'tools', tabs:[{ id:'tr', label:'Traceroute', kind:'tool_cmd', cmdPrefix:'/tool traceroute', fields:[{k:'address',l:'Traceroute To',def:'8.8.8.8',req:true},{k:'count',l:'Count',def:'1'}]}] },
   'tools/torch': { title:'Torch', icon:'tools', tabs:[{ id:'torch', label:'Torch', kind:'tool_cmd', cmdPrefix:'/tool torch', fields:[{k:'interface',l:'Interface',def:'ether1',req:true},{k:'duration',l:'Duration (s)',def:'3'}]}] },
@@ -1654,6 +1691,8 @@ async function refreshCurrent(){
       await renderSecuritySbom();
     }else if(tab.kind === 'security_remediation'){
       await renderSecurityRemediation();
+    }else if(tab.kind === 'graphing_live'){
+      pane.innerHTML = `<iframe src="/graphs/?embed=1" style="width:100%;height:100%;min-height:calc(100vh - 115px);border:0;background:var(--bg-app)"></iframe>`;
     }else if(tab.kind === 'files'){
       await renderFilesView();
     }else if(tab.kind === 'tool_cmd'){

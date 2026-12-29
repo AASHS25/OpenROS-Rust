@@ -16,6 +16,7 @@ pub mod dhcp_server;
 pub mod dhcpv6;
 pub mod dns_proxy;
 pub mod eoip;
+pub mod graphing;
 pub mod mndp;
 pub mod mvrpd;
 pub mod netwatch;

@@ -1033,6 +1033,11 @@ pub fn run_unified_daemon(
             });
         }
 
+        // 4b2. MRTG / Graphing live time-series collector daemon
+        tokio::spawn(async move {
+            openros_daemons::graphing::run_graphing_loop().await;
+        });
+
         // 4c. Live CAPsMAN / CAPWAP Controller Daemon (UDP 5246 Control / UDP 5247 Data)
         {
             let cs = Arc::clone(&shared.capsman_state);

@@ -21,6 +21,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
+mod portals;
+
 const MAX_HTTP_BYTES: usize = 256 * 1024;
 const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
 
@@ -478,6 +480,11 @@ pub fn handle_http_request<B: SystemBackend>(
 
     // Embedded Hotspot Captive Portal login / status / logout / OS CNA redirects (unauthenticated)
     if let Some(resp) = handle_captive_portal_http(req, path_only, engine) {
+        return resp;
+    }
+
+    // MikroTik-compatible Web Portals: MRTG Graphing (/graphs/, /graph, /mrtg) & User Manager (/userman, /um)
+    if let Some(resp) = portals::handle_web_portals(req, path_only, engine) {
         return resp;
     }
 
