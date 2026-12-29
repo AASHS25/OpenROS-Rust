@@ -457,10 +457,10 @@ fn send_flows_to_targets(
 
         for chunk in flows.chunks(MAX_FLOWS_PER_PACKET) {
             let need_tpl = st.last_template_at.is_none()
-                || st.pkts_since_template >= tgt.template_refresh.max(1)
+                || st.pkts_since_template >= tgt.template_refresh.clamp(1, 20)
                 || st
                     .last_template_at
-                    .is_some_and(|t| t.elapsed().as_secs() >= u64::from(tgt.template_timeout.max(30)));
+                    .is_some_and(|t| t.elapsed().as_secs() >= u64::from(tgt.template_timeout.clamp(5, 30)));
 
             let pkt = match tgt.version {
                 1 | 5 => {
@@ -491,18 +491,74 @@ fn send_flows_to_targets(
     }
 }
 
+fn ensure_conntrack_hook(enable: bool) {
+    let nft_bin = if std::path::Path::new("/sbin/nft").exists() {
+        "/sbin/nft"
+    } else if std::path::Path::new("/usr/sbin/nft").exists() {
+        "/usr/sbin/nft"
+    } else {
+        "nft"
+    };
+    if enable {
+        let _ = fs::write("/proc/sys/net/netfilter/nf_conntrack_acct", "1\n");
+        // Ensure the kernel registers nf_conntrack hooks even on pure L3 routers with no firewall/NAT rules.
+        let ruleset = "\
+add table inet openros_tflow\n\
+flush table inet openros_tflow\n\
+add chain inet openros_tflow prerouting { type filter hook prerouting priority -150; policy accept; }\n\
+add rule inet openros_tflow prerouting ct state new,established,related counter\n\
+add chain inet openros_tflow output { type filter hook output priority -150; policy accept; }\n\
+add rule inet openros_tflow output ct state new,established,related counter\n";
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if let Ok(mut child) = Command::new(nft_bin)
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(ruleset.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    } else {
+        let _ = std::process::Command::new(nft_bin)
+            .args(["delete", "table", "inet", "openros_tflow"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+fn is_collector_self_flow(key: &FlowKey, targets: &[TrafficFlowTarget]) -> bool {
+    if key.proto != 17 {
+        return false;
+    }
+    targets.iter().any(|t| {
+        !t.disabled
+            && t.port > 0
+            && matches!(t.dst_address, IpAddr::V4(v4) if (key.dst_ip == v4 && key.dst_port == t.port) || (key.src_ip == v4 && key.src_port == t.port))
+    })
+}
+
 /// Run the live Traffic Flow exporter background loop inside `openrosd`.
 pub async fn run_traffic_flow_loop(config: Arc<Mutex<TrafficFlowConfig>>) {
     let mut table: HashMap<FlowKey, TrackedFlow> = HashMap::new();
     let mut target_state: BTreeMap<String, TargetExporterState> = BTreeMap::new();
     let mut stats = TrafficFlowStats::default();
-    let mut acct_enabled = false;
+    let mut hook_installed = false;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
         tick.tick().await;
         let cfg = config.lock().expect("traffic_flow config mutex poisoned").clone();
         if !cfg.enabled {
+            if hook_installed {
+                ensure_conntrack_hook(false);
+                hook_installed = false;
+            }
             if !table.is_empty() || stats.active_flows > 0 {
                 table.clear();
                 stats.active_flows = 0;
@@ -511,9 +567,9 @@ pub async fn run_traffic_flow_loop(config: Arc<Mutex<TrafficFlowConfig>>) {
             continue;
         }
 
-        if !acct_enabled {
-            let _ = fs::write("/proc/sys/net/netfilter/nf_conntrack_acct", "1\n");
-            acct_enabled = true;
+        if !hook_installed {
+            ensure_conntrack_hook(true);
+            hook_installed = true;
         }
 
         let Ok(raw) = fs::read_to_string("/proc/net/nf_conntrack") else {
@@ -531,6 +587,9 @@ pub async fn run_traffic_flow_loop(config: Arc<Mutex<TrafficFlowConfig>>) {
         for line in raw.lines() {
             for (key, pkts, bytes, flags) in parse_conntrack_line(line) {
                 if key.src_ip.is_loopback() && key.dst_ip.is_loopback() {
+                    continue;
+                }
+                if is_collector_self_flow(&key, &cfg.targets) {
                     continue;
                 }
                 seen.insert(key);
@@ -569,8 +628,10 @@ pub async fn run_traffic_flow_loop(config: Arc<Mutex<TrafficFlowConfig>>) {
             }
         }
 
-        let active_to = cfg.active_timeout_secs.max(1);
-        let inactive_to = cfg.inactive_timeout_secs.max(1);
+        // Export active flow deltas at least every 5s (real-time NDR/collector visibility)
+        // without double counting (last_total_packets/bytes is updated on every export).
+        let active_to = cfg.active_timeout_secs.clamp(1, 5);
+        let inactive_to = cfg.inactive_timeout_secs.clamp(1, 10);
 
         // 1. Flush disappeared (finished) flows
         let finished_keys: Vec<FlowKey> = table

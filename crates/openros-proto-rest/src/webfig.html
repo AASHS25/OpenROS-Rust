@@ -360,6 +360,7 @@ a{color:var(--accent);text-decoration:none}
   <div id="term-hdr">
     <span>OpenROS-Rust Interactive Terminal</span>
     <div style="display:flex;gap:6px">
+      <button id="term-stop-btn" class="btn" style="display:none;padding:2px 8px;background:#7f1d1d;color:#fecaca;border-color:#991b1b" onclick="stopTermStream()">Stop (^C)</button>
       <button class="btn" style="padding:2px 8px;background:#1e293b;color:#cbd5e1;border-color:#334155" onclick="document.getElementById('term-out').textContent=''">Clear</button>
       <button class="btn" style="padding:2px 8px;background:#1e293b;color:#cbd5e1;border-color:#334155" onclick="toggleTerminal()">Close</button>
     </div>
@@ -2994,8 +2995,29 @@ function toggleTerminal(){
   if(open) document.getElementById('term-in').focus();
 }
 
+let termAbortCtrl = null;
+
+function stopTermStream(){
+  if(termAbortCtrl){
+    termAbortCtrl.abort();
+    termAbortCtrl = null;
+    const out = document.getElementById('term-out');
+    out.textContent += '^C\n';
+    out.scrollTop = out.scrollHeight;
+  }
+  const btn = document.getElementById('term-stop-btn');
+  if(btn) btn.style.display = 'none';
+}
+
 async function termKey(ev){
   const inp = ev.target;
+  if(ev.ctrlKey && (ev.key === 'c' || ev.key === 'C')){
+    if(termAbortCtrl){
+      ev.preventDefault();
+      stopTermStream();
+    }
+    return;
+  }
   if(ev.key === 'ArrowUp'){
     ev.preventDefault();
     if(termHistory.length && termHistIdx < termHistory.length-1){
@@ -3013,21 +3035,58 @@ async function termKey(ev){
     return;
   }
   if(ev.key !== 'Enter') return;
+  if(termAbortCtrl){ stopTermStream(); }
   const cmd = inp.value.trim();
   if(!cmd) return;
   inp.value = '';
   termHistory.push(cmd);
   termHistIdx = -1;
   const out = document.getElementById('term-out');
+  const stopBtn = document.getElementById('term-stop-btn');
   out.textContent += `\n${document.getElementById('term-prompt').textContent} ${cmd}\n`;
+  out.scrollTop = out.scrollHeight;
+  termAbortCtrl = new AbortController();
+  if(stopBtn) stopBtn.style.display = '';
   try{
-    const r = await api('POST','/rest/exec',{command:cmd});
-    if(r.text) out.textContent += r.text + '\n';
+    const res = await fetch('/rest/exec/stream', {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Basic ' + btoa(creds.user + ':' + creds.pass),
+        'Content-Type': 'application/json',
+        'X-OpenROS-Request': '1'
+      },
+      body: JSON.stringify({command: cmd}),
+      signal: termAbortCtrl.signal
+    });
+    if(!res.ok){
+      const errTxt = await res.text();
+      out.textContent += `error: ${errTxt || res.statusText}\n`;
+    }else if(res.body && res.body.getReader){
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      while(true){
+        const {value, done} = await reader.read();
+        if(done) break;
+        if(value){
+          out.textContent += dec.decode(value, {stream: true}).replace(/\r/g, '');
+          out.scrollTop = out.scrollHeight;
+        }
+      }
+      const tail = dec.decode();
+      if(tail) out.textContent += tail;
+    }else{
+      out.textContent += await res.text();
+    }
     pollOverview();
   }catch(e){
-    out.textContent += `error: ${e.message}\n`;
+    if(e.name !== 'AbortError'){
+      out.textContent += `error: ${e.message}\n`;
+    }
+  }finally{
+    termAbortCtrl = null;
+    if(stopBtn) stopBtn.style.display = 'none';
+    out.scrollTop = out.scrollHeight;
   }
-  out.scrollTop = out.scrollHeight;
 }
 
 // ======================== Boot / Hash Init ========================

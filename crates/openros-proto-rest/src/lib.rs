@@ -1913,6 +1913,9 @@ where
         Some(mut req) => {
             req.headers
                 .insert("x-openros-peer-ip".into(), peer_addr.clone());
+            if req.method == "POST" && req.path == "/rest/exec/stream" {
+                return handle_streaming_exec(&req, &mut stream, &engine, &auth).await;
+            }
             handle_http_request(&req, &engine, &auth)
         }
         None => HttpResponse::json(
@@ -1922,6 +1925,184 @@ where
         ),
     };
     stream.write_all(&resp.to_wire_bytes()).await?;
+    stream.flush().await
+}
+
+struct ChildKillGuard(Arc<Mutex<Option<std::process::Child>>>);
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.lock()
+            && let Some(mut c) = g.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+async fn write_http_chunk<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    data: &[u8],
+) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let hdr = format!("{:x}\r\n", data.len());
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.write_all(data).await?;
+    stream.write_all(b"\r\n").await?;
+    stream.flush().await
+}
+
+async fn handle_streaming_exec<B: SystemBackend, S: AsyncWriteExt + Unpin>(
+    req: &HttpRequest,
+    stream: &mut S,
+    engine: &Arc<Mutex<Engine<B>>>,
+    auth: &Arc<Mutex<AuthStore>>,
+) -> io::Result<()> {
+    let Some(auth_hdr) = req.headers.get("authorization") else {
+        stream
+            .write_all(&HttpResponse::unauthorized().to_wire_bytes())
+            .await?;
+        return stream.flush().await;
+    };
+    let Some((user, pass)) = decode_basic_auth(auth_hdr) else {
+        stream
+            .write_all(&HttpResponse::unauthorized().to_wire_bytes())
+            .await?;
+        return stream.flush().await;
+    };
+    let auth_res = {
+        let guard = auth.lock().expect("auth mutex poisoned");
+        match guard.authenticate(&user, &pass, Policy::RestApi) {
+            Ok(canonical) if guard.has_policy(&canonical, Policy::Write) => Ok(canonical),
+            Ok(_) => Err(403u16),
+            Err(_) => Err(401u16),
+        }
+    };
+    let actor = match auth_res {
+        Ok(canonical) => canonical,
+        Err(403) => {
+            let resp = HttpResponse::json(
+                403,
+                "Forbidden",
+                &json!({"error": 403, "message": "not enough permissions"}),
+            );
+            stream.write_all(&resp.to_wire_bytes()).await?;
+            return stream.flush().await;
+        }
+        Err(_) => {
+            stream
+                .write_all(&HttpResponse::unauthorized().to_wire_bytes())
+                .await?;
+            return stream.flush().await;
+        }
+    };
+    if req.headers.get("x-openros-request").map(String::as_str) != Some("1") {
+        let resp = HttpResponse::json(
+            403,
+            "Forbidden",
+            &json!({"error": 403, "message": "Missing X-OpenROS-Request header"}),
+        );
+        stream.write_all(&resp.to_wire_bytes()).await?;
+        return stream.flush().await;
+    }
+    let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+        let resp = HttpResponse::json(
+            400,
+            "Bad Request",
+            &json!({"error": 400, "message": "expected JSON {\"command\":\"...\"}"}),
+        );
+        stream.write_all(&resp.to_wire_bytes()).await?;
+        return stream.flush().await;
+    };
+    let cmd = val
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.flush().await?;
+
+    let is_mock = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        g.backend().backend_name() == "mock"
+    };
+    if !is_mock
+        && let Some((program, args)) = openros_cli::parse_streaming_command(&cmd, &[])
+    {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let (run_prog, run_args) = openros_cli::wrap_with_pty(&program, &args);
+        match Command::new(&run_prog)
+            .args(&run_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                let child_arc = Arc::new(Mutex::new(Some(child)));
+                let _guard = ChildKillGuard(Arc::clone(&child_arc));
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+                if let Some(mut out) = stdout {
+                    let tx_out = tx.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 512];
+                        while let Ok(n) = out.read(&mut buf) {
+                            if n == 0 || tx_out.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                if let Some(mut err) = stderr {
+                    let tx_err = tx;
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 512];
+                        while let Ok(n) = err.read(&mut buf) {
+                            if n == 0 || tx_err.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                } else {
+                    drop(tx);
+                }
+
+                while let Some(chunk) = rx.recv().await {
+                    if write_http_chunk(stream, &chunk).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("error: failed to run {program}: {e}\n");
+                let _ = write_http_chunk(stream, msg.as_bytes()).await;
+            }
+        }
+    } else if !cmd.is_empty() {
+        let out_text = {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            match g.execute(&cmd, &actor) {
+                Ok(out) => out.text,
+                Err(e) => format!("error: {e}\n"),
+            }
+        };
+        if !out_text.is_empty() {
+            let _ = write_http_chunk(stream, out_text.as_bytes()).await;
+        }
+    }
+
+    stream.write_all(b"0\r\n\r\n").await?;
     stream.flush().await
 }
 

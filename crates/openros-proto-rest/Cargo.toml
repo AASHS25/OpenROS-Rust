@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 base64 = { workspace = true }
 openros-auth = { path = "../openros-auth" }
+openros-cli = { path = "../openros-cli" }
 openros-daemons = { path = "../openros-daemons" }
 openros-engine = { path = "../openros-engine" }
 openros-firewall = { path = "../openros-firewall" }

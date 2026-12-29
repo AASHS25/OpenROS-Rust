@@ -532,6 +532,11 @@ if [ -x /usr/bin/tcpdump ]; then
     mkdir -p "$ROOTFS_DIR/usr/bin"
     bundle_bin_with_libs /usr/bin/tcpdump "$ROOTFS_DIR/usr/bin/tcpdump"
 fi
+if [ -x /usr/bin/script ]; then
+    log "Bundling util-linux script for real PTY live-streaming in WinBox/WebFig terminals..."
+    mkdir -p "$ROOTFS_DIR/usr/bin"
+    bundle_bin_with_libs /usr/bin/script "$ROOTFS_DIR/usr/bin/script"
+fi
 
 # Generate embedded CycloneDX SBOM (/etc/openros/sbom.json) for WebFig System -> Security & CVE/KEV
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/scripts/cve_kev_audit.py" ]; then
@@ -834,49 +839,61 @@ chmod +x "$ROOTFS_DIR/sbin/init"
 
 mksquashfs "$ROOTFS_DIR" "$OUT/system.sqfs" -comp xz -noappend -quiet
 
-log "Assembling hybrid BIOS/UEFI ISO (${ISO_NAME})..."
-mkdir -p "$ISO_DIR/boot/isolinux" "$ISO_DIR/EFI/BOOT"
-cp "$VMLINUZ" "$ISO_DIR/boot/vmlinuz"
-cp "$OUT/initramfs.cpio.xz" "$ISO_DIR/boot/initramfs.cpio.xz"
-cp "$OUT/system.sqfs" "$ISO_DIR/boot/system.sqfs"
-cp "$HERE/isolinux.cfg" "$ISO_DIR/boot/isolinux/isolinux.cfg"
+if [ "${SKIP_ISO:-0}" = "1" ]; then
+    log "Skipping ISO assembly (SKIP_ISO=1); preparing UEFI loader for .orospkg..."
+    mkdir -p "$ISO_DIR/EFI/BOOT"
+    if command -v grub-mkstandalone >/dev/null 2>&1; then
+        grub-mkstandalone -O x86_64-efi \
+            --locales="" --themes="" --fonts="" \
+            --modules="part_msdos part_gpt fat iso9660 ext2 normal linux configfile search search_fs_file search_label test true all_video efi_gop efi_uga" \
+            -o "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" \
+            "boot/grub/grub.cfg=$HERE/grub.cfg"
+    fi
+else
+    log "Assembling hybrid BIOS/UEFI ISO (${ISO_NAME})..."
+    mkdir -p "$ISO_DIR/boot/isolinux" "$ISO_DIR/EFI/BOOT"
+    cp "$VMLINUZ" "$ISO_DIR/boot/vmlinuz"
+    cp "$OUT/initramfs.cpio.xz" "$ISO_DIR/boot/initramfs.cpio.xz"
+    cp "$OUT/system.sqfs" "$ISO_DIR/boot/system.sqfs"
+    cp "$HERE/isolinux.cfg" "$ISO_DIR/boot/isolinux/isolinux.cfg"
 
-ISOLINUX_BIN="/usr/lib/ISOLINUX/isolinux.bin"
-LDLINUX_C32="/usr/lib/syslinux/modules/bios/ldlinux.c32"
-[ -f "$ISOLINUX_BIN" ] || die "Missing $ISOLINUX_BIN (install isolinux)"
-[ -f "$LDLINUX_C32" ] || die "Missing $LDLINUX_C32 (install syslinux-common)"
-cp "$ISOLINUX_BIN" "$LDLINUX_C32" "$ISO_DIR/boot/isolinux/"
+    ISOLINUX_BIN="/usr/lib/ISOLINUX/isolinux.bin"
+    LDLINUX_C32="/usr/lib/syslinux/modules/bios/ldlinux.c32"
+    [ -f "$ISOLINUX_BIN" ] || die "Missing $ISOLINUX_BIN (install isolinux)"
+    [ -f "$LDLINUX_C32" ] || die "Missing $LDLINUX_C32 (install syslinux-common)"
+    cp "$ISOLINUX_BIN" "$LDLINUX_C32" "$ISO_DIR/boot/isolinux/"
 
-XORRISO_EFI_ARGS=()
-if command -v grub-mkstandalone >/dev/null 2>&1 && command -v mkfs.vfat >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1; then
-    grub-mkstandalone -O x86_64-efi \
-        --locales="" --themes="" --fonts="" \
-        --modules="part_msdos part_gpt fat iso9660 ext2 normal linux configfile search search_fs_file search_label test true all_video efi_gop efi_uga" \
-        -o "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" \
-        "boot/grub/grub.cfg=$HERE/grub.cfg"
-    EFI_BYTES="$(stat -c%s "$ISO_DIR/EFI/BOOT/BOOTX64.EFI")"
-    EFI_MB=$(( (EFI_BYTES / 1048576) + 4 ))
-    [ "$EFI_MB" -lt 8 ] && EFI_MB=8
-    truncate -s "${EFI_MB}M" "$ISO_DIR/boot/efiboot.img"
-    mkfs.vfat -n OPENROSEFI "$ISO_DIR/boot/efiboot.img" >/dev/null
-    mmd -i "$ISO_DIR/boot/efiboot.img" ::/EFI ::/EFI/BOOT
-    mcopy -i "$ISO_DIR/boot/efiboot.img" "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
-    XORRISO_EFI_ARGS=(-eltorito-alt-boot -e boot/efiboot.img -no-emul-boot -isohybrid-gpt-basdat)
+    XORRISO_EFI_ARGS=()
+    if command -v grub-mkstandalone >/dev/null 2>&1 && command -v mkfs.vfat >/dev/null 2>&1 && command -v mcopy >/dev/null 2>&1; then
+        grub-mkstandalone -O x86_64-efi \
+            --locales="" --themes="" --fonts="" \
+            --modules="part_msdos part_gpt fat iso9660 ext2 normal linux configfile search search_fs_file search_label test true all_video efi_gop efi_uga" \
+            -o "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" \
+            "boot/grub/grub.cfg=$HERE/grub.cfg"
+        EFI_BYTES="$(stat -c%s "$ISO_DIR/EFI/BOOT/BOOTX64.EFI")"
+        EFI_MB=$(( (EFI_BYTES / 1048576) + 4 ))
+        [ "$EFI_MB" -lt 8 ] && EFI_MB=8
+        truncate -s "${EFI_MB}M" "$ISO_DIR/boot/efiboot.img"
+        mkfs.vfat -n OPENROSEFI "$ISO_DIR/boot/efiboot.img" >/dev/null
+        mmd -i "$ISO_DIR/boot/efiboot.img" ::/EFI ::/EFI/BOOT
+        mcopy -i "$ISO_DIR/boot/efiboot.img" "$ISO_DIR/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+        XORRISO_EFI_ARGS=(-eltorito-alt-boot -e boot/efiboot.img -no-emul-boot -isohybrid-gpt-basdat)
+    fi
+
+    ISOHDPFX="/usr/lib/ISOLINUX/isohdpfx.bin"
+    XORRISO_MBR_ARGS=()
+    [ -f "$ISOHDPFX" ] && XORRISO_MBR_ARGS=(-isohybrid-mbr "$ISOHDPFX")
+
+    xorriso -as mkisofs \
+        -o "$OUT/$ISO_NAME" \
+        "${XORRISO_MBR_ARGS[@]}" \
+        -b boot/isolinux/isolinux.bin \
+        -c boot/isolinux/boot.cat \
+        -no-emul-boot -boot-load-size 4 -boot-info-table \
+        "${XORRISO_EFI_ARGS[@]}" \
+        -R -J -V "OPENROS-RUST" \
+        "$ISO_DIR"
 fi
-
-ISOHDPFX="/usr/lib/ISOLINUX/isohdpfx.bin"
-XORRISO_MBR_ARGS=()
-[ -f "$ISOHDPFX" ] && XORRISO_MBR_ARGS=(-isohybrid-mbr "$ISOHDPFX")
-
-xorriso -as mkisofs \
-    -o "$OUT/$ISO_NAME" \
-    "${XORRISO_MBR_ARGS[@]}" \
-    -b boot/isolinux/isolinux.bin \
-    -c boot/isolinux/boot.cat \
-    -no-emul-boot -boot-load-size 4 -boot-info-table \
-    "${XORRISO_EFI_ARGS[@]}" \
-    -R -J -V "OPENROS-RUST" \
-    "$ISO_DIR"
 
 PKG_NAME="openros-rust-${PKG_VERSION}-x86_64.orospkg"
 log "Building in-place upgrade package (${PKG_NAME})..."
@@ -903,12 +920,18 @@ EOF
 tar -cf "$OUT/$PKG_NAME" -C "$PKG_STAGE" "${PKG_FILES[@]}"
 rm -rf "$PKG_STAGE"
 
-(cd "$OUT" && sha256sum "$ISO_NAME" "$PKG_NAME" > SHA256SUMS)
-ISO_MB="$(du -m "$OUT/$ISO_NAME" | awk '{print $1}')"
 PKG_MB="$(du -m "$OUT/$PKG_NAME" | awk '{print $1}')"
-log "ISO built: $OUT/$ISO_NAME (${ISO_MB} MiB)"
-log "Upgrade package built: $OUT/$PKG_NAME (${PKG_MB} MiB)"
-ls -lh "$OUT/$ISO_NAME" "$OUT/$PKG_NAME" "$OUT/SHA256SUMS"
+if [ "${SKIP_ISO:-0}" = "1" ]; then
+    (cd "$OUT" && sha256sum "$PKG_NAME" > SHA256SUMS)
+    log "Upgrade package built (ISO skipped): $OUT/$PKG_NAME (${PKG_MB} MiB)"
+    ls -lh "$OUT/$PKG_NAME" "$OUT/SHA256SUMS"
+else
+    (cd "$OUT" && sha256sum "$ISO_NAME" "$PKG_NAME" > SHA256SUMS)
+    ISO_MB="$(du -m "$OUT/$ISO_NAME" | awk '{print $1}')"
+    log "ISO built: $OUT/$ISO_NAME (${ISO_MB} MiB)"
+    log "Upgrade package built: $OUT/$PKG_NAME (${PKG_MB} MiB)"
+    ls -lh "$OUT/$ISO_NAME" "$OUT/$PKG_NAME" "$OUT/SHA256SUMS"
+fi
 
 if [ "${BUILD_EXTRA_PKGS:-0}" = "1" ] && [ -x "$HERE/build-all-extra-pkgs.sh" ]; then
     log "Building modular extra packages (BUILD_EXTRA_PKGS=1)..."

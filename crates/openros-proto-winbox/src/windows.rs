@@ -14131,3 +14131,811 @@ pub(crate) fn handle_upnp_settings<B: SystemBackend>(
         _ => base_reply(msg),
     }
 }
+
+// ======================== Tools -> Graphing ([25, *]) ========================
+
+fn encode_graphing_allow_addr(o: &mut M2Message, addr: &str) {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() || trimmed == "0.0.0.0/0" {
+        o.add_u32(0x01, 0);
+        o.add_u32(0x02, 0);
+        return;
+    }
+    if let Some((ip_str, pfx_str)) = trimmed.split_once('/') {
+        if let Ok(ip4) = ip_str.parse::<Ipv4Addr>() {
+            let pfx = pfx_str.parse::<u32>().unwrap_or(32).min(32);
+            o.add_u32(0x01, ipv4_to_le_u32(ip4));
+            o.add_u32(0x02, pfx);
+            return;
+        }
+        if let Ok(ip6) = ip_str.parse::<std::net::Ipv6Addr>() {
+            let pfx = pfx_str.parse::<u32>().unwrap_or(128).min(128);
+            o.add_ip6(0x05, ip6.octets());
+            o.add_u32(0x06, pfx);
+            return;
+        }
+    } else if let Ok(ip4) = trimmed.parse::<Ipv4Addr>() {
+        o.add_u32(0x01, ipv4_to_le_u32(ip4));
+        o.add_u32(0x02, 32);
+        return;
+    }
+    o.add_u32(0x01, 0);
+    o.add_u32(0x02, 0);
+}
+
+fn decode_graphing_allow_addr(msg: &M2Message) -> Option<String> {
+    if let Some(ip4_raw) = msg.get_u32(0x01) {
+        let pfx = msg.get_u32(0x02).unwrap_or(0).min(32);
+        return Some(format!("{}/{pfx}", le_u32_to_ipv4(ip4_raw)));
+    }
+    if let Some(ip6_raw) = msg.get_ip6(0x05) {
+        let pfx = msg.get_u32(0x06).unwrap_or(0).min(128);
+        return Some(format!("{}/{pfx}", std::net::Ipv6Addr::from(ip6_raw)));
+    }
+    None
+}
+
+fn encode_graphing_iface_rule(
+    idx: usize,
+    r: &std::collections::BTreeMap<String, String>,
+    ifaces: &[openros_sys::InterfaceRecord],
+) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    o.add_u32(STD_ID, id);
+    let iface_name = r.get("interface").map(String::as_str).unwrap_or("all");
+    let iface_id = if iface_name.eq_ignore_ascii_case("all") || iface_name.is_empty() {
+        0
+    } else {
+        ifaces
+            .iter()
+            .position(|i| i.name == iface_name)
+            .map(|p| (p + 1) as u32)
+            .unwrap_or(0)
+    };
+    o.add_u32(0x04, iface_id);
+    encode_graphing_allow_addr(
+        &mut o,
+        r.get("allow-address").map(String::as_str).unwrap_or("0.0.0.0/0"),
+    );
+    o.add_bool(
+        0x03,
+        r.get("store-on-disk").map(String::as_str) != Some("no"),
+    );
+    o.add_bool(
+        STD_DISABLED,
+        r.get("disabled").map(String::as_str) == Some("yes"),
+    );
+    o
+}
+
+/// Tools -> Graphing -> Interface Rules (`[25, 3]`)
+pub(crate) fn handle_graphing_interface_rules<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "tool/graphing/interface";
+    match cmd {
+        STD_LIST => {
+            let (rows, ifaces) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic(TABLE),
+                    g.backend().list_interfaces(),
+                )
+            };
+            let objs = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| encode_graphing_iface_rule(i, r, &ifaces))
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            let (rows, ifaces) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic(TABLE),
+                    g.backend().list_interfaces(),
+                )
+            };
+            if let Some((i, r)) = rows.iter().enumerate().find(|(idx, r)| {
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((*idx + 1) as u32);
+                ids.contains(&id)
+            }) {
+                let mut rep = base_reply(msg);
+                rep.fields
+                    .extend(encode_graphing_iface_rule(i, r, &ifaces).fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Interface graphing rule not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        STD_ADD | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
+            let mut fields = std::collections::BTreeMap::new();
+            if let Some(ifc_id) = msg.get_u32(0x04) {
+                let name = if ifc_id == 0 {
+                    "all".to_string()
+                } else {
+                    ifaces
+                        .get((ifc_id - 1) as usize)
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| "all".to_string())
+                };
+                fields.insert("interface".into(), name);
+            } else if cmd == STD_ADD {
+                fields.insert("interface".into(), "all".into());
+            }
+            if let Some(addr) = decode_graphing_allow_addr(msg) {
+                fields.insert("allow-address".into(), addr);
+            } else if cmd == STD_ADD {
+                fields.insert("allow-address".into(), "0.0.0.0/0".into());
+            }
+            if let Some(v) = msg.get_bool(0x03) {
+                fields.insert("store-on-disk".into(), if v { "yes" } else { "no" }.into());
+            } else if cmd == STD_ADD {
+                fields.insert("store-on-disk".into(), "yes".into());
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                fields.insert("disabled".into(), if dis { "yes" } else { "no" }.into());
+            }
+            if cmd == STD_ADD {
+                match g.add_generic_entry(TABLE, fields) {
+                    Ok(row_id) => {
+                        let mut rep = base_reply(msg);
+                        rep.add_u32(STD_ID, stable_obj_id(&row_id));
+                        rep
+                    }
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                }
+            } else {
+                let ids = msg.get_target_ids();
+                let rows = g.backend().list_generic(TABLE);
+                for (idx, r) in rows.iter().enumerate() {
+                    let id = r
+                        .get(".id")
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or((idx + 1) as u32);
+                    if ids.contains(&id)
+                        && let Some(raw_id) = r.get(".id")
+                    {
+                        let _ = g.set_generic_entry(TABLE, raw_id, fields.clone());
+                    }
+                }
+                base_reply(msg)
+            }
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic(TABLE);
+            for (idx, r) in rows.iter().enumerate() {
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 1) as u32);
+                if ids.contains(&id)
+                    && let Some(raw_id) = r.get(".id")
+                {
+                    let _ = g.remove_generic_entry(TABLE, raw_id);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+fn encode_graphing_queue_rule(
+    idx: usize,
+    r: &std::collections::BTreeMap<String, String>,
+    queues: &[std::collections::BTreeMap<String, String>],
+) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    o.add_u32(STD_ID, id);
+    let q_name = r.get("simple-queue").map(String::as_str).unwrap_or("all");
+    let q_id = if q_name.eq_ignore_ascii_case("all") || q_name.is_empty() {
+        0
+    } else {
+        queues
+            .iter()
+            .enumerate()
+            .find(|(_, q)| q.get("name").map(String::as_str) == Some(q_name))
+            .map(|(qi, q)| {
+                q.get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((qi + 1) as u32)
+            })
+            .unwrap_or(0)
+    };
+    o.add_u32(0x04, q_id);
+    encode_graphing_allow_addr(
+        &mut o,
+        r.get("allow-address").map(String::as_str).unwrap_or("0.0.0.0/0"),
+    );
+    o.add_bool(
+        0x03,
+        r.get("store-on-disk").map(String::as_str) != Some("no"),
+    );
+    o.add_bool(
+        0x0A,
+        r.get("allow-target").map(String::as_str) != Some("no"),
+    );
+    o.add_bool(
+        STD_DISABLED,
+        r.get("disabled").map(String::as_str) == Some("yes"),
+    );
+    o
+}
+
+/// Tools -> Graphing -> Queue Rules (`[25, 2]`)
+pub(crate) fn handle_graphing_queue_rules<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "tool/graphing/queue";
+    match cmd {
+        STD_LIST => {
+            let (rows, queues) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic(TABLE),
+                    g.backend().list_generic("queue/simple"),
+                )
+            };
+            let objs = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| encode_graphing_queue_rule(i, r, &queues))
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            let (rows, queues) = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                (
+                    g.backend().list_generic(TABLE),
+                    g.backend().list_generic("queue/simple"),
+                )
+            };
+            if let Some((i, r)) = rows.iter().enumerate().find(|(idx, r)| {
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((*idx + 1) as u32);
+                ids.contains(&id)
+            }) {
+                let mut rep = base_reply(msg);
+                rep.fields
+                    .extend(encode_graphing_queue_rule(i, r, &queues).fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Queue graphing rule not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        STD_ADD | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let queues = g.backend().list_generic("queue/simple");
+            let mut fields = std::collections::BTreeMap::new();
+            if let Some(qid) = msg.get_u32(0x04) {
+                let name = if qid == 0 {
+                    "all".to_string()
+                } else {
+                    queues
+                        .iter()
+                        .enumerate()
+                        .find(|(qi, q)| {
+                            q.get(".id")
+                                .map(|s| stable_obj_id(s))
+                                .unwrap_or((*qi + 1) as u32)
+                                == qid
+                        })
+                        .and_then(|(_, q)| q.get("name").cloned())
+                        .unwrap_or_else(|| "all".to_string())
+                };
+                fields.insert("simple-queue".into(), name);
+            } else if cmd == STD_ADD {
+                fields.insert("simple-queue".into(), "all".into());
+            }
+            if let Some(addr) = decode_graphing_allow_addr(msg) {
+                fields.insert("allow-address".into(), addr);
+            } else if cmd == STD_ADD {
+                fields.insert("allow-address".into(), "0.0.0.0/0".into());
+            }
+            if let Some(v) = msg.get_bool(0x03) {
+                fields.insert("store-on-disk".into(), if v { "yes" } else { "no" }.into());
+            } else if cmd == STD_ADD {
+                fields.insert("store-on-disk".into(), "yes".into());
+            }
+            if let Some(v) = msg.get_bool(0x0A) {
+                fields.insert("allow-target".into(), if v { "yes" } else { "no" }.into());
+            } else if cmd == STD_ADD {
+                fields.insert("allow-target".into(), "yes".into());
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                fields.insert("disabled".into(), if dis { "yes" } else { "no" }.into());
+            }
+            if cmd == STD_ADD {
+                match g.add_generic_entry(TABLE, fields) {
+                    Ok(row_id) => {
+                        let mut rep = base_reply(msg);
+                        rep.add_u32(STD_ID, stable_obj_id(&row_id));
+                        rep
+                    }
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                }
+            } else {
+                let ids = msg.get_target_ids();
+                let rows = g.backend().list_generic(TABLE);
+                for (idx, r) in rows.iter().enumerate() {
+                    let id = r
+                        .get(".id")
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or((idx + 1) as u32);
+                    if ids.contains(&id)
+                        && let Some(raw_id) = r.get(".id")
+                    {
+                        let _ = g.set_generic_entry(TABLE, raw_id, fields.clone());
+                    }
+                }
+                base_reply(msg)
+            }
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic(TABLE);
+            for (idx, r) in rows.iter().enumerate() {
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 1) as u32);
+                if ids.contains(&id)
+                    && let Some(raw_id) = r.get(".id")
+                {
+                    let _ = g.remove_generic_entry(TABLE, raw_id);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+fn encode_graphing_resource_rule(
+    idx: usize,
+    r: &std::collections::BTreeMap<String, String>,
+) -> M2Message {
+    let mut o = M2Message::new();
+    let id = r
+        .get(".id")
+        .map(|s| stable_obj_id(s))
+        .unwrap_or((idx + 1) as u32);
+    o.add_u32(STD_ID, id);
+    encode_graphing_allow_addr(
+        &mut o,
+        r.get("allow-address").map(String::as_str).unwrap_or("0.0.0.0/0"),
+    );
+    o.add_bool(
+        0x03,
+        r.get("store-on-disk").map(String::as_str) != Some("no"),
+    );
+    o.add_bool(
+        STD_DISABLED,
+        r.get("disabled").map(String::as_str) == Some("yes"),
+    );
+    o
+}
+
+/// Tools -> Graphing -> Resource Rules (`[25, 5]`)
+pub(crate) fn handle_graphing_resource_rules<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "tool/graphing/resource";
+    match cmd {
+        STD_LIST => {
+            let rows = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE);
+            let objs = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| encode_graphing_resource_rule(i, r))
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            let rows = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE);
+            if let Some((i, r)) = rows.iter().enumerate().find(|(idx, r)| {
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((*idx + 1) as u32);
+                ids.contains(&id)
+            }) {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(encode_graphing_resource_rule(i, r).fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Resource graphing rule not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        STD_ADD | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut fields = std::collections::BTreeMap::new();
+            if let Some(addr) = decode_graphing_allow_addr(msg) {
+                fields.insert("allow-address".into(), addr);
+            } else if cmd == STD_ADD {
+                fields.insert("allow-address".into(), "0.0.0.0/0".into());
+            }
+            if let Some(v) = msg.get_bool(0x03) {
+                fields.insert("store-on-disk".into(), if v { "yes" } else { "no" }.into());
+            } else if cmd == STD_ADD {
+                fields.insert("store-on-disk".into(), "yes".into());
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                fields.insert("disabled".into(), if dis { "yes" } else { "no" }.into());
+            }
+            if cmd == STD_ADD {
+                match g.add_generic_entry(TABLE, fields) {
+                    Ok(row_id) => {
+                        let mut rep = base_reply(msg);
+                        rep.add_u32(STD_ID, stable_obj_id(&row_id));
+                        rep
+                    }
+                    Err(e) => error_reply(msg, ERR_FAILED, &e),
+                }
+            } else {
+                let ids = msg.get_target_ids();
+                let rows = g.backend().list_generic(TABLE);
+                for (idx, r) in rows.iter().enumerate() {
+                    let id = r
+                        .get(".id")
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or((idx + 1) as u32);
+                    if ids.contains(&id)
+                        && let Some(raw_id) = r.get(".id")
+                    {
+                        let _ = g.set_generic_entry(TABLE, raw_id, fields.clone());
+                    }
+                }
+                base_reply(msg)
+            }
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic(TABLE);
+            for (idx, r) in rows.iter().enumerate() {
+                let id = r
+                    .get(".id")
+                    .map(|s| stable_obj_id(s))
+                    .unwrap_or((idx + 1) as u32);
+                if ids.contains(&id)
+                    && let Some(raw_id) = r.get(".id")
+                {
+                    let _ = g.remove_generic_entry(TABLE, raw_id);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+/// Tools -> Graphing -> Graphing Settings (`[25, 10]`)
+pub(crate) fn handle_graphing_settings<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    const TABLE: &str = "tool/graphing";
+    match cmd {
+        STD_ITEM_GET | STD_GET => {
+            let row = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let mut rep = base_reply(msg);
+            let store_every = match row.get("store-every").map(String::as_str) {
+                Some("hour") => 2,
+                Some("24hours") | Some("24 hours") => 3,
+                _ => 1, // 5 min
+            };
+            rep.add_u32(0x01, store_every);
+            let refresh = row
+                .get("page-refresh")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(300);
+            rep.add_u32(0x04, refresh);
+            rep
+        }
+        STD_ITEM_SET | STD_SET => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut fields = g
+                .backend()
+                .list_generic(TABLE)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(v) = msg.get_u32(0x01) {
+                let s = match v {
+                    2 => "hour",
+                    3 => "24hours",
+                    _ => "5min",
+                };
+                fields.insert("store-every".into(), s.into());
+            }
+            if let Some(v) = msg.get_u32(0x04) {
+                fields.insert("page-refresh".into(), v.to_string());
+            }
+            if let Err(e) = g.set_generic_singleton(TABLE, fields) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            base_reply(msg)
+        }
+        STD_LIST => list_reply(msg, Vec::new()),
+        _ => base_reply(msg),
+    }
+}
+
+fn unix_now_u32() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0)
+}
+
+/// Tools -> Graphing -> Interface Graphs (`[25, 4]`, read-only live graphs)
+pub(crate) fn handle_graphing_interface_graphs<B: SystemBackend>(
+    session: &mut SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let (rules, ifaces) = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        (
+            g.backend().list_generic("tool/graphing/interface"),
+            g.backend().list_interfaces(),
+        )
+    };
+    let active_rules: Vec<&str> = rules
+        .iter()
+        .filter(|r| r.get("disabled").map(String::as_str) != Some("yes"))
+        .map(|r| r.get("interface").map(String::as_str).unwrap_or("all"))
+        .collect();
+
+    let now_ts = unix_now_u32();
+    let mut objs = Vec::new();
+    for (idx, ifc) in ifaces.iter().enumerate() {
+        let matched = active_rules
+            .iter()
+            .any(|rule| rule.eq_ignore_ascii_case("all") || *rule == ifc.name);
+        if !matched {
+            continue;
+        }
+        let id = (idx + 1) as u32;
+        let (rx_bps, tx_bps) = session
+            .iface_prev_stats
+            .get(&ifc.name)
+            .map(|s| {
+                (
+                    s.rx_bps.min(u32::MAX as u64) as u32,
+                    s.tx_bps.min(u32::MAX as u64) as u32,
+                )
+            })
+            .unwrap_or((0, 0));
+
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, id);
+        let series: Vec<u32> = std::iter::repeat_n([rx_bps, tx_bps], 24)
+            .flatten()
+            .collect();
+        o.add_u32_array(0x5B, series.clone());
+        o.add_u32_array(0x5C, series.clone());
+        o.add_u32_array(0x5D, series.clone());
+        o.add_u32_array(0x5E, series);
+        o.add_u32(0x65, now_ts);
+        o.add_u32(0x66, 0);
+        objs.push(o);
+    }
+
+    match cmd {
+        STD_LIST => list_reply(msg, objs),
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            if let Some(o) = objs
+                .into_iter()
+                .find(|o| o.get_u32(STD_ID).is_some_and(|id| ids.contains(&id)))
+            {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(o.fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Interface graph not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        _ => base_reply(msg),
+    }
+}
+
+/// Tools -> Graphing -> Queue Graphs (`[25, 1]`, read-only live graphs)
+pub(crate) fn handle_graphing_queue_graphs<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let (rules, queues) = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        (
+            g.backend().list_generic("tool/graphing/queue"),
+            g.backend().list_generic("queue/simple"),
+        )
+    };
+    let active_rules: Vec<&str> = rules
+        .iter()
+        .filter(|r| r.get("disabled").map(String::as_str) != Some("yes"))
+        .map(|r| r.get("simple-queue").map(String::as_str).unwrap_or("all"))
+        .collect();
+
+    let now_ts = unix_now_u32();
+    let mut objs = Vec::new();
+    for (idx, q) in queues.iter().enumerate() {
+        let qname = q.get("name").map(String::as_str).unwrap_or("");
+        let matched = active_rules
+            .iter()
+            .any(|rule| rule.eq_ignore_ascii_case("all") || *rule == qname);
+        if !matched {
+            continue;
+        }
+        let id = q
+            .get(".id")
+            .map(|s| stable_obj_id(s))
+            .unwrap_or((idx + 1) as u32);
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, id);
+        let series = vec![0u32; 48];
+        o.add_u32_array(0x5B, series.clone());
+        o.add_u32_array(0x5C, series.clone());
+        o.add_u32_array(0x5D, series.clone());
+        o.add_u32_array(0x5E, series);
+        o.add_u32(0x65, now_ts);
+        o.add_u32(0x66, 0);
+        objs.push(o);
+    }
+
+    match cmd {
+        STD_LIST => list_reply(msg, objs),
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            if let Some(o) = objs
+                .into_iter()
+                .find(|o| o.get_u32(STD_ID).is_some_and(|id| ids.contains(&id)))
+            {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(o.fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Queue graph not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        _ => base_reply(msg),
+    }
+}
+
+/// Tools -> Graphing -> Resource Graphs (`[25, 6]`, read-only live CPU/Memory/HDD graphs)
+pub(crate) fn handle_graphing_resource_graphs<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let (has_active_rule, res) = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        let rules = g.backend().list_generic("tool/graphing/resource");
+        let active = rules
+            .iter()
+            .any(|r| r.get("disabled").map(String::as_str) != Some("yes"));
+        (active, g.backend().resources())
+    };
+
+    let now_ts = unix_now_u32();
+    let mut objs = Vec::new();
+    if has_active_rule {
+        let mem_total_kib = res.total_memory_kib.min(u32::MAX as u64) as u32;
+        let mem_used_kib = res
+            .total_memory_kib
+            .saturating_sub(res.free_memory_kib)
+            .min(u32::MAX as u64) as u32;
+        let cpu_pct = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .map(|l| ((l * 100.0) / (res.cpu_count.max(1) as f64)).round().clamp(0.0, 100.0) as u32)
+            .unwrap_or(1);
+        let (hdd_total_kib, hdd_used_kib) = std::process::Command::new("df")
+            .args(["-k", "/rw"])
+            .output()
+            .or_else(|_| std::process::Command::new("df").args(["-k", "/"]).output())
+            .ok()
+            .and_then(|out| {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let line = s.lines().nth(1)?;
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                let tot = cols.get(1)?.parse::<u32>().ok()?;
+                let used = cols.get(2)?.parse::<u32>().ok()?;
+                Some((tot, used))
+            })
+            .unwrap_or((1024 * 1024, 64 * 1024));
+
+        for (id, total, cur) in [
+            (1u32, 100u32, cpu_pct),
+            (2u32, mem_total_kib, mem_used_kib),
+            (3u32, hdd_total_kib, hdd_used_kib),
+        ] {
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, id);
+            o.add_u32(0x0C94, total);
+            let series = vec![cur; 24];
+            o.add_u32_array(0x5B, series.clone());
+            o.add_u32_array(0x5C, series.clone());
+            o.add_u32_array(0x5D, series.clone());
+            o.add_u32_array(0x5E, series);
+            o.add_u32(0x65, now_ts);
+            o.add_u32(0x66, 0);
+            objs.push(o);
+        }
+    }
+
+    match cmd {
+        STD_LIST => list_reply(msg, objs),
+        STD_GET => {
+            let ids = msg.get_target_ids();
+            if let Some(o) = objs
+                .into_iter()
+                .find(|o| o.get_u32(STD_ID).is_some_and(|id| ids.contains(&id)))
+            {
+                let mut rep = base_reply(msg);
+                rep.fields.extend(o.fields);
+                rep
+            } else {
+                error_reply(msg, ERR_NO_ITEM, "Resource graph not found")
+            }
+        }
+        STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
+        _ => base_reply(msg),
+    }
+}

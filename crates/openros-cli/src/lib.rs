@@ -165,6 +165,158 @@ pub fn longest_common_prefix(items: &[String]) -> String {
     prefix.to_string()
 }
 
+/// Parse a RouterOS CLI line into an external OS command that should be streamed
+/// live (stdout/stderr in real time, interruptible with Ctrl+C) instead of buffered.
+///
+/// Supports:
+/// - `!<shell command>` -> `sh -c <cmd>`
+/// - `/ping`, `ping`, `/tool ping`, `/tool/ping` -> `ping ...` (continuous unless `count=` is set)
+/// - `/traceroute`, `traceroute`, `/tool traceroute`, `/tool/traceroute` -> `traceroute ...`
+pub fn parse_streaming_command(line: &str, ctx: &[String]) -> Option<(String, Vec<String>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(shell_cmd) = trimmed.strip_prefix('!') {
+        let sc = shell_cmd.trim();
+        if sc.is_empty() {
+            return None;
+        }
+        return Some(("sh".to_string(), vec!["-c".to_string(), sc.to_string()]));
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let first = tokens.first().copied()?;
+    let (kind, arg_start) = match first {
+        "/ping" | "ping" | "/tool/ping" | "tool/ping" => ("ping", 1),
+        "/traceroute" | "traceroute" | "/tool/traceroute" | "tool/traceroute" => ("traceroute", 1),
+        "/tool" | "tool" => match tokens.get(1).copied() {
+            Some("ping") => ("ping", 2),
+            Some("traceroute") => ("traceroute", 2),
+            _ => return None,
+        },
+        _ if ctx.len() == 1 && ctx[0] == "tool" && first == "ping" => ("ping", 1),
+        _ if ctx.len() == 1 && ctx[0] == "tool" && first == "traceroute" => ("traceroute", 1),
+        _ => return None,
+    };
+
+    let mut host: Option<String> = None;
+    let mut count: Option<u32> = None;
+    let mut size: Option<u32> = None;
+    let mut iface: Option<String> = None;
+    let mut max_hops: u32 = 15;
+    let mut proto_udp = false;
+
+    for tok in &tokens[arg_start..] {
+        if let Some((k, v)) = tok.split_once('=') {
+            let v = v.trim_matches('"');
+            match k {
+                "address" => host = Some(v.to_string()),
+                "count" => count = v.parse::<u32>().ok(),
+                "size" => size = v.parse::<u32>().ok(),
+                "interface" | "src-address" => iface = Some(v.to_string()),
+                "max-hops" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        max_hops = n.clamp(1, 30);
+                    }
+                }
+                "protocol" => {
+                    proto_udp = v.eq_ignore_ascii_case("udp");
+                }
+                _ => {}
+            }
+        } else if host.is_none() && !tok.starts_with('-') {
+            host = Some((*tok).to_string());
+        }
+    }
+
+    let host = host?;
+    if kind == "ping" {
+        let mut args = Vec::new();
+        if let Some(c) = count {
+            args.push("-c".to_string());
+            args.push(c.clamp(1, 1000).to_string());
+        }
+        args.push("-W".to_string());
+        args.push("2".to_string());
+        if let Some(s) = size {
+            args.push("-s".to_string());
+            args.push(s.clamp(16, 1472).to_string());
+        }
+        if let Some(ifc) = iface {
+            args.push("-I".to_string());
+            args.push(ifc);
+        }
+        args.push(host);
+        Some(("ping".to_string(), args))
+    } else {
+        let bin = if std::path::Path::new("/usr/bin/traceroute").exists() {
+            "/usr/bin/traceroute".to_string()
+        } else {
+            "traceroute".to_string()
+        };
+        let mut args = Vec::new();
+        if !proto_udp && bin == "/usr/bin/traceroute" {
+            args.push("-I".to_string());
+        }
+        args.extend([
+            "-n".to_string(),
+            "-w".to_string(),
+            "2".to_string(),
+            "-q".to_string(),
+            "1".to_string(),
+            "-m".to_string(),
+            max_hops.to_string(),
+        ]);
+        if let Some(ifc) = iface {
+            args.push("-i".to_string());
+            args.push(ifc);
+        }
+        args.push(host);
+        Some((bin, args))
+    }
+}
+
+/// Wrap an external command with `util-linux`'s `/usr/bin/script -qef -c ... /dev/null`
+/// when available so the child runs inside a real PTY (`isatty(1) == 1`) and libc
+/// programs like `iperf3`, `tcpdump`, `curl`, `awk`, and `python` flush output
+/// line-by-line immediately instead of block-buffering 4 KiB until process exit.
+pub fn wrap_with_pty(program: &str, args: &[String]) -> (String, Vec<String>) {
+    if !std::path::Path::new("/usr/bin/script").exists() {
+        return (program.to_string(), args.to_vec());
+    }
+    let cmd_str = if program == "sh" && args.len() == 2 && args[0] == "-c" {
+        args[1].clone()
+    } else {
+        let mut parts = Vec::with_capacity(args.len() + 1);
+        parts.push(shell_quote(program));
+        for a in args {
+            parts.push(shell_quote(a));
+        }
+        parts.join(" ")
+    };
+    (
+        "/usr/bin/script".to_string(),
+        vec![
+            "-qef".to_string(),
+            "-c".to_string(),
+            cmd_str,
+            "/dev/null".to_string(),
+        ],
+    )
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b':' | b'=' | b','))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// Abstract session interface implemented by both local [`Engine`] and unified daemon IPC clients.
 pub trait CliSession {
     fn backend_label(&self) -> String;
@@ -1445,6 +1597,23 @@ pub fn run_interactive_session<S: CliSession>(session: &mut S) -> io::Result<()>
                 }
                 if !trimmed.is_empty() {
                     let _ = rl.add_history_entry(trimmed);
+                }
+                if session.backend_label() != "mock"
+                    && let Some((program, args)) =
+                        parse_streaming_command(trimmed, &session.current_context())
+                {
+                    let _ = stdout.flush();
+                    match std::process::Command::new(&program)
+                        .args(&args)
+                        .stdin(std::process::Stdio::inherit())
+                        .stdout(std::process::Stdio::inherit())
+                        .stderr(std::process::Stdio::inherit())
+                        .status()
+                    {
+                        Ok(_) => {}
+                        Err(err) => writeln!(stdout, "{RED_BOLD}error:{RESET} failed to run {program}: {err}")?,
+                    }
+                    continue;
                 }
                 match session.execute_line(trimmed) {
                     Ok(text) => {

@@ -192,6 +192,85 @@ async fn read_encrypted_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     }
 }
 
+struct TerminalStream {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+}
+
+impl TerminalStream {
+    fn spawn(program: &str, args: &[String]) -> Result<Self, String> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let (run_prog, run_args) = openros_cli::wrap_with_pty(program, args);
+        let mut child = Command::new(&run_prog)
+            .args(&run_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to start {program}: {e}"))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+
+        if let Some(mut out) = stdout {
+            let tx_out = tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                while let Ok(n) = out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx_out.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        if let Some(mut err) = stderr {
+            let tx_err = tx;
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                while let Ok(n) = err.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx_err.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+        } else {
+            drop(tx);
+        }
+
+        Ok(Self {
+            rx,
+            child: child_arc,
+        })
+    }
+
+    fn stop(&self) {
+        if let Ok(mut g) = self.child.lock()
+            && let Some(mut c) = g.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn reap(&self) {
+        if let Ok(mut g) = self.child.lock()
+            && let Some(mut c) = g.take()
+        {
+            let _ = c.wait();
+        }
+    }
+}
+
 struct TerminalChannel {
     target: Vec<u32>,
     line_buf: String,
@@ -201,6 +280,7 @@ struct TerminalChannel {
     history: Vec<String>,
     history_idx: Option<usize>,
     esc_state: u8,
+    active_stream: Option<TerminalStream>,
 }
 
 #[derive(Clone, Copy)]
@@ -378,10 +458,20 @@ async fn handle_client<B: SystemBackend>(
 
     let mut session = SessionState::new(srp.username);
     let mut last_poll = Instant::now();
+    let mut last_sub_poll = Instant::now();
 
-    // Encrypted M2 command/reply loop with 1-second live subscription push notifications
+    // Encrypted M2 command/reply loop with 60ms terminal live streaming & 1s subscription push notifications
     loop {
-        let wait = Duration::from_secs(1).saturating_sub(last_poll.elapsed());
+        let has_active_term = session
+            .terminals
+            .values()
+            .any(|t| t.active_stream.is_some());
+        let poll_interval = if has_active_term {
+            Duration::from_millis(60)
+        } else {
+            Duration::from_secs(1)
+        };
+        let wait = poll_interval.saturating_sub(last_poll.elapsed());
         let mut peek_buf = [0u8; 1];
         match tokio::time::timeout(wait, stream.peek(&mut peek_buf)).await {
             Ok(Ok(0)) => break, // clean EOF
@@ -426,6 +516,10 @@ async fn handle_client<B: SystemBackend>(
                     || (to == [17] && (0x80001..=0x80005).contains(&cmd));
                 if is_mutation {
                     replies.extend(collect_subscription_events(&mut session, &engine));
+                    last_sub_poll = Instant::now();
+                }
+                if has_active_term {
+                    replies.extend(drain_terminal_streams(&mut session, &engine));
                 }
                 for reply in replies {
                     let wire_plain = reply.encode();
@@ -440,7 +534,11 @@ async fn handle_client<B: SystemBackend>(
             Ok(Err(_)) => break,
             Err(_) => {
                 last_poll = Instant::now();
-                let events = collect_subscription_events(&mut session, &engine);
+                let mut events = drain_terminal_streams(&mut session, &engine);
+                if last_sub_poll.elapsed() >= Duration::from_secs(1) {
+                    last_sub_poll = Instant::now();
+                    events.extend(collect_subscription_events(&mut session, &engine));
+                }
                 for ev in events {
                     let wire_plain = ev.encode();
                     let mut iv = [0u8; 16];
@@ -451,6 +549,11 @@ async fn handle_client<B: SystemBackend>(
                     }
                 }
             }
+        }
+    }
+    for term in session.terminals.values() {
+        if let Some(s) = &term.active_stream {
+            s.stop();
         }
     }
     for task in session.live_tasks.values() {
@@ -1049,6 +1152,14 @@ fn dispatch_message<B: SystemBackend>(
         ([119, 1], _) => vec![windows::handle_traffic_generator(session, msg, cmd, engine)],
         ([40], _) => vec![windows::handle_email(session, msg, cmd, engine)],
         ([45, 1], _) => vec![windows::handle_packet_sniffer_settings(msg, cmd, engine)],
+        // Tools -> Graphing ([25, 1..=10]): Interface/Queue/Resource Rules, Settings & Live Graphs
+        ([25, 1], _) => vec![windows::handle_graphing_queue_graphs(msg, cmd, engine)],
+        ([25, 2], _) => vec![windows::handle_graphing_queue_rules(msg, cmd, engine)],
+        ([25, 3], _) => vec![windows::handle_graphing_interface_rules(msg, cmd, engine)],
+        ([25, 4], _) => vec![windows::handle_graphing_interface_graphs(session, msg, cmd, engine)],
+        ([25, 5], _) => vec![windows::handle_graphing_resource_rules(msg, cmd, engine)],
+        ([25, 6], _) => vec![windows::handle_graphing_resource_graphs(msg, cmd, engine)],
+        ([25, 10], _) => vec![windows::handle_graphing_settings(msg, cmd, engine)],
         // IP -> Traffic Flow Settings ([97, 1]) & Targets ([97, 2]), IP -> UPnP ([28, 0])
         ([97, 1], _) => vec![windows::handle_traffic_flow_settings(msg, cmd, engine)],
         ([97, 2], _) => vec![windows::handle_traffic_flow_targets(msg, cmd, engine)],
@@ -4093,6 +4204,7 @@ fn handle_terminal<B: SystemBackend>(
                     history: Vec::new(),
                     history_idx: None,
                     esc_state: 0,
+                    active_stream: None,
                 },
             );
             let mut rep = base_reply(msg);
@@ -4128,6 +4240,21 @@ fn handle_terminal<B: SystemBackend>(
 
             let mut out_bytes = Vec::new();
             for &b in input {
+                // If a live-streaming command is currently running, only Ctrl+C interrupts it
+                if chan.active_stream.is_some() {
+                    if b == 0x03 {
+                        if let Some(s) = chan.active_stream.take() {
+                            s.stop();
+                        }
+                        let guard = engine.lock().expect("engine mutex poisoned");
+                        let prompt = guard.prompt_for_context(&session.username, &chan.ctx);
+                        out_bytes.extend_from_slice(b"^C\r\n");
+                        out_bytes.extend_from_slice(
+                            openros_cli::format_colored_prompt(&prompt).as_bytes(),
+                        );
+                    }
+                    continue;
+                }
                 // Handle ANSI CSI escape sequences (Up/Down arrow history)
                 if chan.esc_state == 1 {
                     chan.esc_state = if b == b'[' { 2 } else { 0 };
@@ -4238,14 +4365,36 @@ fn handle_terminal<B: SystemBackend>(
                         let cmd_line = std::mem::take(&mut chan.line_buf);
                         chan.history_idx = None;
                         let trimmed = cmd_line.trim();
-                        let mut guard = engine.lock().expect("engine mutex poisoned");
-                        if !trimmed.is_empty() {
-                            if chan.history.last().map(String::as_str) != Some(trimmed) {
-                                chan.history.push(trimmed.to_string());
-                                if chan.history.len() > 200 {
-                                    chan.history.remove(0);
+                        if !trimmed.is_empty()
+                            && chan.history.last().map(String::as_str) != Some(trimmed)
+                        {
+                            chan.history.push(trimmed.to_string());
+                            if chan.history.len() > 200 {
+                                chan.history.remove(0);
+                            }
+                        }
+                        let is_mock = {
+                            let guard = engine.lock().expect("engine mutex poisoned");
+                            guard.backend().backend_name() == "mock"
+                        };
+                        if !is_mock
+                            && let Some((program, args)) =
+                                openros_cli::parse_streaming_command(trimmed, &chan.ctx)
+                        {
+                            match TerminalStream::spawn(&program, &args) {
+                                Ok(stream) => {
+                                    chan.active_stream = Some(stream);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    out_bytes.extend_from_slice(
+                                        format!("\x1b[1;31merror:\x1b[0m {err}\r\n").as_bytes(),
+                                    );
                                 }
                             }
+                        }
+                        let mut guard = engine.lock().expect("engine mutex poisoned");
+                        if !trimmed.is_empty() {
                             match openros_script::execute_cli_line(
                                 &mut chan.vm,
                                 &mut guard,
@@ -4334,13 +4483,70 @@ fn handle_terminal<B: SystemBackend>(
         }
         MEPTY_RESIZE => Vec::new(),
         MEPTY_LOGOUT => {
-            if let Some(handle) = msg.get_u32(STD_ID) {
-                session.terminals.remove(&handle);
+            if let Some(handle) = msg.get_u32(STD_ID)
+                && let Some(chan) = session.terminals.remove(&handle)
+                && let Some(s) = chan.active_stream
+            {
+                s.stop();
             }
             Vec::new()
         }
         _ => vec![error_reply(msg, ERR_UNSUPPORTED, "Unsupported terminal action")],
     }
+}
+
+fn drain_terminal_streams<B: SystemBackend>(
+    session: &mut SessionState,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> Vec<M2Message> {
+    let mut events = Vec::new();
+    for (&handle, chan) in &mut session.terminals {
+        let mut out_bytes = Vec::new();
+        let mut finished = false;
+        if let Some(stream) = &chan.active_stream {
+            loop {
+                match stream.rx.try_recv() {
+                    Ok(chunk) => {
+                        let mut prev = 0u8;
+                        for &b in &chunk {
+                            if b == b'\n' && prev != b'\r' {
+                                out_bytes.extend_from_slice(b"\r\n");
+                            } else {
+                                out_bytes.push(b);
+                            }
+                            prev = b;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if finished {
+            if let Some(s) = chan.active_stream.take() {
+                s.reap();
+            }
+            let guard = engine.lock().expect("engine mutex poisoned");
+            let prompt = guard.prompt_for_context(&session.username, &chan.ctx);
+            out_bytes.extend_from_slice(openros_cli::format_colored_prompt(&prompt).as_bytes());
+        }
+        if !out_bytes.is_empty() {
+            let send_offset = chan.offset;
+            chan.offset = chan.offset.wrapping_add(out_bytes.len() as u32);
+            let mut ev = M2Message::new();
+            ev.add_u32_array(SYS_TO, chan.target.clone());
+            ev.add_u32_array(SYS_FROM, vec![76]);
+            ev.add_u32(SYS_CMD, MEPTY_DATA);
+            ev.add_u32(STD_ID, handle);
+            ev.add_u32(0x03, send_offset);
+            ev.add_raw(0x02, out_bytes);
+            events.push(ev);
+        }
+    }
+    events
 }
 
 fn handle_safemode_buttons<B: SystemBackend>(
