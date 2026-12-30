@@ -337,7 +337,14 @@ pub const MENUS: &[MenuSpec] = &[
     MenuSpec {
         path: "tool/sniffer",
         singleton: true,
-        columns: &["interface", "file-name", "filter-ip-address", "filter-port", "running"],
+        columns: &[
+            "interface",
+            "file-name",
+            "filter-ip-address",
+            "filter-port",
+            "filter-mac-protocol",
+            "running",
+        ],
         verbs: &["print", "set", "start", "stop"],
         description: "Packet sniffer capture to .pcap",
     },

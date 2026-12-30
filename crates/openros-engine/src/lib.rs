@@ -2535,6 +2535,9 @@ impl<B: SystemBackend> Engine<B> {
                 if let Some(p) = saved.get("filter-port").filter(|s| !s.is_empty()) {
                     expr_parts.push(format!("port {p}"));
                 }
+                if let Some(mp) = saved.get("filter-mac-protocol").filter(|s| !s.is_empty()) {
+                    expr_parts.push(format!("ether proto {mp}"));
+                }
                 if !expr_parts.is_empty() {
                     args.push(expr_parts.join(" and "));
                 }

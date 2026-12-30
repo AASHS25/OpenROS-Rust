@@ -692,26 +692,14 @@ fn spawn_iface_romon_rx(ifname: String, state: Arc<Mutex<RomonState>>) {
             if !enabled {
                 return;
             }
-            let tcpdump_bin = if std::path::Path::new("/usr/bin/tcpdump").exists() {
-                "/usr/bin/tcpdump"
-            } else if std::path::Path::new("/usr/sbin/tcpdump").exists() {
-                "/usr/sbin/tcpdump"
-            } else {
-                "tcpdump"
-            };
+            let rx_bin = "/sbin/openros-romon-rx";
+            if !std::path::Path::new(rx_bin).exists() {
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
 
-            let child = Command::new(tcpdump_bin)
-                .args([
-                    "-i",
-                    &ifname,
-                    "-U",
-                    "-n",
-                    "-s",
-                    "256",
-                    "-w",
-                    "-",
-                    "ether proto 0x88bf or (vlan and ether proto 0x88bf)",
-                ])
+            let child = Command::new(rx_bin)
+                .arg(&ifname)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn();
@@ -727,33 +715,10 @@ fn spawn_iface_romon_rx(ifname: String, state: Arc<Mutex<RomonState>>) {
                 continue;
             };
 
-            // Read 24-byte pcap global header
-            let mut ghdr = [0u8; 24];
-            if stdout.read_exact(&mut ghdr).is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                std::thread::sleep(Duration::from_secs(3));
-                continue;
-            }
-            let le = ghdr[0..4] == [0xD4, 0xC3, 0xB2, 0xA1]
-                || ghdr[0..4] == [0x4D, 0x3C, 0xB2, 0xA1];
-            let linktype = if le {
-                u32::from_le_bytes([ghdr[20], ghdr[21], ghdr[22], ghdr[23]])
-            } else {
-                u32::from_be_bytes([ghdr[20], ghdr[21], ghdr[22], ghdr[23]])
-            };
-
-            let mut phdr = [0u8; 16];
-            let mut buf = vec![0u8; 512];
-            while stdout.read_exact(&mut phdr).is_ok() {
-                let incl_len = if le {
-                    u32::from_le_bytes([phdr[8], phdr[9], phdr[10], phdr[11]]) as usize
-                } else {
-                    u32::from_be_bytes([phdr[8], phdr[9], phdr[10], phdr[11]]) as usize
-                };
-                if incl_len > buf.len() {
-                    buf.resize(incl_len.min(65536), 0);
-                }
+            let mut len_hdr = [0u8; 2];
+            let mut buf = vec![0u8; 2048];
+            while stdout.read_exact(&mut len_hdr).is_ok() {
+                let incl_len = u16::from_be_bytes(len_hdr) as usize;
                 if incl_len == 0
                     || incl_len > buf.len()
                     || stdout.read_exact(&mut buf[..incl_len]).is_err()
@@ -767,7 +732,7 @@ fn spawn_iface_romon_rx(ifname: String, state: Arc<Mutex<RomonState>>) {
                 }
 
                 if let Some((eth_src, payload)) =
-                    extract_romon_from_packet(linktype, &buf[..incl_len])
+                    extract_romon_from_packet(1, &buf[..incl_len])
                     && let Some(frame) = decode_romon_payload(eth_src, payload)
                 {
                     let now = now_epoch();
