@@ -232,9 +232,73 @@ impl<B: SystemBackend> Engine<B> {
         self.revision
     }
 
+    /// Fast O(1) fingerprint of log state so WinBox 4 subscription polls skip reading/encoding
+    /// when no new log entries or daemon log bytes have arrived.
+    pub fn log_fingerprint(&self) -> (u32, usize, u64, u64) {
+        if self.backend.backend_name() == "mock" {
+            return (self.next_log_id, self.logs.len(), 0, 0);
+        }
+        let daemon_len = std::fs::metadata("/run/openrosd.log")
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let syslog_len = std::fs::metadata("/run/openros-syslog.log")
+            .map(|m| m.len())
+            .unwrap_or(0);
+        (self.next_log_id, self.logs.len(), daemon_len, syslog_len)
+    }
+
+    /// Read at most the last `max_bytes` from `path` (O(1) seek) and return up to `max_lines`
+    /// non-empty lines along with a stable offset-based line index and file mtime epoch.
+    fn read_log_tail(path: &str, max_bytes: u64, max_lines: usize) -> (u32, Vec<(u32, String)>) {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return (0, Vec::new());
+        };
+        let Ok(meta) = f.metadata() else {
+            return (0, Vec::new());
+        };
+        let len = meta.len();
+        if len == 0 {
+            return (0, Vec::new());
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+            .unwrap_or_else(now_epoch_u32);
+        let start = len.saturating_sub(max_bytes);
+        if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+            return (mtime, Vec::new());
+        }
+        let mut buf = Vec::with_capacity((len - start) as usize);
+        if f.read_to_end(&mut buf).is_err() {
+            return (mtime, Vec::new());
+        }
+        let text = String::from_utf8_lossy(&buf);
+        // If we seeked mid-line, drop the partial first line.
+        let slice = if start > 0 {
+            text.find('\n').map(|i| &text[i + 1..]).unwrap_or("")
+        } else {
+            &text
+        };
+        let mut offset = start as u32;
+        let mut lines = Vec::new();
+        for raw_line in slice.lines() {
+            let line_len = raw_line.len() as u32 + 1;
+            let trimmed = raw_line.trim();
+            if !trimmed.is_empty() {
+                lines.push((offset, trimmed.to_string()));
+            }
+            offset = offset.saturating_add(line_len);
+        }
+        let skip = lines.len().saturating_sub(max_lines);
+        (mtime, lines.into_iter().skip(skip).collect())
+    }
+
     /// Structured log entries with stable monotonic IDs and UTC epoch timestamps (for WinBox 4 `[3,4]`).
     pub fn log_entries_structured(&self) -> Vec<(u32, u32, String, String)> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.logs.len() + 128);
         for entry in &self.logs {
             out.push((
                 entry.id,
@@ -243,29 +307,57 @@ impl<B: SystemBackend> Engine<B> {
                 entry.message.clone(),
             ));
         }
-        if self.backend.backend_name() != "mock"
-            && let Ok(raw) = std::fs::read_to_string("/run/openrosd.log")
-        {
-            let all_lines: Vec<(usize, &str)> = raw
-                .lines()
-                .enumerate()
-                .filter(|(_, l)| !l.trim().is_empty())
-                .collect();
-            let skip = all_lines.len().saturating_sub(40);
-            for (line_no, line) in all_lines.into_iter().skip(skip) {
-                let msg = line.trim();
+        if self.backend.backend_name() != "mock" {
+            // Fast O(1) tail read of /run/openrosd.log (last 32 KiB, up to 100 lines),
+            // skipping WinBox auth lines already recorded in `self.logs` to prevent duplicates.
+            let (dmtime, dlines) = Self::read_log_tail("/run/openrosd.log", 32 * 1024, 100);
+            let daemon_epoch = if dmtime > 0 { dmtime } else { self.boot_epoch };
+            for (byte_off, msg) in dlines {
+                if msg.starts_with("openros-winbox: WinBox [") {
+                    continue;
+                }
                 let topic = if msg.contains("winbox") {
                     "winbox,info"
+                } else if msg.contains("error") || msg.contains("failed") {
+                    "system,error"
                 } else {
                     "system,info"
                 };
                 out.push((
-                    100_001u32.saturating_add(line_no as u32),
-                    self.boot_epoch,
+                    100_001u32.saturating_add(byte_off & 0x00FF_FFFF),
+                    daemon_epoch,
                     topic.to_string(),
-                    msg.to_string(),
+                    msg,
                 ));
             }
+            // Fast O(1) tail read of /run/openros-syslog.log (VPN/PPPoE/DHCP/system daemons)
+            let (smtime, slines) = Self::read_log_tail("/run/openros-syslog.log", 32 * 1024, 100);
+            let syslog_epoch = if smtime > 0 { smtime } else { self.boot_epoch };
+            for (byte_off, msg) in slines {
+                let topic = if msg.contains("pppoe") {
+                    "pppoe,info"
+                } else if msg.contains("pppd") || msg.contains("xl2tpd") || msg.contains("pptp") {
+                    "ppp,info"
+                } else if msg.contains("dhcp") || msg.contains("udhcpc") {
+                    "dhcp,info"
+                } else if msg.contains("bird") || msg.contains("bgp") {
+                    "bgp,info"
+                } else if msg.contains("ospf") {
+                    "ospf,info"
+                } else if msg.contains("charon") || msg.contains("ipsec") {
+                    "ipsec,info"
+                } else {
+                    "system,info"
+                };
+                out.push((
+                    20_000_001u32.saturating_add(byte_off & 0x00FF_FFFF),
+                    syslog_epoch,
+                    topic.to_string(),
+                    msg,
+                ));
+            }
+            // Keep chronological order so WinBox 4 ordered table displays newest entries at the bottom
+            out.sort_by_key(|(id, epoch, _, _)| (*epoch, *id));
         }
         out
     }
@@ -276,7 +368,7 @@ impl<B: SystemBackend> Engine<B> {
 
     pub fn record_log(&mut self, topics: &str, message: impl Into<String>) {
         let msg_str = message.into();
-        if self.logs.len() >= 500 {
+        if self.logs.len() >= 1000 {
             self.logs.pop_front();
         }
         let id = self.next_log_id;

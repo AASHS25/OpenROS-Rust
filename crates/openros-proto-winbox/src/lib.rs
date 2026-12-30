@@ -330,6 +330,8 @@ pub(crate) struct SessionState {
     next_terminal: u32,
     /// Active table subscriptions: `(table_path, client_target) -> { obj_id -> encoded_hash }`.
     subscriptions: BTreeMap<(Vec<u32>, Vec<u32>), BTreeMap<u32, Vec<u8>>>,
+    /// Cached log fingerprint for `[3, 4]` so 1s subscription ticks skip work when no logs changed.
+    last_log_fingerprint: Option<(u32, usize, u64, u64)>,
     /// Previous interface counter sample + cached steady rate for live Tx/Rx bps & pps.
     iface_prev_stats: BTreeMap<String, IfaceRateSample>,
     /// Per-interface baseline counters set by `Reset Traffic Counters` (`cmd=10`).
@@ -361,6 +363,7 @@ impl SessionState {
             terminals: BTreeMap::new(),
             next_terminal: 1,
             subscriptions: BTreeMap::new(),
+            last_log_fingerprint: None,
             iface_prev_stats: BTreeMap::new(),
             iface_counter_offsets: BTreeMap::new(),
             iface_autoneg: BTreeMap::new(),
@@ -641,6 +644,77 @@ pub(crate) fn stable_obj_id(raw: &str) -> u32 {
     let h = Sha256::digest(raw.as_bytes());
     let n = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x7FFF_FFFF;
     if n == 0 { 1 } else { n }
+}
+
+pub(crate) fn list_reply_chunked(msg: &M2Message, mut objs: Vec<M2Message>) -> Vec<M2Message> {
+    let wanted_ids = msg.get_target_ids();
+    if !wanted_ids.is_empty() && !wanted_ids.iter().all(|&id| id == 0 || id == u32::MAX) {
+        objs.retain(|o| {
+            o.get_u32(STD_ID)
+                .is_some_and(|id| wanted_ids.contains(&id))
+        });
+    }
+    let total_count = objs.len() as u32;
+    let limit = msg
+        .get_u32(0x00FE_0018) // STD_LIMIT
+        .filter(|&n| n > 0)
+        .unwrap_or(1000)
+        .min(1000) as usize;
+    let was_truncated = objs.len() > limit;
+    let mut limited: Vec<M2Message> = objs.into_iter().take(limit).collect();
+    if was_truncated && let Some(last) = limited.last_mut() {
+        for (k, v) in &mut last.fields {
+            if *k == (crate::m2::STD_NEXT & 0x00FF_FFFF) {
+                *v = crate::m2::M2Value::U32(u32::MAX);
+            }
+        }
+    }
+    let want_fresh = msg.get_u32(STD_FLAGS).unwrap_or(0) & 0x2000_0000 != 0;
+
+    if limited.is_empty() {
+        let mut rep = base_reply(msg);
+        rep.add_u32(STD_COUNT, 0);
+        rep.add_msg_array(STD_OBJECTS, Vec::new());
+        if want_fresh {
+            rep.add_msg(STD_FRESH, M2Message::new());
+        }
+        rep.add_bool(STD_FINISHED, true);
+        return vec![rep];
+    }
+
+    let mut chunks: Vec<Vec<M2Message>> = Vec::new();
+    let mut batch = Vec::new();
+    let mut body_bytes = 0usize;
+    for o in limited {
+        let sz = o.encode().len() + 6;
+        if body_bytes + sz > 44_000 && !batch.is_empty() {
+            chunks.push(std::mem::take(&mut batch));
+            body_bytes = 0;
+        }
+        body_bytes += sz;
+        batch.push(o);
+    }
+    if !batch.is_empty() {
+        chunks.push(batch);
+    }
+
+    let last_idx = chunks.len() - 1;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_COUNT, total_count);
+            rep.add_msg_array(STD_OBJECTS, chunk);
+            if i == last_idx {
+                if want_fresh {
+                    rep.add_msg(STD_FRESH, M2Message::new());
+                }
+                rep.add_bool(STD_FINISHED, true);
+            }
+            rep
+        })
+        .collect()
 }
 
 pub(crate) fn list_reply(msg: &M2Message, mut objs: Vec<M2Message>) -> M2Message {
@@ -995,15 +1069,19 @@ fn list_objects_for_path<B: SystemBackend>(
     synth.add_u32_array(SYS_FROM, vec![0, 0]);
     synth.add_u32(SYS_CMD, STD_LIST);
     let replies = dispatch_message(session, &synth, engine);
-    let first = replies.into_iter().next()?;
-    for (k, v) in first.fields {
-        if k == (STD_OBJECTS & 0x00FF_FFFF)
-            && let crate::m2::M2Value::MsgArray(objs) = v
-        {
-            return Some(objs);
+    let mut all_objs = Vec::new();
+    let mut found_any = false;
+    for rep in replies {
+        for (k, v) in rep.fields {
+            if k == (STD_OBJECTS & 0x00FF_FFFF)
+                && let crate::m2::M2Value::MsgArray(objs) = v
+            {
+                found_any = true;
+                all_objs.extend(objs);
+            }
         }
     }
-    None
+    found_any.then_some(all_objs)
 }
 
 fn collect_subscription_events<B: SystemBackend>(
@@ -1020,6 +1098,16 @@ fn collect_subscription_events<B: SystemBackend>(
     let mut path_data: BTreeMap<Vec<u32>, Vec<M2Message>> = BTreeMap::new();
     let mut item_paths: std::collections::BTreeSet<Vec<u32>> = std::collections::BTreeSet::new();
     for path in unique_paths {
+        if path == [3, 4] {
+            let fp = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .log_fingerprint();
+            if session.last_log_fingerprint == Some(fp) {
+                continue;
+            }
+            session.last_log_fingerprint = Some(fp);
+        }
         if item_snapshot_for_path(&path, engine).is_some() {
             item_paths.insert(path);
         } else if let Some(objs) = list_objects_for_path(session, &path, engine) {
@@ -1327,7 +1415,7 @@ fn dispatch_message<B: SystemBackend>(
         ([14, 5], _) => vec![windows::handle_dns_adlist(session, msg, cmd, engine)],
         ([14, 6], _) => vec![windows::handle_dns_forwarders(session, msg, cmd, engine)],
         // Log ([3, 4], [3, 3] topics, [3, 5] buffers) & Logging Actions ([3, 1]) / Rules ([3, 2])
-        ([3, 3] | [3, 4] | [3, 5], _) => vec![windows::handle_log(msg, cmd, to, engine)],
+        ([3, 3] | [3, 4] | [3, 5], _) => windows::handle_log(msg, cmd, to, engine),
         ([3, 1], _) => vec![windows::handle_logging_actions(session, msg, cmd, engine)],
         ([3, 2], _) => vec![windows::handle_logging_rules(session, msg, cmd, engine)],
         // Files ([72], [72, 5])

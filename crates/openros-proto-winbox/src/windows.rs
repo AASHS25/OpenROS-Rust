@@ -3924,9 +3924,9 @@ pub(crate) fn handle_log<B: SystemBackend>(
     cmd: u32,
     to: &[u32],
     engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
+) -> Vec<M2Message> {
     if cmd != STD_LIST && cmd != STD_GET {
-        return base_reply(msg);
+        return vec![base_reply(msg)];
     }
     if to == [3, 3] {
         // RouterOS 7.24.8 Log Topics — strictly non-zero IDs matching OpenROS TOPICS
@@ -3946,11 +3946,11 @@ pub(crate) fn handle_log<B: SystemBackend>(
             {
                 let mut rep = base_reply(msg);
                 rep.fields.extend(found.fields);
-                return rep;
+                return vec![rep];
             }
-            return base_reply(msg);
+            return vec![base_reply(msg)];
         }
-        return list_reply(msg, objs);
+        return vec![list_reply(msg, objs)];
     }
     if to == [3, 5] {
         // Log Buffers — include BOTH STD_NAME (sfe0010) and 0x01 (s1) for filter dropdown compatibility
@@ -3966,16 +3966,16 @@ pub(crate) fn handle_log<B: SystemBackend>(
             {
                 let mut rep = base_reply(msg);
                 rep.fields.extend(found.fields);
-                return rep;
+                return vec![rep];
             }
-            return base_reply(msg);
+            return vec![base_reply(msg)];
         }
-        return list_reply(msg, objs);
+        return vec![list_reply(msg, objs)];
     }
     let entries = {
         let guard = engine.lock().expect("engine mutex poisoned");
         let all = guard.log_entries_structured();
-        let skip = all.len().saturating_sub(100);
+        let skip = all.len().saturating_sub(1000);
         all.into_iter().skip(skip).collect::<Vec<_>>()
     };
     let total = entries.len();
@@ -4019,11 +4019,11 @@ pub(crate) fn handle_log<B: SystemBackend>(
         {
             let mut rep = base_reply(msg);
             rep.fields.extend(found.fields);
-            return rep;
+            return vec![rep];
         }
-        return base_reply(msg);
+        return vec![base_reply(msg)];
     }
-    list_reply(msg, objs)
+    crate::list_reply_chunked(msg, objs)
 }
 
 pub(crate) fn handle_logging_actions<B: SystemBackend>(
@@ -4044,7 +4044,7 @@ pub(crate) fn handle_logging_actions<B: SystemBackend>(
             def.add_u32(STD_ID, 1);
             def.add_string(0x01, "memory");
             def.add_u32(0x02, 0); // memory
-            def.add_u32(0x03, 500);
+            def.add_u32(0x03, 1000);
             def.add_bool(0x04, false);
             def.add_bool(0xFE000D, true); // default preset
             objs.push(def);
