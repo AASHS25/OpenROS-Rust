@@ -645,6 +645,53 @@ fi
 exec /bin/openrosd cli
 EOF
 chmod +x "$ROOTFS_DIR/bin/openrosd-ssh-shell"
+
+# Tiny static musl L2 RoMON raw-frame transmitter (/sbin/openros-romon-tx <iface>)
+# Reads raw Ethernet frame (EtherType 0x88BF) from stdin and transmits on <iface>.
+if command -v musl-gcc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
+    ROMON_CC="gcc"
+    ROMON_FLAGS="-O2"
+    if command -v musl-gcc >/dev/null 2>&1; then
+        ROMON_CC="musl-gcc"
+        ROMON_FLAGS="-O2 -static"
+    fi
+    cat > /tmp/openros-romon-tx.c <<'CEOF'
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <netpacket/packet.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    unsigned int ifidx = if_nametoindex(argv[1]);
+    if (ifidx == 0) return 3;
+    uint8_t buf[2048];
+    ssize_t n = read(0, buf, sizeof(buf));
+    if (n < 14) return 4;
+    int fd = socket(AF_PACKET, SOCK_RAW, htons(0x88BF));
+    if (fd < 0) return 5;
+    struct sockaddr_ll sll;
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_ifindex = (int)ifidx;
+    sll.sll_protocol = htons(0x88BF);
+    sll.sll_halen = 6;
+    memcpy(sll.sll_addr, buf, 6);
+    ssize_t sent = sendto(fd, buf, (size_t)n, 0, (struct sockaddr *)&sll, sizeof(sll));
+    close(fd);
+    return (sent == n) ? 0 : 6;
+}
+CEOF
+    if $ROMON_CC $ROMON_FLAGS /tmp/openros-romon-tx.c -o "$ROOTFS_DIR/sbin/openros-romon-tx"; then
+        chmod 755 "$ROOTFS_DIR/sbin/openros-romon-tx"
+        strip "$ROOTFS_DIR/sbin/openros-romon-tx" 2>/dev/null || true
+    fi
+    rm -f /tmp/openros-romon-tx.c
+fi
 ln -sf /rw/files "$ROOTFS_DIR/files"
 
 # BusyBox udhcpc hook script for /ip/dhcp-client

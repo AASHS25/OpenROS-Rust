@@ -15552,8 +15552,11 @@ pub(crate) fn handle_romon_discovery<B: SystemBackend>(
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
+    // cancelcmd (16646161 = 0x00FE_0011): mark query finished so WinBox switches Stop -> Start
     if cmd == 16_646_161 {
-        return base_reply(msg);
+        let mut rep = base_reply(msg);
+        rep.add_bool(STD_FINISHED, true);
+        return rep;
     }
     let peers = openros_daemons::romon::read_romon_peers();
     let neighbors = {
@@ -15613,6 +15616,15 @@ pub(crate) fn handle_romon_discovery<B: SystemBackend>(
         o.add_u32(0x0A, p.uptime_secs);
         o.add_bool(0x08, p.active);
         objs.push(o);
+    }
+
+    // For startcmd (16646159 = 0x00FE_000F), omit STD_FINISHED so WinBox keeps
+    // the Discovery query active (showing the red Stop button) until cancelled.
+    if cmd == 16_646_159 {
+        let mut rep = base_reply(msg);
+        rep.add_u32(crate::m2::STD_COUNT, objs.len() as u32);
+        rep.add_msg_array(STD_OBJECTS, objs);
+        return rep;
     }
 
     list_reply(msg, objs)

@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -351,9 +351,89 @@ fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-/// Spawn a safe background L2 RoMON discovery listener using `/usr/bin/tcpdump`
-/// (100% safe Rust, zero `unsafe` code).
+/// Spawn a safe background L2 RoMON discovery listener (RX) and periodic
+/// beacon advertiser (TX via `/sbin/openros-romon-tx`), 100% safe Rust.
 pub fn spawn_romon_listener(state: Arc<Mutex<RomonState>>) {
+    // 1. Periodic L2 0x88BF Discovery TX beacon thread
+    let tx_state = Arc::clone(&state);
+    std::thread::Builder::new()
+        .name("openros-romon-tx".into())
+        .spawn(move || {
+            let mut port_seq: u16 = 1;
+            loop {
+                std::thread::sleep(Duration::from_secs(3));
+                let (enabled, romon_id, snapshot_state) = {
+                    let Ok(s) = tx_state.lock() else {
+                        continue;
+                    };
+                    (s.enabled, s.effective_id(), s.clone())
+                };
+                if !enabled || romon_id == [0u8; 6] {
+                    continue;
+                }
+                let tx_bin = if std::path::Path::new("/sbin/openros-romon-tx").exists() {
+                    "/sbin/openros-romon-tx"
+                } else {
+                    continue;
+                };
+                let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+                    continue;
+                };
+                let mut ifaces: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| n != "lo")
+                    .collect();
+                ifaces.sort();
+                for (idx, ifname) in ifaces.iter().enumerate() {
+                    let (allowed, cost) = snapshot_state.is_port_allowed(ifname);
+                    if !allowed {
+                        continue;
+                    }
+                    let oper = std::fs::read_to_string(format!("/sys/class/net/{ifname}/operstate"))
+                        .unwrap_or_default();
+                    if oper.trim() != "up" && oper.trim() != "unknown" {
+                        continue;
+                    }
+                    let Some(if_mac) =
+                        std::fs::read_to_string(format!("/sys/class/net/{ifname}/address"))
+                            .ok()
+                            .and_then(|s| parse_mac(&s))
+                            .filter(|m| *m != [0u8; 6])
+                    else {
+                        continue;
+                    };
+                    let l2mtu = std::fs::read_to_string(format!("/sys/class/net/{ifname}/mtu"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                        .unwrap_or(1500)
+                        .max(1500);
+                    let frame = encode_discovery_frame(
+                        if_mac,
+                        romon_id,
+                        port_seq.wrapping_add(idx as u16),
+                        l2mtu,
+                        cost.min(u16::MAX as u32) as u16,
+                    );
+                    if let Ok(mut child) = Command::new(tx_bin)
+                        .arg(ifname)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(&frame);
+                        }
+                        let _ = child.wait();
+                    }
+                }
+                port_seq = port_seq.wrapping_add(1);
+            }
+        })
+        .ok();
+
+    // 2. Live L2 0x88BF Discovery RX thread
     std::thread::Builder::new()
         .name("openros-romon-rx".into())
         .spawn(move || loop {
