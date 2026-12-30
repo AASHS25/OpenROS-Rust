@@ -15200,12 +15200,12 @@ pub(crate) fn handle_graphing_resource_graphs<B: SystemBackend>(
 ///   reply `u6d` (seq), `r1` (host), `u64` (time scaled x1000), `u2` (size), `s65` (status),
 ///   status bar `u6b` (% loss), `u66` (min ms), `u68` (avg ms), `u67` (max ms)
 pub(crate) fn handle_romon_settings_and_ping<B: SystemBackend>(
-    session: &SessionState,
+    session: &mut SessionState,
     msg: &M2Message,
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
-    // RoMON Ping start (7) / cancel (8)
+    // RoMON Ping start (7): allocate task_id & return STD_ID so WinBox polls STD_LIST every 1s
     if cmd == 7 {
         let target_raw = msg.get_raw(0x01).unwrap_or(&[]);
         let target_mac: [u8; 6] = if target_raw.len() == 6 {
@@ -15215,41 +15215,145 @@ pub(crate) fn handle_romon_settings_and_ping<B: SystemBackend>(
         } else {
             [0u8; 6]
         };
-        let target_str = openros_daemons::romon::format_mac(&target_mac);
-        let pkt_size = msg.get_u32(0x02).unwrap_or(32).clamp(4, 65535);
-        let count = msg.get_u32(0x03).unwrap_or(4).clamp(1, 20);
-        let peers = openros_daemons::romon::read_romon_peers();
-        let own_id = openros_daemons::romon::detect_default_romon_id();
-        let reachable = target_mac == own_id
-            || peers
+        let pkt_size = msg.get_u32(0x02).unwrap_or(32).clamp(4, 1400);
+        let max_count = msg.get_u32(0x03).filter(|c| *c > 0);
+        let task_id = session.next_task;
+        session.next_task = session.next_task.wrapping_add(1).max(1);
+        let session_id = (0x4000u16).wrapping_add(task_id as u16);
+        session.romon_ping_tasks.insert(
+            task_id,
+            crate::RomonPingTask {
+                target_mac,
+                pkt_size,
+                max_count,
+                session_id,
+                seq: 0,
+                rows: Vec::new(),
+                received: 0,
+                min_ms: u32::MAX,
+                max_ms: 0,
+                sum_ms: 0,
+            },
+        );
+        let mut rep = base_reply(msg);
+        rep.add_u32(STD_ID, task_id);
+        return rep;
+    }
+    if cmd == 8 {
+        if let Some(tid) = msg.get_u32(STD_ID) {
+            session.romon_ping_tasks.remove(&tid);
+        } else {
+            session.romon_ping_tasks.clear();
+        }
+        return base_reply(msg);
+    }
+    // RoMON Ping live poll (STD_LIST with task_id)
+    if cmd == STD_LIST
+        && let Some(tid) = msg.get_u32(STD_ID)
+    {
+        let Some(task) = session.romon_ping_tasks.get_mut(&tid) else {
+            return error_reply(msg, ERR_NO_ITEM, "The command is not running");
+        };
+        let done = task.max_count.is_some_and(|mc| task.seq >= mc);
+        if !done {
+            task.seq += 1;
+            let seq = task.seq;
+            let target_str = openros_daemons::romon::format_mac(&task.target_mac);
+            let own_id = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend()
+                    .list_generic("tool/romon")
+                    .into_iter()
+                    .next()
+                    .and_then(|r| r.get("id").and_then(|s| openros_daemons::romon::parse_mac(s)))
+                    .filter(|m| *m != [0u8; 6])
+                    .unwrap_or_else(openros_daemons::romon::detect_default_romon_id)
+            };
+            let peers = openros_daemons::romon::read_romon_peers();
+            let peer_opt = peers
                 .iter()
-                .any(|p| p.address.eq_ignore_ascii_case(&target_str));
+                .find(|p| p.address.eq_ignore_ascii_case(&target_str));
+            let mut rtt_us: Option<u32> = None;
+            if task.target_mac == own_id {
+                rtt_us = Some(100);
+            } else if let Some(peer) = peer_opt
+                && let Some(dst_eth) = openros_daemons::romon::parse_mac(&peer.next_hop_mac)
+                && !peer.ifname.is_empty()
+                && let Some(src_eth) = std::fs::read_to_string(format!(
+                    "/sys/class/net/{}/address",
+                    peer.ifname
+                ))
+                .ok()
+                .and_then(|s| openros_daemons::romon::parse_mac(&s))
+            {
+                let sent_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_micros() as u64)
+                    .unwrap_or(0);
+                let frame = openros_daemons::romon::encode_ping_frame(
+                    dst_eth,
+                    src_eth,
+                    own_id,
+                    task.target_mac,
+                    1,
+                    task.session_id,
+                    1, // Echo Request
+                    seq,
+                    task.pkt_size as usize,
+                );
+                if openros_daemons::romon::transmit_raw_frame(&peer.ifname, &frame) {
+                    for _ in 0..25 {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        if let Some(rx_us) =
+                            openros_daemons::romon::take_ping_reply_us(task.session_id, seq)
+                        {
+                            let delta = rx_us.saturating_sub(sent_us).max(100) as u32;
+                            rtt_us = Some(delta);
+                            break;
+                        }
+                    }
+                }
+            }
 
-        let mut rows = Vec::new();
-        for seq in 1..=count {
             let mut row = M2Message::new();
             row.add_u32(STD_ID, seq);
             row.add_u32(0x6D, seq);
-            row.add_raw(0x01, target_mac.to_vec());
-            row.add_u32(0x02, pkt_size);
-            if reachable {
-                row.add_u32(0x64, 1_000 + (seq % 3) * 100);
-                row.add_string(0x65, "ok");
-                row.add_u32(0x6B, 0);
-                row.add_u32(0x66, 1);
-                row.add_u32(0x68, 1);
-                row.add_u32(0x67, 1);
+            row.add_raw(0x01, task.target_mac.to_vec());
+            row.add_u32(0x02, task.pkt_size);
+            if let Some(us) = rtt_us {
+                let ms = (us / 1000).max(1);
+                task.received += 1;
+                task.min_ms = task.min_ms.min(ms);
+                task.max_ms = task.max_ms.max(ms);
+                task.sum_ms += ms as u64;
+                row.add_u32(0x64, us);
+                row.add_string(0x65, "");
             } else {
                 row.add_u32(0x64, 0);
                 row.add_string(0x65, "timeout");
-                row.add_u32(0x6B, 100);
             }
-            rows.push(row);
+            let loss = if task.seq > 0 {
+                ((task.seq - task.received) * 100) / task.seq
+            } else {
+                0
+            };
+            row.add_u32(0x6B, loss);
+            if task.received > 0 {
+                row.add_u32(0x66, task.min_ms);
+                row.add_u32(0x68, (task.sum_ms / task.received as u64) as u32);
+                row.add_u32(0x67, task.max_ms);
+            }
+            task.rows.push(row);
+            if task.rows.len() > 200 {
+                task.rows.remove(0);
+            }
         }
-        return list_reply(msg, rows);
-    }
-    if cmd == 8 {
-        return base_reply(msg);
+        let mut rep = base_reply(msg);
+        rep.add_msg_array(STD_OBJECTS, task.rows.clone());
+        if task.max_count.is_some_and(|mc| task.seq >= mc) {
+            rep.add_bool(STD_FINISHED, true);
+        }
+        return rep;
     }
 
     // RoMON Settings

@@ -322,6 +322,20 @@ impl UploadTransfer {
     }
 }
 
+/// Active RoMON Ping task state (`Tools -> RoMON -> Ping` [127, 2]).
+pub(crate) struct RomonPingTask {
+    pub target_mac: [u8; 6],
+    pub pkt_size: u32,
+    pub max_count: Option<u32>,
+    pub session_id: u16,
+    pub seq: u32,
+    pub rows: Vec<M2Message>,
+    pub received: u32,
+    pub min_ms: u32,
+    pub max_ms: u32,
+    pub sum_ms: u64,
+}
+
 pub(crate) struct SessionState {
     pub(crate) username: String,
     downloads: BTreeMap<u32, (Vec<u8>, usize)>,
@@ -351,6 +365,8 @@ pub(crate) struct SessionState {
     pub(crate) torch_tasks: BTreeMap<u32, openros_daemons::torch::LiveTorchHandle>,
     /// Active RoMON Discovery query task IDs (`Tools -> RoMON -> Discovery` [127, 4]).
     pub(crate) romon_discovery_tasks: std::collections::BTreeSet<u32>,
+    /// Active RoMON Ping tasks (`Tools -> RoMON -> Ping` [127, 2]).
+    pub(crate) romon_ping_tasks: BTreeMap<u32, RomonPingTask>,
     /// Traffic Generator running flag (`Tools -> Traffic Generator` [119, 1]).
     pub(crate) traffic_gen_running: bool,
     pub(crate) next_task: u32,
@@ -376,6 +392,7 @@ impl SessionState {
             speed_tests: BTreeMap::new(),
             torch_tasks: BTreeMap::new(),
             romon_discovery_tasks: std::collections::BTreeSet::new(),
+            romon_ping_tasks: BTreeMap::new(),
             traffic_gen_running: false,
             next_task: 1,
         }
