@@ -3972,11 +3972,12 @@ pub(crate) fn handle_log<B: SystemBackend>(
         }
         return vec![list_reply(msg, objs)];
     }
-    let entries = {
+    let (entries, tz_offset_secs) = {
         let guard = engine.lock().expect("engine mutex poisoned");
+        let off = clock_offset_secs(&guard);
         let all = guard.log_entries_structured();
         let skip = all.len().saturating_sub(1000);
-        all.into_iter().skip(skip).collect::<Vec<_>>()
+        (all.into_iter().skip(skip).collect::<Vec<_>>(), off)
     };
     let total = entries.len();
     let mut objs = Vec::with_capacity(total);
@@ -3990,7 +3991,9 @@ pub(crate) fn handle_log<B: SystemBackend>(
             u32::MAX
         };
         o.add_u32(STD_NEXT, next_id);
-        o.add_u32(0x01, *epoch);
+        let local_epoch = (i64::from(*epoch) + i64::from(tz_offset_secs))
+            .clamp(0, i64::from(u32::MAX)) as u32;
+        o.add_u32(0x01, local_epoch);
         o.add_string(0x02, "memory");
         let mut topic_ids: Vec<u32> = Vec::new();
         for tok in topic_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -8631,6 +8634,28 @@ pub(crate) fn handle_system_timezones(msg: &M2Message, cmd: u32) -> M2Message {
         })
         .collect();
     list_reply(msg, objs)
+}
+
+fn clock_offset_secs<B: SystemBackend>(engine: &Engine<B>) -> i32 {
+    let saved = engine
+        .backend()
+        .list_generic("system/clock")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let tz_name = saved
+        .get("time-zone-name")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or("UTC");
+    if tz_name.eq_ignore_ascii_case("manual") {
+        saved
+            .get("gmt-offset")
+            .and_then(|s| openros_sys::parse_utc_offset(s))
+            .unwrap_or(0)
+    } else {
+        openros_sys::timezone_offset_secs(tz_name).unwrap_or(0)
+    }
 }
 
 pub(crate) fn handle_system_clock<B: SystemBackend>(

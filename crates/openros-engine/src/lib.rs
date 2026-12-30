@@ -80,25 +80,36 @@ fn default_files_dir() -> PathBuf {
     }
 }
 
-fn utc_hms() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let secs_day = now % 86400;
-    format!(
-        "{:02}:{:02}:{:02}",
-        secs_day / 3600,
-        (secs_day % 3600) / 60,
-        secs_day % 60
-    )
-}
-
 fn now_epoch_u32() -> u32 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
         .unwrap_or(1_700_000_000)
+}
+
+/// Parse BusyBox syslog prefix (`MMM DD HH:MM:SS ...`) into a UTC epoch anchored near `ref_epoch`.
+fn parse_syslog_hms_epoch(line: &str, ref_epoch: u32) -> Option<u32> {
+    let mut parts = line.split_whitespace();
+    let _mon = parts.next()?;
+    let _day: u32 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let mut t = hms.split(':');
+    let h: u32 = t.next()?.parse().ok()?;
+    let m: u32 = t.next()?.parse().ok()?;
+    let s: u32 = t.next()?.parse().ok()?;
+    if h >= 24 || m >= 60 || s >= 60 {
+        return None;
+    }
+    let line_sod = i64::from(h * 3600 + m * 60 + s);
+    let ref_i = i64::from(ref_epoch);
+    let day_start = ref_i - (ref_i % 86_400);
+    let mut cand = day_start + line_sod;
+    if cand - ref_i > 43_200 {
+        cand -= 86_400;
+    } else if ref_i - cand > 43_200 {
+        cand += 86_400;
+    }
+    Some(cand.clamp(0, i64::from(u32::MAX)) as u32)
 }
 
 impl<B: SystemBackend> Engine<B> {
@@ -316,6 +327,11 @@ impl<B: SystemBackend> Engine<B> {
                 if msg.starts_with("openros-winbox: WinBox [") {
                     continue;
                 }
+                let epoch = if msg.contains("listening on ") {
+                    self.boot_epoch
+                } else {
+                    daemon_epoch
+                };
                 let topic = if msg.contains("winbox") {
                     "winbox,info"
                 } else if msg.contains("error") || msg.contains("failed") {
@@ -325,7 +341,7 @@ impl<B: SystemBackend> Engine<B> {
                 };
                 out.push((
                     100_001u32.saturating_add(byte_off & 0x00FF_FFFF),
-                    daemon_epoch,
+                    epoch,
                     topic.to_string(),
                     msg,
                 ));
@@ -334,6 +350,7 @@ impl<B: SystemBackend> Engine<B> {
             let (smtime, slines) = Self::read_log_tail("/run/openros-syslog.log", 32 * 1024, 100);
             let syslog_epoch = if smtime > 0 { smtime } else { self.boot_epoch };
             for (byte_off, msg) in slines {
+                let line_epoch = parse_syslog_hms_epoch(&msg, syslog_epoch).unwrap_or(syslog_epoch);
                 let topic = if msg.contains("pppoe") {
                     "pppoe,info"
                 } else if msg.contains("pppd") || msg.contains("xl2tpd") || msg.contains("pptp") {
@@ -351,7 +368,7 @@ impl<B: SystemBackend> Engine<B> {
                 };
                 out.push((
                     20_000_001u32.saturating_add(byte_off & 0x00FF_FFFF),
-                    syslog_epoch,
+                    line_epoch,
                     topic.to_string(),
                     msg,
                 ));
@@ -373,10 +390,39 @@ impl<B: SystemBackend> Engine<B> {
         }
         let id = self.next_log_id;
         self.next_log_id = self.next_log_id.saturating_add(1).max(1);
+        let now_utc = now_epoch_u32();
+        let tz_off = self
+            .backend
+            .list_generic("system/clock")
+            .into_iter()
+            .next()
+            .map(|saved| {
+                let tz = saved
+                    .get("time-zone-name")
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str)
+                    .unwrap_or("UTC");
+                if tz.eq_ignore_ascii_case("manual") {
+                    saved
+                        .get("gmt-offset")
+                        .and_then(|s| openros_sys::parse_utc_offset(s))
+                        .unwrap_or(0)
+                } else {
+                    openros_sys::timezone_offset_secs(tz).unwrap_or(0)
+                }
+            })
+            .unwrap_or(0);
+        let local_secs = (i64::from(now_utc) + i64::from(tz_off)).max(0) as u64;
+        let local_hms = format!(
+            "{:02}:{:02}:{:02}",
+            (local_secs / 3600) % 24,
+            (local_secs / 60) % 60,
+            local_secs % 60
+        );
         self.logs.push_back(LogEntry {
             id,
-            epoch: now_epoch_u32(),
-            time: utc_hms(),
+            epoch: now_utc,
+            time: local_hms,
             topics: topics.to_string(),
             message: msg_str.clone(),
         });

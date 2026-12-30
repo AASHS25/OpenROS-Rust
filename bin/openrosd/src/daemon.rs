@@ -1600,10 +1600,11 @@ pub fn run_unified_daemon(
                             if let Ok(rep) =
                                 openros_daemons::sntp::query_sntp(&srv, Duration::from_secs(3))
                             {
-                                if rep.offset_ms.abs() > 500 {
+                                let stepped = rep.offset_ms.abs() > 150;
+                                if stepped {
                                     let _ = openros_daemons::sntp::apply_system_time(rep.unix_secs);
                                 }
-                                return Ok(rep);
+                                return Ok((rep, stepped));
                             }
                         }
                         Err("unreachable".to_string())
@@ -1611,9 +1612,11 @@ pub fn run_unified_daemon(
                     .await
                     .ok();
 
-                    if let Some(Ok(rep)) = sync_res {
+                    if let Some(Ok((rep, stepped))) = sync_res {
+                        let first_sync = !synced_once;
                         synced_once = true;
                         let mut g = eng.lock().expect("engine mutex poisoned");
+                        let prev_srv = row.get("synced-server").cloned().unwrap_or_default();
                         if let Some(id) = row.get(".id") {
                             let mut upd = BTreeMap::new();
                             upd.insert("status".into(), "synchronized".into());
@@ -1622,13 +1625,15 @@ pub fn run_unified_daemon(
                             upd.insert("system-offset".into(), format!("{}ms", rep.offset_ms));
                             let _ = g.backend_mut().set_generic("system/ntp/client", id, upd);
                         }
-                        g.record_log(
-                            "ntp,info",
-                            format!(
-                                "NTP synchronized with {} (stratum {}, offset {}ms)",
-                                rep.server, rep.stratum, rep.offset_ms
-                            ),
-                        );
+                        if first_sync || stepped || prev_srv != rep.server {
+                            g.record_log(
+                                "ntp,info",
+                                format!(
+                                    "NTP synchronized with {} (stratum {}, offset {}ms)",
+                                    rep.server, rep.stratum, rep.offset_ms
+                                ),
+                            );
+                        }
                     } else {
                         synced_once = false;
                     }
