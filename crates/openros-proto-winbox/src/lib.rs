@@ -349,6 +349,8 @@ pub(crate) struct SessionState {
     pub(crate) speed_tests: BTreeMap<u32, windows::SpeedTestTask>,
     /// Live packet-capture Torch sessions (`Tools -> Torch` [45, 5]).
     pub(crate) torch_tasks: BTreeMap<u32, openros_daemons::torch::LiveTorchHandle>,
+    /// Active RoMON Discovery query task IDs (`Tools -> RoMON -> Discovery` [127, 4]).
+    pub(crate) romon_discovery_tasks: std::collections::BTreeSet<u32>,
     /// Traffic Generator running flag (`Tools -> Traffic Generator` [119, 1]).
     pub(crate) traffic_gen_running: bool,
     pub(crate) next_task: u32,
@@ -373,6 +375,7 @@ impl SessionState {
             live_tasks: BTreeMap::new(),
             speed_tests: BTreeMap::new(),
             torch_tasks: BTreeMap::new(),
+            romon_discovery_tasks: std::collections::BTreeSet::new(),
             traffic_gen_running: false,
             next_task: 1,
         }
@@ -1591,7 +1594,7 @@ fn dispatch_message<B: SystemBackend>(
         ([127, 2], _) => vec![windows::handle_romon_settings_and_ping(
             session, msg, cmd, engine,
         )],
-        ([127, 4], _) => vec![windows::handle_romon_discovery(msg, cmd, engine)],
+        ([127, 4], _) => vec![windows::handle_romon_discovery(session, msg, cmd, engine)],
         // Graceful empty responses for subscriptions, gets & auxiliary item/list windows
         (_, STD_SUBSCRIBE | STD_UNSUBSCRIBE | STD_ITEM_GET | STD_GET) => {
             vec![base_reply(msg)]

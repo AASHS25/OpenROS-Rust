@@ -37,7 +37,7 @@ pub const ROMON_MULTICAST_MAC: [u8; 6] = [0x01, 0x80, 0xC2, 0x00, 0x88, 0xBF];
 /// Live JSON snapshot of discovered RoMON peers shared across CLI, REST/WebFig, and WinBox 4.
 pub const ROMON_PEERS_PATH: &str = "/run/openros-romon-peers.json";
 
-/// Decoded RoMON L2 frame.
+/// Decoded RoMON L2 frame (`0x01` Discovery Request, `0x02` Discovery Reply, `0x05` Encrypted).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RomonFrame {
     pub frame_type: u8,
@@ -48,7 +48,13 @@ pub struct RomonFrame {
     pub port_index: u16,
     pub l2mtu: u16,
     pub cost: u16,
+    pub hops: u32,
+    pub path: Vec<[u8; 6]>,
     pub port_mac: [u8; 6],
+    pub identity: String,
+    pub version: String,
+    pub board: String,
+    pub uptime_secs: u32,
     pub encrypted: bool,
 }
 
@@ -85,6 +91,7 @@ pub struct RomonState {
     pub enabled: bool,
     pub configured_id: Option<[u8; 6]>,
     pub current_id: [u8; 6],
+    pub identity: String,
     pub secrets: Vec<String>,
     pub ports: Vec<RomonPortConfig>,
     pub peers: BTreeMap<[u8; 6], RomonPeer>,
@@ -200,6 +207,79 @@ pub fn encode_discovery_frame(
     frame
 }
 
+/// Encode a MikroTik RouterOS 7-compatible unicast `type=0x02` RoMON Discovery Reply
+/// carrying Identity (`0x03`), Version (`0x04`), Board (`0x05`), and Uptime (`0x06`) TLVs.
+pub fn encode_discovery_reply(
+    dst_eth_mac: [u8; 6],
+    src_eth_mac: [u8; 6],
+    dst_romon_id: [u8; 6],
+    src_romon_id: [u8; 6],
+    port_index: u16,
+    l2mtu: u16,
+    cost: u16,
+    identity: &str,
+    board: &str,
+    uptime_secs: u32,
+) -> Vec<u8> {
+    let mut pl = Vec::with_capacity(160);
+    // [0..4]: type=0x02, sub=0x00, total_eth_len_be16 (patched at end)
+    pl.extend_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+    // [4..28]: 24 zero bytes
+    pl.extend_from_slice(&[0u8; 24]);
+    // [28..34]: destination (requester) RoMON ID
+    pl.extend_from_slice(&dst_romon_id);
+    // [34..40]: source (our) RoMON ID
+    pl.extend_from_slice(&src_romon_id);
+    // [40..48]: 8 zero bytes
+    pl.extend_from_slice(&[0u8; 8]);
+    // TLV 0x01 (len 0x22 = 34 bytes): our hop entry
+    let mut hop = [0u8; 34];
+    hop[0..6].copy_from_slice(&src_romon_id);
+    hop[8..10].copy_from_slice(&port_index.to_be_bytes());
+    hop[10..12].copy_from_slice(&l2mtu.to_be_bytes());
+    hop[12..14].copy_from_slice(&cost.to_be_bytes());
+    hop[14..20].copy_from_slice(&src_eth_mac);
+    pl.push(0x01);
+    pl.push(0x22);
+    pl.extend_from_slice(&hop);
+    // TLV 0x03: Identity
+    let id_bytes = identity.as_bytes();
+    let id_len = id_bytes.len().min(64);
+    pl.push(0x03);
+    pl.push(id_len as u8);
+    pl.extend_from_slice(&id_bytes[..id_len]);
+    // TLV 0x04: Version (7.3.0 stable = 07 03 'f' 00)
+    pl.extend_from_slice(&[0x04, 0x04, 7, 3, b'f', 0]);
+    // TLV 0x05: Board
+    let bd_bytes = board.as_bytes();
+    let bd_len = bd_bytes.len().min(64);
+    pl.push(0x05);
+    pl.push(bd_len as u8);
+    pl.extend_from_slice(&bd_bytes[..bd_len]);
+    // TLV 0x06: Uptime (u32 BE seconds)
+    pl.push(0x06);
+    pl.push(0x04);
+    pl.extend_from_slice(&uptime_secs.to_be_bytes());
+
+    let total_len = (14 + pl.len()) as u16;
+    pl[2..4].copy_from_slice(&total_len.to_be_bytes());
+
+    let mut frame = Vec::with_capacity(14 + pl.len());
+    frame.extend_from_slice(&dst_eth_mac);
+    frame.extend_from_slice(&src_eth_mac);
+    frame.extend_from_slice(&ROMON_ETHERTYPE.to_be_bytes());
+    frame.extend_from_slice(&pl);
+    frame
+}
+
+fn read_uptime_secs() -> u32 {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .map(|f| f as u32)
+        .unwrap_or(0)
+}
+
 /// Decode a RoMON payload (bytes immediately following EtherType `0x88BF`).
 /// `eth_src` is the Ethernet source MAC address from the L2 header.
 pub fn decode_romon_payload(eth_src: [u8; 6], payload: &[u8]) -> Option<RomonFrame> {
@@ -208,6 +288,97 @@ pub fn decode_romon_payload(eth_src: [u8; 6], payload: &[u8]) -> Option<RomonFra
     }
     let frame_type = payload[0];
     let sub_type = payload[1];
+
+    // Type 0x02: RoMON Discovery Reply with TLVs (0x01 hop, 0x03 identity, 0x04 version, 0x05 board, 0x06 uptime)
+    if frame_type == 0x02 && payload.len() >= 52 {
+        let mut dst_romon_id = [0u8; 6];
+        let mut src_romon_id = [0u8; 6];
+        dst_romon_id.copy_from_slice(&payload[28..34]);
+        src_romon_id.copy_from_slice(&payload[34..40]);
+        let mut identity = String::new();
+        let mut version = String::new();
+        let mut board = String::new();
+        let mut uptime_secs = 0u32;
+        let mut total_cost = 0u32;
+        let mut min_l2mtu = 0u16;
+        let mut path = Vec::new();
+        let mut pos = 48usize;
+        // Some 0x02 replies have a 10-byte prefix before TLV 0x01 (when payload[48] == 0x00)
+        if pos + 10 < payload.len() && payload[pos] == 0x00 && payload[pos + 10] == 0x01 {
+            pos += 10;
+        }
+        while pos + 2 <= payload.len() {
+            let t = payload[pos];
+            let l = payload[pos + 1] as usize;
+            pos += 2;
+            if pos + l > payload.len() {
+                break;
+            }
+            let val = &payload[pos..pos + l];
+            pos += l;
+            match t {
+                0x01 if l == 34 => {
+                    let mut hop_id = [0u8; 6];
+                    hop_id.copy_from_slice(&val[0..6]);
+                    if hop_id != [0u8; 6] && !path.contains(&hop_id) {
+                        path.push(hop_id);
+                    }
+                    // Cost & L2MTU can sit at offset 10..14 (reply hop) or 24..28 (orig hop)
+                    let c1 = u16::from_be_bytes([val[12], val[13]]);
+                    let c2 = u16::from_be_bytes([val[26], val[27]]);
+                    let m1 = u16::from_be_bytes([val[10], val[11]]);
+                    let m2 = u16::from_be_bytes([val[24], val[25]]);
+                    let c = if c1 > 0 && c1 <= 10000 { c1 } else { c2 };
+                    let m = if m1 >= 512 && m1 <= 9600 { m1 } else { m2 };
+                    total_cost += if c == 0 { 100 } else { c as u32 };
+                    if m >= 512 && (min_l2mtu == 0 || m < min_l2mtu) {
+                        min_l2mtu = m;
+                    }
+                }
+                0x03 => {
+                    identity = String::from_utf8_lossy(val).trim().to_string();
+                }
+                0x04 if l >= 4 => {
+                    version = format!("{}.{}.{}", val[0], val[1], val[3]);
+                }
+                0x05 => {
+                    board = String::from_utf8_lossy(val).trim().to_string();
+                }
+                0x06 if l == 4 => {
+                    uptime_secs = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                }
+                _ => {}
+            }
+        }
+        let orig = if src_romon_id != [0u8; 6] {
+            src_romon_id
+        } else {
+            eth_src
+        };
+        if path.is_empty() {
+            path.push(orig);
+        }
+        let hops = path.len().max(1) as u32;
+        return Some(RomonFrame {
+            frame_type,
+            sub_type,
+            src_romon_id: orig,
+            dst_romon_id,
+            originator_id: orig,
+            port_index: 0,
+            l2mtu: if min_l2mtu == 0 { 1500 } else { min_l2mtu },
+            cost: if total_cost == 0 { 100 } else { total_cost.min(u16::MAX as u32) as u16 },
+            hops,
+            path,
+            port_mac: eth_src,
+            identity,
+            version,
+            board,
+            uptime_secs,
+            encrypted: false,
+        });
+    }
+
     if frame_type == 0x01 && payload.len() >= 84 {
         let mut src_romon_id = [0u8; 6];
         let mut dst_romon_id = [0u8; 6];
@@ -236,15 +407,21 @@ pub fn decode_romon_payload(eth_src: [u8; 6], payload: &[u8]) -> Option<RomonFra
             port_index,
             l2mtu: if l2mtu == 0 { 1500 } else { l2mtu },
             cost: if cost == 0 { 100 } else { cost },
+            hops: 1,
+            path: vec![effective_orig],
             port_mac: if port_mac == [0u8; 6] {
                 eth_src
             } else {
                 port_mac
             },
+            identity: String::new(),
+            version: String::new(),
+            board: String::new(),
+            uptime_secs: 0,
             encrypted: false,
         });
     }
-    // Encrypted / secret-protected RoMON frame (`type = 0x05`, `sub = 0x01`)
+    // Encrypted / secret-protected RoMON frame (`type = 0x05`)
     if frame_type == 0x05 && payload.len() >= 12 {
         return Some(RomonFrame {
             frame_type,
@@ -255,7 +432,13 @@ pub fn decode_romon_payload(eth_src: [u8; 6], payload: &[u8]) -> Option<RomonFra
             port_index: 0,
             l2mtu: 1500,
             cost: 100,
+            hops: 1,
+            path: vec![eth_src],
             port_mac: eth_src,
+            identity: String::new(),
+            version: "RoMON (secret)".into(),
+            board: String::new(),
+            uptime_secs: 0,
             encrypted: true,
         });
     }
@@ -525,24 +708,50 @@ pub fn spawn_romon_listener(state: Arc<Mutex<RomonState>>) {
                     && let Some(frame) = decode_romon_payload(eth_src, payload)
                 {
                     let now = now_epoch();
+                    let mut reply_info: Option<([u8; 6], String, RomonState)> = None;
                     if let Ok(mut s) = state.lock() {
                         let own_id = s.effective_id();
                         if frame.originator_id != own_id && frame.originator_id != [0u8; 6] {
                             let addr = format_mac(&frame.originator_id);
+                            let prev = s.peers.get(&frame.originator_id).cloned();
+                            let path_strs: Vec<String> = frame
+                                .path
+                                .iter()
+                                .map(format_mac)
+                                .collect();
                             let entry = RomonPeer {
                                 address: addr.clone(),
                                 cost: frame.cost as u32,
-                                hops: 1,
-                                path: vec![addr],
-                                l2mtu: frame.l2mtu as u32,
-                                identity: String::new(),
-                                version: if frame.encrypted {
-                                    "RoMON (secret)".into()
+                                hops: frame.hops.max(1),
+                                path: if path_strs.is_empty() {
+                                    vec![addr]
                                 } else {
-                                    "RouterOS".into()
+                                    path_strs
                                 },
-                                board: String::new(),
-                                uptime_secs: 0,
+                                l2mtu: frame.l2mtu as u32,
+                                identity: if !frame.identity.is_empty() {
+                                    frame.identity.clone()
+                                } else {
+                                    prev.as_ref().map(|p| p.identity.clone()).unwrap_or_default()
+                                },
+                                version: if !frame.version.is_empty() {
+                                    frame.version.clone()
+                                } else {
+                                    prev.as_ref()
+                                        .map(|p| p.version.clone())
+                                        .filter(|v| !v.is_empty())
+                                        .unwrap_or_else(|| "RouterOS".into())
+                                },
+                                board: if !frame.board.is_empty() {
+                                    frame.board.clone()
+                                } else {
+                                    prev.as_ref().map(|p| p.board.clone()).unwrap_or_default()
+                                },
+                                uptime_secs: if frame.uptime_secs > 0 {
+                                    frame.uptime_secs
+                                } else {
+                                    prev.as_ref().map(|p| p.uptime_secs).unwrap_or(0)
+                                },
                                 active: true,
                                 encrypted: frame.encrypted,
                                 last_seen_epoch: now,
@@ -551,6 +760,74 @@ pub fn spawn_romon_listener(state: Arc<Mutex<RomonState>>) {
                             s.prune_expired(now);
                             let snapshot: Vec<RomonPeer> = s.peers.values().cloned().collect();
                             write_romon_peers(&snapshot);
+
+                            // If we received an unencrypted Discovery Request (`0x01`), reply with
+                            // a unicast `0x02` Discovery Reply carrying our Identity/Version/Board/Uptime!
+                            if frame.frame_type == 0x01 && !frame.encrypted {
+                                let ident = if s.identity.is_empty() {
+                                    "OpenROS".into()
+                                } else {
+                                    s.identity.clone()
+                                };
+                                reply_info = Some((own_id, ident, s.clone()));
+                            }
+                        }
+                    }
+                    if let Some((own_id, ident, snap_state)) = reply_info
+                        && std::path::Path::new("/sbin/openros-romon-tx").exists()
+                        && let Ok(entries) = std::fs::read_dir("/sys/class/net")
+                    {
+                        let uptime = read_uptime_secs();
+                        for e in entries.flatten() {
+                            let Ok(ifname) = e.file_name().into_string() else {
+                                continue;
+                            };
+                            if ifname == "lo" {
+                                continue;
+                            }
+                            let (allowed, cost) = snap_state.is_port_allowed(&ifname);
+                            if !allowed {
+                                continue;
+                            }
+                            let Some(if_mac) = std::fs::read_to_string(format!(
+                                "/sys/class/net/{ifname}/address"
+                            ))
+                            .ok()
+                            .and_then(|s| parse_mac(&s))
+                            .filter(|m| *m != [0u8; 6]) else {
+                                continue;
+                            };
+                            let l2mtu = std::fs::read_to_string(format!(
+                                "/sys/class/net/{ifname}/mtu"
+                            ))
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u16>().ok())
+                            .unwrap_or(1500)
+                            .max(1500);
+                            let reply = encode_discovery_reply(
+                                eth_src,
+                                if_mac,
+                                frame.originator_id,
+                                own_id,
+                                1,
+                                l2mtu,
+                                cost.min(u16::MAX as u32) as u16,
+                                &ident,
+                                "OpenROS-Rust x86_64",
+                                uptime,
+                            );
+                            if let Ok(mut tx) = Command::new("/sbin/openros-romon-tx")
+                                .arg(&ifname)
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn()
+                            {
+                                if let Some(mut stdin) = tx.stdin.take() {
+                                    let _ = stdin.write_all(&reply);
+                                }
+                                let _ = tx.wait();
+                            }
                         }
                     }
                 }
@@ -602,5 +879,36 @@ mod tests {
         let decoded = decode_romon_payload(src, payload).expect("decode encrypted");
         assert!(decoded.encrypted);
         assert_eq!(decoded.originator_id, [0xCC, 0x2D, 0xE0, 0x5C, 0xA7, 0x20]);
+    }
+
+    #[test]
+    fn roundtrip_type02_discovery_reply_with_identity_version_board_uptime() {
+        let dst_mac = [0xCC, 0x2D, 0xE0, 0x5C, 0xA7, 0x20];
+        let src_mac = [0x02, 0x1D, 0xBE, 0xF9, 0xE1, 0x18];
+        let dst_id = [0, 0, 0, 0, 0, 1];
+        let src_id = [0, 0, 0, 0, 0, 3];
+        let frame = encode_discovery_reply(
+            dst_mac,
+            src_mac,
+            dst_id,
+            src_id,
+            1,
+            1500,
+            100,
+            "OpenROS",
+            "OpenROS-Rust x86_64",
+            12345,
+        );
+        let (eth_src, pl) = extract_romon_from_packet(1, &frame).expect("extract 0x02");
+        assert_eq!(eth_src, src_mac);
+        let decoded = decode_romon_payload(eth_src, pl).expect("decode 0x02");
+        assert_eq!(decoded.frame_type, 0x02);
+        assert_eq!(decoded.originator_id, src_id);
+        assert_eq!(decoded.identity, "OpenROS");
+        assert_eq!(decoded.version, "7.3.0");
+        assert_eq!(decoded.board, "OpenROS-Rust x86_64");
+        assert_eq!(decoded.uptime_secs, 12345);
+        assert_eq!(decoded.l2mtu, 1500);
+        assert_eq!(decoded.cost, 100);
     }
 }

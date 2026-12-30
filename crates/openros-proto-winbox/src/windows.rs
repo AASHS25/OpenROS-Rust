@@ -15547,17 +15547,34 @@ pub(crate) fn handle_romon_ports<B: SystemBackend>(
 }
 
 /// Tools -> RoMON Discovery (`[127, 4]`).
+///
+/// Follows the WinBox 4 streaming `type: "query"` lifecycle (identical to Torch `[45, 5]`):
+/// - `STD_START` (`16646159`): allocate `task_id`, return `STD_ID = task_id` (flips Start -> Stop)
+/// - `STD_LIST` (polled every `autorefresh: 1000` ms with `STD_ID = task_id`): return live peers
+/// - `STD_CANCEL` (`16646161`): stop task and return `base_reply(msg)` (flips Stop -> Start)
 pub(crate) fn handle_romon_discovery<B: SystemBackend>(
+    session: &mut SessionState,
     msg: &M2Message,
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
-    // cancelcmd (16646161 = 0x00FE_0011): mark query finished so WinBox switches Stop -> Start
-    if cmd == 16_646_161 {
+    if cmd == 16_646_159 {
+        let task_id = session.next_task;
+        session.next_task = session.next_task.wrapping_add(1).max(1);
+        session.romon_discovery_tasks.insert(task_id);
         let mut rep = base_reply(msg);
-        rep.add_bool(STD_FINISHED, true);
+        rep.add_u32(STD_ID, task_id);
         return rep;
     }
+    if cmd == 16_646_161 {
+        if let Some(tid) = msg.get_u32(STD_ID) {
+            session.romon_discovery_tasks.remove(&tid);
+        } else {
+            session.romon_discovery_tasks.clear();
+        }
+        return base_reply(msg);
+    }
+
     let peers = openros_daemons::romon::read_romon_peers();
     let neighbors = {
         let g = engine.lock().expect("engine mutex poisoned");
@@ -15618,11 +15635,11 @@ pub(crate) fn handle_romon_discovery<B: SystemBackend>(
         objs.push(o);
     }
 
-    // For startcmd (16646159 = 0x00FE_000F), omit STD_FINISHED so WinBox keeps
-    // the Discovery query active (showing the red Stop button) until cancelled.
-    if cmd == 16_646_159 {
+    if let Some(tid) = msg.get_u32(STD_ID) {
+        if !session.romon_discovery_tasks.contains(&tid) {
+            return error_reply(msg, ERR_NO_ITEM, "The command is not running");
+        }
         let mut rep = base_reply(msg);
-        rep.add_u32(crate::m2::STD_COUNT, objs.len() as u32);
         rep.add_msg_array(STD_OBJECTS, objs);
         return rep;
     }

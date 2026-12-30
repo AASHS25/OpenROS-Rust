@@ -555,6 +555,7 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         if rs.current_id == [0u8; 6] {
             rs.current_id = openros_daemons::romon::detect_default_romon_id();
         }
+        rs.identity = snap.identity.clone();
         rs.secrets = secrets;
         rs.ports = ports;
     }
