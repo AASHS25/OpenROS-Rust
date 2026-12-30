@@ -199,7 +199,7 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
 
 <table>
   <tr>
-    <td align="center" width="20%">
+    <td align="center" width="33%">
       <a href="https://idve.cloud" target="_blank">
         <img src="sponsor/idve.png" alt="IDVE Cloud" height="60" />
       </a>
@@ -207,7 +207,7 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>IDVE</strong><br />
       <a href="https://idve.cloud">idve.cloud</a>
     </td>
-    <td align="center" width="20%">
+    <td align="center" width="33%">
       <a href="https://idbsd.com" target="_blank">
         <img src="sponsor/indobsd.png" alt="IndoBSD" height="60" />
       </a>
@@ -215,7 +215,7 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>IndoBSD</strong><br />
       <a href="https://idbsd.com">idbsd.com</a> &middot; <a href="https://indobsd.id">indobsd.id</a>
     </td>
-    <td align="center" width="20%">
+    <td align="center" width="33%">
       <a href="https://nocs-system.com" target="_blank">
         <img src="sponsor/noc-system.png" alt="NOCS System" height="72" />
       </a>
@@ -223,19 +223,29 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>NOCS</strong><br />
       <a href="https://nocs-system.com">nocs-system.com</a>
     </td>
-    <td align="center" width="20%">
+  </tr>
+  <tr>
+    <td align="center" width="33%">
       <img src="sponsor/x86.png" alt="X86 True Performance" height="60" />
       <br />
       <strong>X86</strong><br />
       True Performance
     </td>
-    <td align="center" width="20%">
+    <td align="center" width="33%">
       <a href="https://leleradius.com/" target="_blank">
         <img src="sponsor/leleradius.png" alt="LeleRadius" height="50" />
       </a>
       <br />
       <strong>LeleRadius</strong><br />
       <a href="https://leleradius.com/">leleradius.com</a>
+    </td>
+    <td align="center" width="33%">
+      <a href="https://netadmin.jasafix.com/" target="_blank">
+        <img src="sponsor/netadmin-jasafix.png" alt="NetAdmin by JasaFix" height="60" />
+      </a>
+      <br />
+      <strong>NetAdmin by JasaFix</strong><br />
+      <a href="https://netadmin.jasafix.com/">netadmin.jasafix.com</a>
     </td>
   </tr>
 </table>
