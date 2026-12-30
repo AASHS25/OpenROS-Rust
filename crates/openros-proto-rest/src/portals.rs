@@ -780,7 +780,7 @@ function setMode(m){{
   document.getElementById('u-in').value = m==='admin' ? 'admin' : '';
 }}
 async function api(method,url,body){{
-  const r = await fetch(url,{{method,headers:{{'Authorization':authHdr,'Content-Type':'application/json','X-OpenROS-Request':'1'}},body:body?JSON.stringify(body):undefined}});
+  const r = await fetch(url,{{method,credentials:'omit',headers:{{'Authorization':authHdr,'Content-Type':'application/json','X-OpenROS-Request':'1'}},body:body?JSON.stringify(body):undefined}});
   if(!r.ok) throw new Error((await r.text())||r.statusText);
   return r.json();
 }}

@@ -95,6 +95,17 @@ impl HttpResponse {
         r
     }
 
+    /// 401 Unauthorized without `WWW-Authenticate: Basic` so browser XHR/fetch
+    /// calls from WebFig / UserMan do not pop up a duplicate native HTTP Basic
+    /// Auth dialog on top of the HTML login form.
+    pub fn unauthorized_no_prompt() -> Self {
+        Self::json(
+            401,
+            "Unauthorized",
+            &json!({"error": 401, "message": "Unauthorized"}),
+        )
+    }
+
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -540,15 +551,31 @@ fn authorize_rest_request<B: SystemBackend>(
         }
     }
 
+    // Browser XHR/fetch requests from WebFig and UserMan send `X-OpenROS-Request: 1`.
+    // Suppress `WWW-Authenticate: Basic` on 401 for those requests so browsers do not
+    // display a competing native Basic Auth popup over the HTML login form.
+    let suppress_basic_prompt = req
+        .headers
+        .get("x-openros-request")
+        .map(String::as_str)
+        == Some("1");
+    let unauth = || {
+        if suppress_basic_prompt {
+            HttpResponse::unauthorized_no_prompt()
+        } else {
+            HttpResponse::unauthorized()
+        }
+    };
+
     // Authenticate via HTTP Basic Auth
     let Some(auth_hdr) = req.headers.get("authorization") else {
-        return Err(HttpResponse::unauthorized());
+        return Err(unauth());
     };
     let Some((user, pass)) = decode_basic_auth(auth_hdr) else {
         auth.lock()
             .expect("auth mutex poisoned")
             .record_login_failure(peer_ip);
-        return Err(HttpResponse::unauthorized());
+        return Err(unauth());
     };
     let actor = {
         let mut guard = auth.lock().expect("auth mutex poisoned");
@@ -566,7 +593,7 @@ fn authorize_rest_request<B: SystemBackend>(
             }
             Err(_) => {
                 guard.record_login_failure(peer_ip);
-                return Err(HttpResponse::unauthorized());
+                return Err(unauth());
             }
         }
     };
@@ -3295,5 +3322,47 @@ mod tests {
             };
             assert_eq!(handle_http_request(&rest_req, &engine, &auth).status, 429);
         });
+    }
+
+    #[test]
+    fn webfig_xhr_suppresses_basic_auth_popup_header() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::default()));
+
+        // Direct REST API client (no X-OpenROS-Request) -> keeps WWW-Authenticate: Basic
+        let api_req = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/overview".into(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let api_resp = handle_http_request(&api_req, &engine, &auth);
+        assert_eq!(api_resp.status, 401);
+        assert!(
+            api_resp
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("www-authenticate")),
+            "direct REST API 401 should include WWW-Authenticate"
+        );
+
+        // WebFig / browser XHR (with X-OpenROS-Request: 1) -> omits WWW-Authenticate
+        let mut webfig_hdrs = BTreeMap::new();
+        webfig_hdrs.insert("x-openros-request".into(), "1".into());
+        let webfig_req = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/overview".into(),
+            headers: webfig_hdrs,
+            body: Vec::new(),
+        };
+        let webfig_resp = handle_http_request(&webfig_req, &engine, &auth);
+        assert_eq!(webfig_resp.status, 401);
+        assert!(
+            !webfig_resp
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("www-authenticate")),
+            "WebFig XHR 401 must NOT send WWW-Authenticate (causes duplicate browser Basic Auth popup)"
+        );
     }
 }
