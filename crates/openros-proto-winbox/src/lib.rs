@@ -802,13 +802,14 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [85, 12]
             | [88, 155]
             | [88, 162]
+            | [127, 2]
             | [138, 16]
     );
     let is_firewall_table = matches!(
         to,
         [20, 3] | [20, 5] | [20, 7] | [20, 87] | [20, 42] | [20, 111] | [20, 44] | [20, 89]
     );
-    let is_live_tool = matches!(to, [22] | [26] | [27, 15] | [88, 153]);
+    let is_live_tool = matches!(to, [22] | [26] | [27, 15] | [88, 153] | [127, 4]);
     let is_torch = to == [45, 5];
     let is_readonly = matches!(
         to,
@@ -886,6 +887,11 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             cmds.push((6, true)); // Inject Pcap Start
             cmds.push((7, true)); // Inject Pcap Cancel
             cmds.push((8, false)); // Inject Pcap Poll
+        }
+        if to == [127, 2] {
+            cmds.push((7, false)); // RoMON Ping Start
+            cmds.push((8, false)); // RoMON Ping Cancel
+            cmds.push((0x00FE_0010, true)); // RoMON Settings Reset
         }
     } else if to == [24, 23] {
         // System -> Packages (ro: 1 map with schedule actions + Check Installation)
