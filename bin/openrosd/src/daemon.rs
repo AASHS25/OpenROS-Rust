@@ -1833,6 +1833,56 @@ pub fn run_unified_daemon(
 }
 
 #[cfg(unix)]
+/// Conservative read-only check for CLI commands executed by non-write (e.g. `read`) actors.
+fn is_read_only_cli_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed == ".." || trimmed == "/" || trimmed == "?" || trimmed == "help" {
+        return true;
+    }
+    if trimmed.contains(';') || trimmed.starts_with(':') || trimmed.starts_with('!') {
+        return false;
+    }
+    // Check last non-argument verb token (or slash-separated suffix)
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let has_mutating = tokens.iter().any(|t| {
+        let base = t.rsplit('/').next().unwrap_or(t);
+        matches!(
+            base,
+            "add"
+                | "set"
+                | "remove"
+                | "enable"
+                | "disable"
+                | "move"
+                | "comment"
+                | "reset"
+                | "reboot"
+                | "shutdown"
+                | "upgrade"
+                | "downgrade"
+                | "install"
+                | "uninstall"
+                | "sign"
+                | "import"
+                | "run"
+                | "start"
+                | "stop"
+                | "flush"
+                | "unset"
+                | "kick"
+                | "setup"
+                | "apply"
+                | "load"
+                | "save"
+                | "undo"
+                | "redo"
+                | "edit"
+                | "password"
+        )
+    });
+    !has_mutating
+}
+
 async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRuntime>) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
@@ -1888,6 +1938,29 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                 }
             }
             "exec" => {
+                // [A-01] Enforce RBAC Write policy for IPC CLI/SSH commands
+                let can_write = {
+                    let guard = shared.auth.lock().expect("auth mutex poisoned");
+                    guard.has_policy(&req.actor, openros_auth::Policy::Write)
+                };
+                if !can_write && !is_read_only_cli_line(&req.line) {
+                    let eng = shared.engine.lock().expect("engine mutex poisoned");
+                    IpcResponse {
+                        ok: false,
+                        text: String::new(),
+                        error: "not enough permissions".into(),
+                        prompt: eng.prompt_for_context(&req.actor, &session_ctx),
+                        backend: format!("{} (unified daemon)", eng.backend().backend_name()),
+                        safe_mode: eng.safe_mode_active(),
+                        context: session_ctx.clone(),
+                        interfaces: eng
+                            .backend()
+                            .list_interfaces()
+                            .into_iter()
+                            .map(|i| i.name)
+                            .collect(),
+                    }
+                } else {
                 let mut eng = shared.engine.lock().expect("engine mutex poisoned");
                 let prev_rev = eng.revision();
                 let res =
@@ -1925,6 +1998,7 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                         context: session_ctx.clone(),
                         interfaces: ifaces,
                     },
+                }
                 }
             }
             _ => IpcResponse {

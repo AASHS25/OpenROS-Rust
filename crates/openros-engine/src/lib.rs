@@ -1394,19 +1394,71 @@ impl<B: SystemBackend> Engine<B> {
         actor: &str,
     ) -> Result<Vec<String>, String> {
         let printed = self.dispatch(menu, "print", &[], actor)?;
-        let filtered_args: Vec<String> = args
+        let filtered_args: Vec<&str> = args
             .iter()
-            .filter(|a| a.as_str() != "where")
-            .cloned()
+            .map(String::as_str)
+            .filter(|a| *a != "where")
             .collect();
-        let (_pos, kv) = parse_args(&filtered_args);
+
+        enum FindOp {
+            Eq,
+            Ne,
+            Regex,
+            NotRegex,
+        }
+        let mut predicates: Vec<(String, FindOp, String)> = Vec::new();
+        for tok in &filtered_args {
+            if let Some((k, v)) = tok.split_once("!=") {
+                if k.is_empty() {
+                    return Err(format!("invalid find filter '{tok}'"));
+                }
+                predicates.push((k.to_string(), FindOp::Ne, v.trim_matches('"').to_string()));
+            } else if let Some((k, v)) = tok.split_once("!~") {
+                if k.is_empty() {
+                    return Err(format!("invalid find filter '{tok}'"));
+                }
+                predicates.push((
+                    k.to_string(),
+                    FindOp::NotRegex,
+                    v.trim_matches('"').to_string(),
+                ));
+            } else if let Some((k, v)) = tok.split_once('~') {
+                let (key, op) = if let Some(nk) = k.strip_prefix('!') {
+                    (nk, FindOp::NotRegex)
+                } else {
+                    (k, FindOp::Regex)
+                };
+                if key.is_empty() {
+                    return Err(format!("invalid find filter '{tok}'"));
+                }
+                predicates.push((key.to_string(), op, v.trim_matches('"').to_string()));
+            } else if let Some((k, v)) = tok.split_once('=') {
+                let (key, op) = if let Some(nk) = k.strip_prefix('!') {
+                    (nk, FindOp::Ne)
+                } else {
+                    (k, FindOp::Eq)
+                };
+                if key.is_empty() {
+                    return Err(format!("invalid find filter '{tok}'"));
+                }
+                predicates.push((key.to_string(), op, v.trim_matches('"').to_string()));
+            } else {
+                // [H-01] Never silently ignore bare words or unsupported operators (e.g. `dynamic`, `k>v`)
+                return Err(format!(
+                    "unsupported find filter '{tok}'; use key=value, key!=value, or key~pattern"
+                ));
+            }
+        }
+
         let mut ids = Vec::new();
         for (idx, row) in printed.rows.iter().enumerate() {
-            let matched = kv.iter().all(|(k, v)| {
-                if let Some(neg_k) = k.strip_prefix('!') {
-                    row.get(neg_k).map(String::as_str).unwrap_or("") != v
-                } else {
-                    row.get(k).map(String::as_str).unwrap_or("") == v
+            let matched = predicates.iter().all(|(k, op, v)| {
+                let actual = row.get(k).map(String::as_str).unwrap_or("");
+                match op {
+                    FindOp::Eq => actual == v,
+                    FindOp::Ne => actual != v,
+                    FindOp::Regex => find_pattern_matches(actual, v),
+                    FindOp::NotRegex => !find_pattern_matches(actual, v),
                 }
             });
             if matched {
@@ -1420,7 +1472,52 @@ impl<B: SystemBackend> Engine<B> {
         }
         Ok(ids)
     }
+}
 
+/// Lightweight, panic-free RouterOS `~` pattern matcher supporting `|` alternation,
+/// `^` start anchor, `$` end anchor, `.*` wildcard, and substring matching.
+fn find_pattern_matches(haystack: &str, pattern: &str) -> bool {
+    if pattern.is_empty() {
+        return true;
+    }
+    pattern.split('|').any(|alt| {
+        let anchored_start = alt.starts_with('^');
+        let anchored_end = alt.ends_with('$');
+        let inner = alt.strip_prefix('^').unwrap_or(alt);
+        let inner = inner.strip_suffix('$').unwrap_or(inner);
+        let parts: Vec<&str> = inner.split(".*").collect();
+        if parts.len() == 1 {
+            match (anchored_start, anchored_end) {
+                (true, true) => haystack == inner,
+                (true, false) => haystack.starts_with(inner),
+                (false, true) => haystack.ends_with(inner),
+                (false, false) => haystack.contains(inner),
+            }
+        } else {
+            let mut pos = 0usize;
+            for (idx, part) in parts.iter().enumerate() {
+                if part.is_empty() {
+                    continue;
+                }
+                if idx == 0 && anchored_start {
+                    if !haystack[pos..].starts_with(part) {
+                        return false;
+                    }
+                    pos += part.len();
+                } else if idx + 1 == parts.len() && anchored_end {
+                    return haystack[pos..].ends_with(part);
+                } else if let Some(found) = haystack[pos..].find(part) {
+                    pos += found + part.len();
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+    })
+}
+
+impl<B: SystemBackend> Engine<B> {
     /// Resolve single/multiple selectors (`0`, `0,1`, `0-2`, `*1`, `numbers=0,1`, or key=value match)
     /// against `rows` into stable item identifiers (`.id` or `name` or reverse-sorted indices).
     fn resolve_targets(

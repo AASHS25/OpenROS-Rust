@@ -25,12 +25,15 @@ ROOT="$(cd "$HERE/.." && pwd)"
 OUT="${ROOT}/build"
 
 case "$PKG_NAME" in
-    routeros|system|""|*[^a-zA-Z0-9._-]*)
+    .|..|routeros|system|""|*[^a-zA-Z0-9._-]*)
         echo "ERROR: invalid extra package name '$PKG_NAME'" >&2
         exit 1
         ;;
 esac
 [ -d "$SRC_DIR" ] || { echo "ERROR: source directory '$SRC_DIR' not found" >&2; exit 1; }
+
+# Sanitize description so it never contains newlines or unescaped quotes
+SAFE_DESC="$(printf '%s' "$PKG_DESC" | tr '\r\n' '  ' | sed 's/\\/\\\\/g; s/"/\\"/g')"
 
 mkdir -p "$OUT"
 STAGE="$(mktemp -d)"
@@ -43,7 +46,7 @@ NAME=${PKG_NAME}
 VERSION=${PKG_VERSION}
 ARCH=x86_64
 BUILD_TIME=$(date -u +%s)
-DESCRIPTION="${PKG_DESC}"
+DESCRIPTION="${SAFE_DESC}"
 EOF
 (cd "$STAGE" && sha256sum "${PKG_NAME}.sqfs" manifest.env > SHA256SUMS)
 

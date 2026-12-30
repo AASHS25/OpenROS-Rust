@@ -1878,13 +1878,17 @@ pub fn handle_http_request<B: SystemBackend>(
                     &json!({"error": 400, "message": "PATCH requires item id"}),
                 );
             };
-            let Ok(attrs) = parse_json_attrs(&req.body) else {
+            let Ok(mut attrs) = parse_json_attrs(&req.body) else {
                 return HttpResponse::json(
                     400,
                     "Bad Request",
                     &json!({"error": 400, "message": "expected JSON object body"}),
                 );
             };
+            // [P-01] Never wipe a user's password when PATCH /rest/user/<id> sends password:""
+            if parent == "user" {
+                attrs.retain(|a| a != "password=\"\"" && a != "password=");
+            }
             let item_id = percent_decode(raw_id);
             (format!("/{parent} set {item_id}"), attrs)
         }
@@ -1986,6 +1990,12 @@ fn handle_generic_rest<B: SystemBackend>(
                     guard.files_dir() == std::path::Path::new("/rw/files"),
                 )
             };
+            if rest_table == "user" {
+                // [A-02] Never expose stored user passwords/hashes via /rest/generic/user
+                for r in &mut rows {
+                    r.remove("password");
+                }
+            }
             if rest_table == "ip/dhcp-relay" {
                 let live_cnt = openros_daemons::dhcp_server::read_relay_counters_tsv(
                     std::path::Path::new("/run/openros-dhcp-relay-counters.tsv"),

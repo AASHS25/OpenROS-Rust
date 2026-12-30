@@ -148,12 +148,18 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "cli" => {
+            let actor = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .ok()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty() && u != "root")
+                .unwrap_or_else(|| "admin".to_string());
             #[cfg(unix)]
             {
                 let sock = daemon::ipc_socket_path();
                 if config_path.is_none()
                     && sock.exists()
-                    && let Ok(mut ipc_session) = daemon::IpcCliSession::connect(&sock, "admin")
+                    && let Ok(mut ipc_session) = daemon::IpcCliSession::connect(&sock, &actor)
                 {
                     if let Err(e) = openros_cli::run_interactive_session(&mut ipc_session) {
                         eprintln!("cli error: {e}");
@@ -169,7 +175,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if let Err(e) = openros_cli::run_interactive(&mut engine, "admin") {
+            if let Err(e) = openros_cli::run_interactive(&mut engine, &actor) {
                 eprintln!("cli error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -181,12 +187,18 @@ fn main() -> ExitCode {
                 eprintln!("usage: openrosd [--config <path>] exec <command>");
                 return ExitCode::FAILURE;
             }
+            let actor = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .ok()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty() && u != "root")
+                .unwrap_or_else(|| "admin".to_string());
             #[cfg(unix)]
             {
                 let sock = daemon::ipc_socket_path();
                 if config_path.is_none()
                     && sock.exists()
-                    && let Ok(mut ipc_session) = daemon::IpcCliSession::connect(&sock, "admin")
+                    && let Ok(mut ipc_session) = daemon::IpcCliSession::connect(&sock, &actor)
                 {
                     return match ipc_session.execute_line(&cmd) {
                         Ok(text) => {

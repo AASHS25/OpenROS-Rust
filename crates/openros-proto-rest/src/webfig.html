@@ -2069,6 +2069,8 @@ async function saveFormModal(editId){
     if(!el) continue;
     const v = el.value;
     if(f.req && !v.trim()){ toast(`Field "${f.l}" is required`, true); return; }
+    // [P-01] Never send empty password fields on edit/create (empty = unchanged)
+    if(f.type === 'password' && v === '') continue;
     if(v !== '' || editId) body[f.k] = v;
   }
   try{

@@ -135,6 +135,11 @@ impl ConfigStore {
                 .and_then(|()| file.write_all(b"\n"))
                 .and_then(|()| file.sync_all())
                 .map_err(|e| format!("failed to write temp file '{}': {e}", tmp_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            }
             fs::rename(&tmp_path, &self.path).map_err(|e| {
                 format!(
                     "failed to atomically replace '{}': {e}",

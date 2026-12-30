@@ -187,24 +187,40 @@ if [ -n "$DATA_DEV" ]; then
         PFILE="$(basename "$pkg")"
         echo "OpenROS-Rust: processing package ${PFILE} (boot=${BOOT_DEV})..."
         rm -rf "$STAGE_DIR"
-        mkdir -p "$STAGE_DIR"
+        mkdir -p "$STAGE_DIR" 2>/dev/null || {
+            log_upgrade "ERROR: failed to create staging dir for ${PFILE}"
+            continue
+        }
         if ! tar -xf "$pkg" -C "$STAGE_DIR" 2>/dev/null; then
             log_upgrade "ERROR: corrupt package ${PFILE}"
             rm -rf "$STAGE_DIR"
+            mv "$pkg" "${pkg}.failed" 2>/dev/null || true
             continue
         fi
         if [ -f "$STAGE_DIR/SHA256SUMS" ]; then
             if ! (cd "$STAGE_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
                 log_upgrade "ERROR: SHA256 verification failed for ${PFILE}"
                 rm -rf "$STAGE_DIR"
+                mv "$pkg" "${pkg}.failed" 2>/dev/null || true
                 continue
             fi
         fi
+        # [Q-01] Parse manifest.env strictly as data (NEVER `source`/`.` it under PID 1)
         KIND=""
         NAME=""
         VERSION=""
         if [ -f "$STAGE_DIR/manifest.env" ]; then
-            . "$STAGE_DIR/manifest.env"
+            while IFS='=' read -r mk mv_val || [ -n "$mk" ]; do
+                mv_val="${mv_val#\"}"
+                mv_val="${mv_val%\"}"
+                mv_val="${mv_val#\'}"
+                mv_val="${mv_val%\'}"
+                case "$mk" in
+                    KIND) KIND="$mv_val" ;;
+                    NAME) NAME="$mv_val" ;;
+                    VERSION) VERSION="$mv_val" ;;
+                esac
+            done < "$STAGE_DIR/manifest.env"
         fi
         if [ "$KIND" = "system" ] && [ -f "$STAGE_DIR/system.sqfs" ]; then
             if ! is_writable_boot_dev; then
@@ -214,11 +230,11 @@ if [ -n "$DATA_DEV" ]; then
                     [ -f "$STAGE_DIR/initramfs.cpio.xz" ] && apply_system_file "$STAGE_DIR/initramfs.cpio.xz" initramfs.cpio.xz || true
                     [ -f "$STAGE_DIR/vmlinuz" ] && apply_system_file "$STAGE_DIR/vmlinuz" vmlinuz || true
                     if [ -f "$STAGE_DIR/grub.cfg" ]; then
-                        mkdir -p /mnt/iso/boot/grub
+                        mkdir -p /mnt/iso/boot/grub 2>/dev/null || true
                         cp "$STAGE_DIR/grub.cfg" /mnt/iso/boot/grub/grub.cfg 2>/dev/null || true
                     fi
                     if [ -f "$STAGE_DIR/BOOTX64.EFI" ]; then
-                        mkdir -p /mnt/iso/EFI/BOOT
+                        mkdir -p /mnt/iso/EFI/BOOT 2>/dev/null || true
                         cp "$STAGE_DIR/BOOTX64.EFI" /mnt/iso/EFI/BOOT/BOOTX64.EFI 2>/dev/null || true
                     fi
                     remount_boot_ro
@@ -232,6 +248,14 @@ if [ -n "$DATA_DEV" ]; then
                 log_upgrade "ERROR: failed to remount ${BOOT_DEV} read-write"
             fi
         elif [ "$KIND" = "extra" ] && [ -n "$NAME" ]; then
+            case "$NAME" in
+                .|..|routeros|system|*[^A-Za-z0-9._-]*)
+                    log_upgrade "ERROR: invalid extra package name '${NAME}' in ${PFILE}"
+                    rm -rf "$STAGE_DIR"
+                    mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+                    continue
+                    ;;
+            esac
             SQ_SRC=""
             if [ -f "$STAGE_DIR/${NAME}.sqfs" ]; then
                 SQ_SRC="$STAGE_DIR/${NAME}.sqfs"
@@ -239,13 +263,24 @@ if [ -n "$DATA_DEV" ]; then
                 SQ_SRC="$STAGE_DIR/package.sqfs"
             fi
             if [ -n "$SQ_SRC" ]; then
-                cp "$SQ_SRC" "/mnt/rw/packages/${NAME}.sqfs.new" && sync && \
-                    mv "/mnt/rw/packages/${NAME}.sqfs.new" "/mnt/rw/packages/${NAME}.sqfs"
-                [ -f "$STAGE_DIR/manifest.env" ] && cp "$STAGE_DIR/manifest.env" "/mnt/rw/packages/${NAME}.meta"
-                rm -f "/mnt/rw/packages/${NAME}.disabled" "/mnt/rw/packages/${NAME}.schedule" "$pkg"
-                sync
-                log_upgrade "Installed extra package ${NAME} ${VERSION}"
+                if cp "$SQ_SRC" "/mnt/rw/packages/${NAME}.sqfs.new" 2>/dev/null && sync && \
+                    mv "/mnt/rw/packages/${NAME}.sqfs.new" "/mnt/rw/packages/${NAME}.sqfs" 2>/dev/null; then
+                    [ -f "$STAGE_DIR/manifest.env" ] && cp "$STAGE_DIR/manifest.env" "/mnt/rw/packages/${NAME}.meta" 2>/dev/null || true
+                    rm -f "/mnt/rw/packages/${NAME}.disabled" "/mnt/rw/packages/${NAME}.schedule" "$pkg"
+                    sync
+                    log_upgrade "Installed extra package ${NAME} ${VERSION}"
+                else
+                    rm -f "/mnt/rw/packages/${NAME}.sqfs.new"
+                    mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+                    log_upgrade "ERROR: failed installing extra package ${NAME} (check free space on /rw)"
+                fi
+            else
+                mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+                log_upgrade "ERROR: missing .sqfs payload in ${PFILE}"
             fi
+        else
+            mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+            log_upgrade "ERROR: unrecognized package manifest in ${PFILE} (KIND=${KIND:-empty})"
         fi
         rm -rf "$STAGE_DIR"
     done

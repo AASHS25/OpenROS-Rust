@@ -845,36 +845,43 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                     if let Some(sal) = r.get("src-address-list") {
                         let (neg, name) = split_negation(sal);
                         let sid = format!("v6_{}", address_list_set_name(name)?);
-                        if sets6.contains_key(&sid) {
-                            terms.push(format!("ip6 saddr {}@{sid}", if neg { "!= " } else { "" }));
+                        if !sets6.contains_key(&sid) {
+                            return Err(format!("unknown IPv6 src-address-list '{name}'"));
                         }
+                        terms.push(format!("ip6 saddr {}@{sid}", if neg { "!= " } else { "" }));
                     }
                     if let Some(dal) = r.get("dst-address-list") {
                         let (neg, name) = split_negation(dal);
                         let sid = format!("v6_{}", address_list_set_name(name)?);
-                        if sets6.contains_key(&sid) {
-                            terms.push(format!("ip6 daddr {}@{sid}", if neg { "!= " } else { "" }));
+                        if !sets6.contains_key(&sid) {
+                            return Err(format!("unknown IPv6 dst-address-list '{name}'"));
                         }
+                        terms.push(format!("ip6 daddr {}@{sid}", if neg { "!= " } else { "" }));
                     }
-                    if let Some(sp) = r.get("src-port")
-                        && let Some(proto) = pp
-                    {
+                    if let Some(sp) = r.get("src-port") {
+                        let Some(proto) = pp else {
+                            return Err("IPv6 src-port requires protocol=tcp or protocol=udp".into());
+                        };
                         let (neg, pe) = format_ports(sp)?;
                         terms.push(format!("{proto} sport {}{pe}", if neg { "!= " } else { "" }));
                     }
-                    if let Some(dp) = r.get("dst-port")
-                        && let Some(proto) = pp
-                    {
+                    if let Some(dp) = r.get("dst-port") {
+                        let Some(proto) = pp else {
+                            return Err("IPv6 dst-port requires protocol=tcp or protocol=udp".into());
+                        };
                         let (neg, pe) = format_ports(dp)?;
                         terms.push(format!("{proto} dport {}{pe}", if neg { "!= " } else { "" }));
                     }
                     terms.push("counter".into());
                     let act = match r.get("action").map(String::as_str).unwrap_or("accept") {
+                        "accept" => "accept",
                         "drop" => "drop",
                         "reject" => "reject",
                         "masquerade" => "masquerade",
                         "notrack" => "notrack",
-                        _ => "accept",
+                        other => {
+                            return Err(format!("unsupported IPv6 firewall action '{other}'"));
+                        }
                     };
                     terms.push(act.into());
                     if let Some(id) = r.get(".id") {

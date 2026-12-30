@@ -388,12 +388,19 @@ fn process_sentence<B: SystemBackend>(
         }
     }
 
-    // Enforce RBAC Write policy for mutating commands
-    let is_write = cmd.ends_with("/add")
-        || cmd.ends_with("/set")
-        || cmd.ends_with("/remove")
-        || cmd.ends_with("/enable")
-        || cmd.ends_with("/disable");
+    // [A-04] Enforce RBAC Write policy via strict read-only allowlist (any mutating or
+    // administrative command requires Policy::Write)
+    let norm_cmd = cmd.trim().trim_end_matches('/');
+    let is_read_only = norm_cmd.ends_with("/print")
+        || norm_cmd.ends_with("/get")
+        || norm_cmd.ends_with("/getall")
+        || norm_cmd.ends_with("/find")
+        || norm_cmd.ends_with("/listen")
+        || norm_cmd.ends_with("/monitor")
+        || norm_cmd == "/ping"
+        || norm_cmd == "/tool/ping"
+        || norm_cmd == "/tool/traceroute";
+    let is_write = !is_read_only;
     if is_write {
         let can_write = {
             let guard = auth.lock().expect("auth mutex poisoned");

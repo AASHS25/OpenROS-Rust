@@ -413,21 +413,59 @@ impl ScriptVm {
                 .unwrap_or_default();
             return Ok(ScriptVal::Str(val));
         }
-        // Support `[/ip address find interface=ether1]` or `[find ...]`
+        // Support `[/ip address find interface=ether1]` or `[find comment~"rule1"]`
         if let Some((menu_part, filter_part)) = trimmed.split_once(" find") {
             let out = engine.execute(&format!("{} print", menu_part.trim()), actor)?;
             let filter = filter_part.trim();
-            let kv: Option<(&str, &str)> = filter.split_once('=');
+            let filter = filter.strip_prefix("where").map(str::trim).unwrap_or(filter);
+            enum Op {
+                Eq,
+                Ne,
+                Regex,
+                NotRegex,
+            }
+            let mut preds: Vec<(String, Op, String)> = Vec::new();
+            if !filter.is_empty() {
+                for tok in filter.split_whitespace() {
+                    if tok == "where" {
+                        continue;
+                    }
+                    if let Some((k, v)) = tok.split_once("!=") {
+                        preds.push((k.to_string(), Op::Ne, v.trim_matches('"').to_string()));
+                    } else if let Some((k, v)) = tok.split_once("!~") {
+                        preds.push((k.to_string(), Op::NotRegex, v.trim_matches('"').to_string()));
+                    } else if let Some((k, v)) = tok.split_once('~') {
+                        if let Some(nk) = k.strip_prefix('!') {
+                            preds.push((nk.to_string(), Op::NotRegex, v.trim_matches('"').to_string()));
+                        } else {
+                            preds.push((k.to_string(), Op::Regex, v.trim_matches('"').to_string()));
+                        }
+                    } else if let Some((k, v)) = tok.split_once('=') {
+                        if let Some(nk) = k.strip_prefix('!') {
+                            preds.push((nk.to_string(), Op::Ne, v.trim_matches('"').to_string()));
+                        } else {
+                            preds.push((k.to_string(), Op::Eq, v.trim_matches('"').to_string()));
+                        }
+                    } else {
+                        return Err(format!(
+                            "unsupported find filter '{tok}'; use key=value, key!=value, or key~pattern"
+                        ));
+                    }
+                }
+            }
             let ids: Vec<ScriptVal> = out
                 .rows
                 .iter()
                 .filter(|r| {
-                    if let Some((k, v)) = kv {
-                        let clean_v = v.trim_matches('"');
-                        r.get(k).is_some_and(|rv| rv == clean_v)
-                    } else {
-                        true
-                    }
+                    preds.iter().all(|(k, op, v)| {
+                        let actual = r.get(k).map(String::as_str).unwrap_or("");
+                        match op {
+                            Op::Eq => actual == v,
+                            Op::Ne => actual != v,
+                            Op::Regex => script_pattern_matches(actual, v),
+                            Op::NotRegex => !script_pattern_matches(actual, v),
+                        }
+                    })
                 })
                 .filter_map(|r| r.get(".id").cloned().map(ScriptVal::Str))
                 .collect();
@@ -438,7 +476,50 @@ impl ScriptVm {
         let out = engine.execute(&expanded, actor)?;
         Ok(ScriptVal::Str(out.text.trim().to_string()))
     }
+}
 
+fn script_pattern_matches(haystack: &str, pattern: &str) -> bool {
+    if pattern.is_empty() {
+        return true;
+    }
+    pattern.split('|').any(|alt| {
+        let anchored_start = alt.starts_with('^');
+        let anchored_end = alt.ends_with('$');
+        let inner = alt.strip_prefix('^').unwrap_or(alt);
+        let inner = inner.strip_suffix('$').unwrap_or(inner);
+        let parts: Vec<&str> = inner.split(".*").collect();
+        if parts.len() == 1 {
+            match (anchored_start, anchored_end) {
+                (true, true) => haystack == inner,
+                (true, false) => haystack.starts_with(inner),
+                (false, true) => haystack.ends_with(inner),
+                (false, false) => haystack.contains(inner),
+            }
+        } else {
+            let mut pos = 0usize;
+            for (idx, part) in parts.iter().enumerate() {
+                if part.is_empty() {
+                    continue;
+                }
+                if idx == 0 && anchored_start {
+                    if !haystack[pos..].starts_with(part) {
+                        return false;
+                    }
+                    pos += part.len();
+                } else if idx + 1 == parts.len() && anchored_end {
+                    return haystack[pos..].ends_with(part);
+                } else if let Some(found) = haystack[pos..].find(part) {
+                    pos += found + part.len();
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+    })
+}
+
+impl ScriptVm {
     fn expand_vars_in_str(&self, s: &str, locals: &BTreeMap<String, ScriptVal>) -> String {
         let mut out = String::new();
         let chars: Vec<char> = s.chars().collect();

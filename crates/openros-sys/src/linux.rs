@@ -2659,6 +2659,34 @@ pub mod native {
                 let _ = fs::write("/proc/sys/kernel/hostname", format!("{}\n", snapshot.identity));
             }
 
+            // [E-10] Replay persisted hardware interface renames BEFORE creating bridges/VLANs/IPs
+            if let Some(renames) = snapshot.generic_tables.get("interface/rename-map") {
+                for row in renames {
+                    let Some(default_name) = row.get("default-name").filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let Some(target_name) = row.get("name").filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if default_name == target_name {
+                        continue;
+                    }
+                    if self.find_ifindex(target_name).is_err()
+                        && let Ok(index) = self.find_ifindex(default_name)
+                    {
+                        let handle = self.handle.clone();
+                        let tname = target_name.clone();
+                        let _ = self.run_nl(async move {
+                            let _ = handle.link().set(index).down().execute().await;
+                            let res = handle.link().set(index).name(tname).execute().await;
+                            let _ = handle.link().set(index).up().execute().await;
+                            res
+                        });
+                    }
+                }
+            }
+
             // Reconcile bridges & VLANs
             for br in &snapshot.bridges {
                 if self.find_ifindex(&br.name).is_err() {

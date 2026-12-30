@@ -2900,18 +2900,143 @@ impl SystemBackend for MockBackend {
         if new_name.trim().is_empty() || new_name.len() > 15 {
             return Err(format!("invalid interface name '{new_name}'"));
         }
+        if old_name == new_name {
+            return Ok(());
+        }
         if self.interfaces.iter().any(|i| i.name == new_name) {
             return Err(format!("interface '{new_name}' already exists"));
         }
-        let iface = self
-            .interfaces
+        let mac = if let Some(iface) = self.interfaces.iter_mut().find(|i| i.name == old_name) {
+            iface.name = new_name.to_string();
+            iface.mac.clone()
+        } else {
+            return Err(format!("no such interface '{old_name}'"));
+        };
+
+        // [E-10] Persist hardware default-name -> custom-name mapping so renames survive reboot
+        let new_map_id = self.alloc_id();
+        let map_rows = self
+            .generic_tables
+            .entry("interface/rename-map".to_string())
+            .or_default();
+        if let Some(existing) = map_rows
             .iter_mut()
-            .find(|i| i.name == old_name)
-            .ok_or_else(|| format!("no such interface '{old_name}'"))?;
-        iface.name = new_name.to_string();
+            .find(|r| r.get("name").map(String::as_str) == Some(old_name))
+        {
+            if existing.get("default-name").map(String::as_str) == Some(new_name) {
+                // Renamed back to original hardware name -> remove mapping
+                let orig = existing.get("default-name").cloned().unwrap_or_default();
+                map_rows.retain(|r| r.get("default-name").map(String::as_str) != Some(orig.as_str()));
+            } else {
+                existing.insert("name".into(), new_name.to_string());
+            }
+        } else {
+            let mut row = BTreeMap::new();
+            row.insert(".id".into(), new_map_id);
+            row.insert("default-name".into(), old_name.to_string());
+            row.insert("name".into(), new_name.to_string());
+            if !mac.is_empty() {
+                row.insert("mac".into(), mac);
+            }
+            map_rows.push(row);
+        }
+
+        let replace_opt_neg = |val: &mut String| {
+            if val == old_name {
+                *val = new_name.to_string();
+            } else if let Some(rest) = val.strip_prefix('!')
+                && rest == old_name
+            {
+                *val = format!("!{new_name}");
+            }
+        };
+
         for addr in &mut self.addresses {
             if addr.interface == old_name {
                 addr.interface = new_name.to_string();
+            }
+        }
+        for addr in &mut self.ipv6_addresses {
+            if addr.interface == old_name {
+                addr.interface = new_name.to_string();
+            }
+        }
+        for r in &mut self.routes {
+            if r.gateway == old_name {
+                r.gateway = new_name.to_string();
+            } else if let Some((ip, ifc)) = r.gateway.split_once('%')
+                && ifc == old_name
+            {
+                r.gateway = format!("{ip}%{new_name}");
+            }
+        }
+        for r in &mut self.ipv6_routes {
+            if r.gateway == old_name {
+                r.gateway = new_name.to_string();
+            } else if let Some((ip, ifc)) = r.gateway.split_once('%')
+                && ifc == old_name
+            {
+                r.gateway = format!("{ip}%{new_name}");
+            }
+        }
+        for a in &mut self.arp_entries {
+            if a.interface == old_name {
+                a.interface = new_name.to_string();
+            }
+        }
+        for br in &mut self.bridges {
+            if br.name == old_name {
+                br.name = new_name.to_string();
+            }
+        }
+        for bp in &mut self.bridge_ports {
+            if bp.bridge == old_name {
+                bp.bridge = new_name.to_string();
+            }
+            if bp.interface == old_name {
+                bp.interface = new_name.to_string();
+            }
+        }
+        for v in &mut self.vlans {
+            if v.name == old_name {
+                v.name = new_name.to_string();
+            }
+            if v.interface == old_name {
+                v.interface = new_name.to_string();
+            }
+        }
+        for dc in &mut self.dhcp_clients {
+            if dc.interface == old_name {
+                dc.interface = new_name.to_string();
+            }
+        }
+        for ds in &mut self.dhcp_servers {
+            if ds.interface == old_name {
+                ds.interface = new_name.to_string();
+            }
+        }
+        for m in &mut self.interface_list_members {
+            if m.interface == old_name {
+                m.interface = new_name.to_string();
+            }
+        }
+        for fw in &mut self.firewall_rules {
+            for key in ["in-interface", "out-interface"] {
+                if let Some(v) = fw.params.get_mut(key) {
+                    replace_opt_neg(v);
+                }
+            }
+        }
+        for (tbl, rows) in &mut self.generic_tables {
+            if tbl == "interface/rename-map" {
+                continue;
+            }
+            for row in rows {
+                for key in ["interface", "bridge", "in-interface", "out-interface"] {
+                    if let Some(v) = row.get_mut(key) {
+                        replace_opt_neg(v);
+                    }
+                }
             }
         }
         Ok(())
@@ -4292,6 +4417,96 @@ impl SystemBackend for MockBackend {
                 .insert("user".to_string(), default_users());
         }
         ensure_builtin_ppp_and_vpn_tables(&mut self.generic_tables);
+
+        // [K-06] Advance `next_id` past all restored `*<hex>` IDs and deduplicate any
+        // colliding IDs per table so post-reboot items never collide with existing ones.
+        let parse_hex_id = |id: &str| -> Option<u64> {
+            let rest = id.strip_prefix('*')?;
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(rest, 16).ok()
+        };
+        let mut max_id = self.next_id.saturating_sub(1);
+        let mut scan = |id: &str| {
+            if let Some(v) = parse_hex_id(id) {
+                max_id = max_id.max(v);
+            }
+        };
+        for r in &self.interface_lists { scan(&r.id); }
+        for r in &self.interface_list_members { scan(&r.id); }
+        for r in &self.addresses { scan(&r.id); }
+        for r in &self.routes { scan(&r.id); }
+        for r in &self.ipv6_addresses { scan(&r.id); }
+        for r in &self.ipv6_routes { scan(&r.id); }
+        for r in &self.arp_entries { scan(&r.id); }
+        for r in &self.vrfs { scan(&r.id); }
+        for r in &self.firewall_rules { scan(&r.id); }
+        for r in &self.address_lists { scan(&r.id); }
+        for r in &self.pools { scan(&r.id); }
+        for r in &self.dhcp_clients { scan(&r.id); }
+        for r in &self.dhcp_servers { scan(&r.id); }
+        for r in &self.dhcp_networks { scan(&r.id); }
+        for r in &self.dhcp_leases { scan(&r.id); }
+        for r in &self.dns_static { scan(&r.id); }
+        for r in &self.bridges { scan(&r.id); }
+        for r in &self.bridge_ports { scan(&r.id); }
+        for r in &self.vlans { scan(&r.id); }
+        for rows in self.generic_tables.values() {
+            for r in rows {
+                if let Some(id) = r.get(".id") {
+                    scan(id);
+                }
+            }
+        }
+        self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
+
+        // Self-heal duplicate IDs per table (e.g. from pre-0.7.0 config.json)
+        let mut next = self.next_id;
+        let mut alloc = || -> String {
+            let id = format!("*{:X}", next);
+            next = next.saturating_add(1);
+            id
+        };
+        macro_rules! dedup_vec {
+            ($vec:expr) => {{
+                let mut seen = std::collections::BTreeSet::new();
+                for item in &mut $vec {
+                    if item.id.is_empty() || !seen.insert(item.id.clone()) {
+                        item.id = alloc();
+                    }
+                }
+            }};
+        }
+        dedup_vec!(self.interface_lists);
+        dedup_vec!(self.interface_list_members);
+        dedup_vec!(self.addresses);
+        dedup_vec!(self.routes);
+        dedup_vec!(self.ipv6_addresses);
+        dedup_vec!(self.ipv6_routes);
+        dedup_vec!(self.arp_entries);
+        dedup_vec!(self.vrfs);
+        dedup_vec!(self.firewall_rules);
+        dedup_vec!(self.address_lists);
+        dedup_vec!(self.pools);
+        dedup_vec!(self.dhcp_clients);
+        dedup_vec!(self.dhcp_servers);
+        dedup_vec!(self.dhcp_networks);
+        dedup_vec!(self.dhcp_leases);
+        dedup_vec!(self.dns_static);
+        dedup_vec!(self.bridges);
+        dedup_vec!(self.bridge_ports);
+        dedup_vec!(self.vlans);
+        for rows in self.generic_tables.values_mut() {
+            let mut seen = std::collections::BTreeSet::new();
+            for r in rows.iter_mut() {
+                let cur = r.get(".id").cloned().unwrap_or_default();
+                if cur.is_empty() || !seen.insert(cur) {
+                    r.insert(".id".into(), alloc());
+                }
+            }
+        }
+        self.next_id = next;
         Ok(())
     }
 }

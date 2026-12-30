@@ -25,39 +25,79 @@ fn escape_q(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn action_to_code(action: &str) -> u32 {
+fn action_to_code(action: &str) -> Option<u32> {
     match action {
-        "accept" => 0,
-        "return" => 3,
-        "log" => 4,
-        "drop" => 10,
-        "reject" => 11,
-        "fasttrack-connection" => 12,
-        "masquerade" => 21,
-        "src-nat" => 22,
-        "dst-nat" => 23,
-        "redirect" => 24,
-        "notrack" => 30,
-        "change-mss" => 40,
-        _ => 0,
+        "accept" => Some(0),
+        "jump" => Some(1),
+        "return" => Some(2),
+        "log" => Some(3),
+        "passthrough" => Some(4),
+        "add-src-to-address-list" => Some(5),
+        "add-dst-to-address-list" => Some(6),
+        "sniff-tzsp" => Some(7),
+        "sniff-pc" => Some(8),
+        "drop" => Some(10),
+        "reject" => Some(11),
+        "tarpit" => Some(12),
+        "src-nat" => Some(20),
+        "masquerade" => Some(21),
+        "dst-nat" => Some(22),
+        "redirect" => Some(23),
+        "same" => Some(24),
+        "netmap" => Some(25),
+        "endpoint-independent-nat" => Some(26),
+        "socksify" => Some(27),
+        "mark-packet" => Some(30),
+        "mark-connection" => Some(31),
+        "change-mss" => Some(32),
+        "change-dscp" => Some(33),
+        "strip-ipv4-options" => Some(34),
+        "change-ttl" => Some(35),
+        "mark-routing" => Some(36),
+        "set-priority" => Some(37),
+        "clear-df" => Some(39),
+        "fasttrack-connection" => Some(40),
+        "route" => Some(41),
+        "notrack" => Some(42),
+        _ => None,
     }
 }
 
-fn code_to_action(code: u32) -> &'static str {
+fn code_to_action(code: u32) -> Option<&'static str> {
     match code {
-        0 => "accept",
-        3 => "return",
-        4 => "log",
-        10 => "drop",
-        11 => "reject",
-        12 => "fasttrack-connection",
-        21 => "masquerade",
-        22 => "src-nat",
-        23 => "dst-nat",
-        24 => "redirect",
-        30 => "notrack",
-        40 => "change-mss",
-        _ => "accept",
+        0 => Some("accept"),
+        1 => Some("jump"),
+        2 => Some("return"),
+        3 => Some("log"),
+        4 => Some("passthrough"),
+        5 => Some("add-src-to-address-list"),
+        6 => Some("add-dst-to-address-list"),
+        7 => Some("sniff-tzsp"),
+        8 => Some("sniff-pc"),
+        10 => Some("drop"),
+        11 => Some("reject"),
+        12 => Some("tarpit"),
+        20 => Some("src-nat"),
+        21 => Some("masquerade"),
+        22 => Some("dst-nat"),
+        23 => Some("redirect"),
+        24 => Some("same"),
+        25 => Some("netmap"),
+        26 => Some("endpoint-independent-nat"),
+        27 => Some("socksify"),
+        30 => Some("mark-packet"),
+        31 => Some("mark-connection"),
+        32 => Some("change-mss"),
+        33 => Some("change-dscp"),
+        34 => Some("strip-ipv4-options"),
+        35 => Some("change-ttl"),
+        36 => Some("mark-routing"),
+        37 => Some("set-priority"),
+        39 => Some("clear-df"),
+        40 => Some("fasttrack-connection"),
+        41 => Some("route"),
+        42 => Some("notrack"),
+        _ => None,
     }
 }
 
@@ -851,7 +891,9 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         o.add_u32(STD_ID, stable_obj_id(&r.id));
         o.add_u32(STD_NEXT, next_id);
         o.add_string(0x27, &r.chain);
-        o.add_u32(0x28, action_to_code(&r.action));
+        if let Some(code) = action_to_code(&r.action) {
+            o.add_u32(0x28, code);
+        }
         let (raw_pkts, raw_bytes) = counters.get(&r.id).copied().unwrap_or((0, 0));
         let (off_pkts, off_bytes) = offsets.get(&r.id).copied().unwrap_or((0, 0));
         // Official RouterOS 7.24.8 WinBox 4 counter wire IDs: q2710 = Bytes, q2711 = Packets
@@ -1156,7 +1198,19 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                     "forward".into()
                 }
             });
-            let action = msg.get_u32(0x28).map(code_to_action).unwrap_or("accept");
+            let action = match msg.get_u32(0x28) {
+                Some(code) => match code_to_action(code) {
+                    Some(act) => act,
+                    None => {
+                        return error_reply(
+                            msg,
+                            ERR_FAILED,
+                            &format!("Unsupported firewall action code {code}"),
+                        );
+                    }
+                },
+                None => "accept",
+            };
             let mut parts = vec![format!(
                 "/ip firewall {table} add chain={chain} action={action}"
             )];
@@ -1202,7 +1256,14 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                     parts.push(format!("chain={c}"));
                 }
                 if let Some(a) = msg.get_u32(0x28) {
-                    parts.push(format!("action={}", code_to_action(a)));
+                    let Some(act) = code_to_action(a) else {
+                        return error_reply(
+                            msg,
+                            ERR_FAILED,
+                            &format!("Unsupported firewall action code {a}"),
+                        );
+                    };
+                    parts.push(format!("action={act}"));
                 }
                 append_matchers(&mut parts, &ifaces, &iface_lists);
                 if let Some(dis) = msg.get_bool(STD_DISABLED) {
@@ -8654,6 +8715,89 @@ pub(crate) fn handle_ipv6_neighbors<B: SystemBackend>(
     list_reply(msg, objs)
 }
 
+fn decode_port_ranges(arr: &[u32]) -> String {
+    arr.iter()
+        .map(|&v| {
+            let lo = v & 0xFFFF;
+            let hi = (v >> 16) & 0xFFFF;
+            if hi == 0 || hi == lo {
+                lo.to_string()
+            } else {
+                format!("{lo}-{hi}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn append_ipv6_fw_matchers(
+    msg: &M2Message,
+    ifaces: &[openros_sys::InterfaceRecord],
+    parts: &mut Vec<String>,
+) -> Result<(), String> {
+    if let Some(p) = msg.get_u32(0x03) {
+        let pname = match p {
+            1 => "icmp".to_string(),
+            6 => "tcp".to_string(),
+            17 => "udp".to_string(),
+            47 => "gre".to_string(),
+            58 => "icmpv6".to_string(),
+            89 => "ospf".to_string(),
+            112 => "vrrp".to_string(),
+            other => other.to_string(),
+        };
+        parts.push(format!("protocol={pname}"));
+    }
+    if let Some(in_id) = msg.get_u32(0x04)
+        && let Some(ifc) = ifaces.get(in_id.saturating_sub(1) as usize)
+    {
+        parts.push(format!("in-interface={}", ifc.name));
+    }
+    if let Some(out_id) = msg.get_u32(0x05)
+        && let Some(ifc) = ifaces.get(out_id.saturating_sub(1) as usize)
+    {
+        parts.push(format!("out-interface={}", ifc.name));
+    }
+    if let Some(sp) = msg.get_text(0x06).filter(|s| !s.is_empty()) {
+        parts.push(format!("src-port={sp}"));
+    } else if let Some(arr) = msg.get_u32_array(0x06)
+        && !arr.is_empty()
+    {
+        parts.push(format!("src-port={}", decode_port_ranges(arr)));
+    }
+    if let Some(dp) = msg.get_text(0x07).filter(|s| !s.is_empty()) {
+        parts.push(format!("dst-port={dp}"));
+    } else if let Some(arr) = msg.get_u32_array(0x07)
+        && !arr.is_empty()
+    {
+        parts.push(format!("dst-port={}", decode_port_ranges(arr)));
+    }
+    if let Some(dp) = msg.get_text(0x08).filter(|s| !s.is_empty()) {
+        parts.push(format!("dst-port={dp}"));
+    } else if let Some(arr) = msg.get_u32_array(0x08)
+        && !arr.is_empty()
+    {
+        parts.push(format!("dst-port={}", decode_port_ranges(arr)));
+    }
+    if let Some(sal) = msg.get_text(0x11).filter(|s| !s.is_empty()) {
+        parts.push(format!("src-address-list=\"{}\"", escape_q(&sal)));
+    }
+    if let Some(dal) = msg.get_text(0x12).filter(|s| !s.is_empty()) {
+        parts.push(format!("dst-address-list=\"{}\"", escape_q(&dal)));
+    }
+    // Reject any unsupported matcher field in 0x01..=0x26 so a rule is never silently widened
+    for (fid, _) in &msg.fields {
+        if (0x01..=0x26).contains(fid)
+            && !matches!(fid, 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x11 | 0x12)
+        {
+            return Err(format!(
+                "unsupported IPv6 firewall matcher field 0x{fid:02x} (refusing to widen rule)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_ipv6_firewall_table<B: SystemBackend>(
     session: &mut SessionState,
     msg: &M2Message,
@@ -8686,10 +8830,26 @@ pub(crate) fn handle_ipv6_firewall_table<B: SystemBackend>(
                 o.add_u32(STD_ID, id);
                 o.add_u32(STD_NEXT, next_id);
                 o.add_string(0x27, r.get("chain").map(String::as_str).unwrap_or("input"));
-                o.add_u32(
-                    0x28,
-                    action_to_code(r.get("action").map(String::as_str).unwrap_or("accept")),
-                );
+                if let Some(code) =
+                    action_to_code(r.get("action").map(String::as_str).unwrap_or("accept"))
+                {
+                    o.add_u32(0x28, code);
+                }
+                if let Some(p) = r.get("protocol").and_then(|s| proto_to_num(s)) {
+                    o.add_u32(0x03, p);
+                }
+                if let Some(sp) = r.get("src-port").filter(|s| !s.is_empty()) {
+                    o.add_string(0x06, sp);
+                }
+                if let Some(dp) = r.get("dst-port").filter(|s| !s.is_empty()) {
+                    o.add_string(0x07, dp);
+                }
+                if let Some(sal) = r.get("src-address-list").filter(|s| !s.is_empty()) {
+                    o.add_string(0x11, sal);
+                }
+                if let Some(dal) = r.get("dst-address-list").filter(|s| !s.is_empty()) {
+                    o.add_string(0x12, dal);
+                }
                 let (raw_pkts, raw_bytes) = counters.get(&rid).copied().unwrap_or((0, 0));
                 let (off_pkts, off_bytes) =
                     session.fw_counter_offsets.get(&rid).copied().unwrap_or((0, 0));
@@ -8716,8 +8876,30 @@ pub(crate) fn handle_ipv6_firewall_table<B: SystemBackend>(
                     "input".into()
                 }
             });
-            let action = msg.get_u32(0x28).map(code_to_action).unwrap_or("accept");
+            let action = match msg.get_u32(0x28) {
+                Some(code) => match code_to_action(code) {
+                    Some(act) => act,
+                    None => {
+                        return error_reply(
+                            msg,
+                            ERR_FAILED,
+                            &format!("Unsupported IPv6 firewall action code {code}"),
+                        );
+                    }
+                },
+                None => "accept",
+            };
+            let ifaces = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend().list_interfaces()
+            };
             let mut parts = vec![format!("/ipv6 firewall {table} add chain={chain} action={action}")];
+            if let Err(e) = append_ipv6_fw_matchers(msg, &ifaces, &mut parts) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
             if let Some(c) = msg.get_text(STD_COMMENT)
                 && !c.is_empty()
             {
@@ -8742,6 +8924,7 @@ pub(crate) fn handle_ipv6_firewall_table<B: SystemBackend>(
         STD_SET => {
             let ids = msg.get_target_ids();
             let mut g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
             for &id in &ids {
                 let rows = g.backend().list_generic(&menu);
                 if let Some(row) = rows
@@ -8754,7 +8937,17 @@ pub(crate) fn handle_ipv6_firewall_table<B: SystemBackend>(
                         parts.push(format!("chain={c}"));
                     }
                     if let Some(a) = msg.get_u32(0x28) {
-                        parts.push(format!("action={}", code_to_action(a)));
+                        let Some(act) = code_to_action(a) else {
+                            return error_reply(
+                                msg,
+                                ERR_FAILED,
+                                &format!("Unsupported IPv6 firewall action code {a}"),
+                            );
+                        };
+                        parts.push(format!("action={act}"));
+                    }
+                    if let Err(e) = append_ipv6_fw_matchers(msg, &ifaces, &mut parts) {
+                        return error_reply(msg, ERR_FAILED, &e);
                     }
                     if let Some(dis) = msg.get_bool(STD_DISABLED) {
                         parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
@@ -8762,8 +8955,10 @@ pub(crate) fn handle_ipv6_firewall_table<B: SystemBackend>(
                     if let Some(c) = msg.get_text(STD_COMMENT) {
                         parts.push(format!("comment=\"{}\"", escape_q(&c)));
                     }
-                    if parts.len() > 1 {
-                        let _ = g.execute(&parts.join(" "), &session.username);
+                    if parts.len() > 1
+                        && let Err(e) = g.execute(&parts.join(" "), &session.username)
+                    {
+                        return error_reply(msg, ERR_FAILED, &e);
                     }
                 }
             }

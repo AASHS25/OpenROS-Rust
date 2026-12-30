@@ -3813,53 +3813,12 @@ fn handle_ip_addresses<B: SystemBackend>(
                 }
                 objs.push(o);
             }
-            // Append CAPsMAN CAP Interfaces (type = 61, IDs 0x10000..0x20000) & MACsec Interfaces (type = 65, IDs >= 0x20000)
-            {
-                let guard = engine.lock().expect("engine mutex poisoned");
-                let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
-                for (ci, cr) in cap_rows.iter().enumerate() {
-                    objs.push(capsman::encode_cap_interface(cr, ci, &guard));
-                }
-                let ms_rows = guard.backend().list_generic("interface/macsec");
-                for (mi, mr) in ms_rows.iter().enumerate() {
-                    objs.push(encode_macsec_interface(mr, mi, &guard));
-                }
-            }
             list_reply(msg, objs)
         }
         STD_GET => {
             let Some(id) = msg.get_u32(STD_ID) else {
                 return base_reply(msg);
             };
-            if id >= MACSEC_IFACE_ID_BASE {
-                let guard = engine.lock().expect("engine mutex poisoned");
-                let ms_rows = guard.backend().list_generic("interface/macsec");
-                if let Some((mi, mr)) = ms_rows
-                    .iter()
-                    .enumerate()
-                    .find(|(i, r)| macsec_iface_obj_id(r, *i) == id)
-                {
-                    let mut rep = base_reply(msg);
-                    rep.fields.extend(encode_macsec_interface(mr, mi, &guard).fields);
-                    return rep;
-                }
-                return error_reply(msg, ERR_NO_ITEM, "MACsec interface not found");
-            }
-            if id >= capsman::CAP_IFACE_ID_BASE {
-                let guard = engine.lock().expect("engine mutex poisoned");
-                let cap_rows = guard.backend().list_generic(capsman::CM_INTERFACE);
-                if let Some((ci, cr)) = cap_rows
-                    .iter()
-                    .enumerate()
-                    .find(|(i, r)| capsman::cap_iface_obj_id(r, *i) == id)
-                {
-                    let mut rep = base_reply(msg);
-                    rep.fields
-                        .extend(capsman::encode_cap_interface(cr, ci, &guard).fields);
-                    return rep;
-                }
-                return error_reply(msg, ERR_NO_ITEM, "CAP interface not found");
-            }
             let guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
             let addrs = guard.backend().list_addresses();
