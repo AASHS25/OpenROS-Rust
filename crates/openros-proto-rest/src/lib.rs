@@ -470,43 +470,24 @@ fn handle_captive_portal_http<B: SystemBackend>(
     }
 }
 
-/// Handle a single REST / WebFig HTTP request against `engine` and `auth`.
-pub fn handle_http_request<B: SystemBackend>(
+/// Shared security & authentication guard for all `/rest/*` endpoints (including `POST /rest/exec/stream`):
+/// 1. Enforces `/ip service` (`www` / `www-ssl`) `address` CIDR whitelist
+/// 2. Enforces brute-force lockout (`is_ip_locked` -> 429) and records login failures/successes
+/// 3. Authenticates HTTP Basic Auth + `Policy::RestApi` (and `Policy::Write` when `is_write`)
+/// 4. Upgrades one-way Cloud-Init `$6$` crypt hashes to unlock WinBox EC-SRP5
+fn authorize_rest_request<B: SystemBackend>(
     req: &HttpRequest,
     engine: &Arc<Mutex<Engine<B>>>,
     auth: &Arc<Mutex<AuthStore>>,
-) -> HttpResponse {
-    let path_only = req.path.split('?').next().unwrap_or(&req.path);
-
-    // Embedded Hotspot Captive Portal login / status / logout / OS CNA redirects (unauthenticated)
-    if let Some(resp) = handle_captive_portal_http(req, path_only, engine) {
-        return resp;
-    }
-
-    // MikroTik-compatible Web Portals: MRTG Graphing (/graphs/, /graph, /mrtg) & User Manager (/userman, /um)
-    if let Some(resp) = portals::handle_web_portals(req, path_only, engine) {
-        return resp;
-    }
-
-    // Embedded RouterOS 7 WebFig UI
-    if matches!(path_only, "/" | "/index.html" | "/webfig" | "/webfig/") && req.method == "GET" {
-        return HttpResponse::html(WEBFIG_HTML);
-    }
-
-    if !path_only.starts_with("/rest/") {
-        return HttpResponse::json(
-            404,
-            "Not Found",
-            &json!({"error": 404, "message": "not found"}),
-        );
-    }
-
+    is_write: bool,
+) -> Result<String, HttpResponse> {
     // Enforce /ip service 'www' / 'www-ssl' address CIDR whitelist when configured
     let peer_ip = req
         .headers
         .get("x-openros-peer-ip")
         .map(String::as_str)
         .unwrap_or("");
+    let service_name = req.headers.get("x-openros-service").map(String::as_str);
     if !peer_ip.is_empty() && peer_ip != "127.0.0.1" && peer_ip != "::1" {
         let allowed_cidrs: Vec<String> = {
             let g = engine.lock().expect("engine mutex poisoned");
@@ -514,13 +495,24 @@ pub fn handle_http_request<B: SystemBackend>(
                 .list_generic("ip/service")
                 .into_iter()
                 .filter(|r| {
-                    matches!(
-                        r.get("name").map(String::as_str),
-                        Some("www") | Some("www-ssl")
-                    ) && r.get("disabled").map(String::as_str) != Some("yes")
+                    let name_matches = match service_name {
+                        Some(svc) => r.get("name").map(String::as_str) == Some(svc),
+                        None => matches!(
+                            r.get("name").map(String::as_str),
+                            Some("www") | Some("www-ssl")
+                        ),
+                    };
+                    name_matches && r.get("disabled").map(String::as_str) != Some("yes")
                 })
                 .filter_map(|r| r.get("address").cloned())
-                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .filter(|s| {
+                    if service_name.is_some() {
+                        !s.is_empty()
+                    } else {
+                        !s.is_empty() && s != "0.0.0.0/0" && s != "::/0"
+                    }
+                })
                 .collect()
         };
         if !allowed_cidrs.is_empty()
@@ -528,11 +520,11 @@ pub fn handle_http_request<B: SystemBackend>(
                 .iter()
                 .any(|c| portals::peer_matches_allow_cidr(peer_ip, c))
         {
-            return HttpResponse::json(
+            return Err(HttpResponse::json(
                 403,
                 "Forbidden",
                 &json!({"error": 403, "message": "client IP not permitted by /ip service address whitelist"}),
-            );
+            ));
         }
     }
 
@@ -540,42 +532,41 @@ pub fn handle_http_request<B: SystemBackend>(
     {
         let guard = auth.lock().expect("auth mutex poisoned");
         if let Some(rem) = guard.is_ip_locked(peer_ip) {
-            return HttpResponse::json(
+            return Err(HttpResponse::json(
                 429,
                 "Too Many Requests",
                 &json!({"error": 429, "message": format!("too many failed logins; try again in {rem}s")}),
-            );
+            ));
         }
     }
 
     // Authenticate via HTTP Basic Auth
     let Some(auth_hdr) = req.headers.get("authorization") else {
-        return HttpResponse::unauthorized();
+        return Err(HttpResponse::unauthorized());
     };
     let Some((user, pass)) = decode_basic_auth(auth_hdr) else {
         auth.lock()
             .expect("auth mutex poisoned")
             .record_login_failure(peer_ip);
-        return HttpResponse::unauthorized();
+        return Err(HttpResponse::unauthorized());
     };
-    let is_write = !matches!(req.method.as_str(), "GET" | "HEAD");
     let actor = {
         let mut guard = auth.lock().expect("auth mutex poisoned");
         match guard.authenticate(&user, &pass, Policy::RestApi) {
             Ok(canonical) => {
                 guard.record_login_success(peer_ip);
                 if is_write && !guard.has_policy(&canonical, Policy::Write) {
-                    return HttpResponse::json(
+                    return Err(HttpResponse::json(
                         403,
                         "Forbidden",
                         &json!({"error": 403, "message": "not enough permissions"}),
-                    );
+                    ));
                 }
                 canonical
             }
             Err(_) => {
                 guard.record_login_failure(peer_ip);
-                return HttpResponse::unauthorized();
+                return Err(HttpResponse::unauthorized());
             }
         }
     };
@@ -621,6 +612,46 @@ pub fn handle_http_request<B: SystemBackend>(
             }
         }
     }
+
+    Ok(actor)
+}
+
+/// Handle a single REST / WebFig HTTP request against `engine` and `auth`.
+pub fn handle_http_request<B: SystemBackend>(
+    req: &HttpRequest,
+    engine: &Arc<Mutex<Engine<B>>>,
+    auth: &Arc<Mutex<AuthStore>>,
+) -> HttpResponse {
+    let path_only = req.path.split('?').next().unwrap_or(&req.path);
+
+    // Embedded Hotspot Captive Portal login / status / logout / OS CNA redirects (unauthenticated)
+    if let Some(resp) = handle_captive_portal_http(req, path_only, engine) {
+        return resp;
+    }
+
+    // MikroTik-compatible Web Portals: MRTG Graphing (/graphs/, /graph, /mrtg) & User Manager (/userman, /um)
+    if let Some(resp) = portals::handle_web_portals(req, path_only, engine) {
+        return resp;
+    }
+
+    // Embedded RouterOS 7 WebFig UI
+    if matches!(path_only, "/" | "/index.html" | "/webfig" | "/webfig/") && req.method == "GET" {
+        return HttpResponse::html(WEBFIG_HTML);
+    }
+
+    if !path_only.starts_with("/rest/") {
+        return HttpResponse::json(
+            404,
+            "Not Found",
+            &json!({"error": 404, "message": "not found"}),
+        );
+    }
+
+    let is_write = !matches!(req.method.as_str(), "GET" | "HEAD");
+    let actor = match authorize_rest_request(req, engine, auth, is_write) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
 
     // CSRF protection for browser requests carrying Origin or Cookie
     if is_write
@@ -2152,6 +2183,7 @@ where
 async fn handle_conn<S, B>(
     mut stream: S,
     peer_addr: String,
+    service_name: &'static str,
     engine: Arc<Mutex<Engine<B>>>,
     auth: Arc<Mutex<AuthStore>>,
 ) -> io::Result<()>
@@ -2206,7 +2238,10 @@ where
         Some(mut req) => {
             req.headers
                 .insert("x-openros-peer-ip".into(), peer_addr.clone());
-            if req.method == "POST" && req.path == "/rest/exec/stream" {
+            req.headers
+                .insert("x-openros-service".into(), service_name.into());
+            let path_only = req.path.split('?').next().unwrap_or(&req.path);
+            if req.method == "POST" && path_only == "/rest/exec/stream" {
                 return handle_streaming_exec(&req, &mut stream, &engine, &auth).await;
             }
             handle_http_request(&req, &engine, &auth)
@@ -2254,41 +2289,10 @@ async fn handle_streaming_exec<B: SystemBackend, S: AsyncWriteExt + Unpin>(
     engine: &Arc<Mutex<Engine<B>>>,
     auth: &Arc<Mutex<AuthStore>>,
 ) -> io::Result<()> {
-    let Some(auth_hdr) = req.headers.get("authorization") else {
-        stream
-            .write_all(&HttpResponse::unauthorized().to_wire_bytes())
-            .await?;
-        return stream.flush().await;
-    };
-    let Some((user, pass)) = decode_basic_auth(auth_hdr) else {
-        stream
-            .write_all(&HttpResponse::unauthorized().to_wire_bytes())
-            .await?;
-        return stream.flush().await;
-    };
-    let auth_res = {
-        let guard = auth.lock().expect("auth mutex poisoned");
-        match guard.authenticate(&user, &pass, Policy::RestApi) {
-            Ok(canonical) if guard.has_policy(&canonical, Policy::Write) => Ok(canonical),
-            Ok(_) => Err(403u16),
-            Err(_) => Err(401u16),
-        }
-    };
-    let actor = match auth_res {
+    let actor = match authorize_rest_request(req, engine, auth, true) {
         Ok(canonical) => canonical,
-        Err(403) => {
-            let resp = HttpResponse::json(
-                403,
-                "Forbidden",
-                &json!({"error": 403, "message": "not enough permissions"}),
-            );
+        Err(resp) => {
             stream.write_all(&resp.to_wire_bytes()).await?;
-            return stream.flush().await;
-        }
-        Err(_) => {
-            stream
-                .write_all(&HttpResponse::unauthorized().to_wire_bytes())
-                .await?;
             return stream.flush().await;
         }
     };
@@ -2421,10 +2425,10 @@ pub async fn serve_async<B: SystemBackend + 'static>(
         tokio::spawn(async move {
             if let Some(acc) = acceptor {
                 if let Ok(tls_stream) = acc.accept(stream).await {
-                    let _ = handle_conn(tls_stream, peer_ip, engine, auth).await;
+                    let _ = handle_conn(tls_stream, peer_ip, "www-ssl", engine, auth).await;
                 }
             } else {
-                let _ = handle_conn(stream, peer_ip, engine, auth).await;
+                let _ = handle_conn(stream, peer_ip, "www", engine, auth).await;
             }
         });
     }
@@ -3196,5 +3200,100 @@ mod tests {
         assert!(active_after.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn streaming_exec_enforces_cidr_whitelist_and_bruteforce_lockout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+            {
+                let mut g = engine.lock().unwrap();
+                g.execute("/ip service set www address=10.0.0.0/8", "admin")
+                    .unwrap();
+            }
+            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("secret123")));
+            // Base64("admin:secret123") = "YWRtaW46c2VjcmV0MTIz"
+            // Base64("admin:wrongpass") = "YWRtaW46d3JvbmdwYXNz"
+            let good_auth = "Basic YWRtaW46c2VjcmV0MTIz".to_string();
+            let bad_auth = "Basic YWRtaW46d3JvbmdwYXNz".to_string();
+
+            // 1. External IP outside /ip service www address=10.0.0.0/8 must get 403 Forbidden
+            let mut ext_hdrs = BTreeMap::new();
+            ext_hdrs.insert("x-openros-peer-ip".into(), "203.0.113.50".into());
+            ext_hdrs.insert("authorization".into(), good_auth.clone());
+            ext_hdrs.insert("x-openros-request".into(), "1".into());
+            let ext_req = HttpRequest {
+                method: "POST".into(),
+                path: "/rest/exec/stream".into(),
+                headers: ext_hdrs,
+                body: br#"{"command":"/system identity print"}"#.to_vec(),
+            };
+            let mut buf = Vec::new();
+            handle_streaming_exec(&ext_req, &mut buf, &engine, &auth)
+                .await
+                .unwrap();
+            let ext_wire = String::from_utf8_lossy(&buf);
+            assert!(
+                ext_wire.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 for non-whitelisted IP, got: {ext_wire}"
+            );
+
+            // 2. 5 consecutive failed logins from allowed IP 10.1.2.3 must trigger 429 lockout
+            let mut bad_hdrs = BTreeMap::new();
+            bad_hdrs.insert("x-openros-peer-ip".into(), "10.1.2.3".into());
+            bad_hdrs.insert("authorization".into(), bad_auth);
+            bad_hdrs.insert("x-openros-request".into(), "1".into());
+            let bad_req = HttpRequest {
+                method: "POST".into(),
+                path: "/rest/exec/stream".into(),
+                headers: bad_hdrs,
+                body: br#"{"command":"/system identity print"}"#.to_vec(),
+            };
+            for attempt in 1..=5 {
+                let mut out = Vec::new();
+                handle_streaming_exec(&bad_req, &mut out, &engine, &auth)
+                    .await
+                    .unwrap();
+                let wire = String::from_utf8_lossy(&out);
+                assert!(
+                    wire.starts_with("HTTP/1.1 401 Unauthorized"),
+                    "attempt {attempt} expected 401, got: {wire}"
+                );
+            }
+
+            // 6th attempt from 10.1.2.3 (even with valid credentials!) must be locked out with 429
+            let mut good_hdrs = BTreeMap::new();
+            good_hdrs.insert("x-openros-peer-ip".into(), "10.1.2.3".into());
+            good_hdrs.insert("authorization".into(), good_auth);
+            good_hdrs.insert("x-openros-request".into(), "1".into());
+            let locked_req = HttpRequest {
+                method: "POST".into(),
+                path: "/rest/exec/stream".into(),
+                headers: good_hdrs.clone(),
+                body: br#"{"command":"/system identity print"}"#.to_vec(),
+            };
+            let mut out6 = Vec::new();
+            handle_streaming_exec(&locked_req, &mut out6, &engine, &auth)
+                .await
+                .unwrap();
+            let wire6 = String::from_utf8_lossy(&out6);
+            assert!(
+                wire6.starts_with("HTTP/1.1 429 Too Many Requests"),
+                "expected 429 after 5 failed attempts, got: {wire6}"
+            );
+
+            // Lockout is shared with regular /rest/* endpoints
+            let rest_req = HttpRequest {
+                method: "GET".into(),
+                path: "/rest/system/identity".into(),
+                headers: good_hdrs,
+                body: Vec::new(),
+            };
+            assert_eq!(handle_http_request(&rest_req, &engine, &auth).status, 429);
+        });
     }
 }

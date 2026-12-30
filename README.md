@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.5.8-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.5.9-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -100,7 +100,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.5.8)
+├── Cargo.toml                    # Cargo workspace (v0.5.9)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend
