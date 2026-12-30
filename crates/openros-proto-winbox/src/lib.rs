@@ -7895,7 +7895,14 @@ mod tests {
             pol_rep.get_text(SYS_ERRSTR)
         );
 
-        let pols = engine.lock().unwrap().backend().list_generic("ip/ipsec/policy");
+        let pols: Vec<_> = engine
+            .lock()
+            .unwrap()
+            .backend()
+            .list_generic("ip/ipsec/policy")
+            .into_iter()
+            .filter(|r| r.get("default").map(String::as_str) != Some("yes"))
+            .collect();
         assert_eq!(pols.len(), 1);
         assert_eq!(pols[0].get("peer").map(String::as_str), Some("site-b"));
         assert_eq!(pols[0].get("src-address").map(String::as_str), Some("10.10.0.0/24"));

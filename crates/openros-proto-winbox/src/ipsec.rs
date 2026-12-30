@@ -1717,6 +1717,9 @@ fn handle_policies<B: SystemBackend>(
             tmpl.insert("proposal".into(), "default".into());
             objs.push(encode_policy(&g, 1, &tmpl, true));
             for r in &rows {
+                if r.get("default").map(String::as_str) == Some("yes") {
+                    continue;
+                }
                 let id = r.get(".id").map(|s| non_preset_id(s)).unwrap_or(2);
                 objs.push(encode_policy(&g, id, r, false));
             }

@@ -2185,12 +2185,180 @@ fn ensure_builtin_ppp_and_vpn_tables(
         ("interface/pptp-server/server", default_pptp_server()),
         ("interface/l2tp-server/server", default_l2tp_server()),
         ("interface/sstp-server/server", default_sstp_server()),
+        ("ip/ipsec/settings", default_ipsec_settings()),
     ] {
         let entry = generic_tables.entry(table.to_string()).or_default();
         if entry.is_empty() {
             *entry = defaults;
         }
     }
+    // Seed named RouterOS built-in presets so WebFig, REST, CLI, and WinBox 4 stay 100% in sync
+    for (table, defaults) in [
+        ("ip/ipsec/profile", default_ipsec_profiles()),
+        ("ip/ipsec/proposal", default_ipsec_proposals()),
+        ("ip/ipsec/policy/group", default_ipsec_policy_groups()),
+        ("ip/ipsec/mode-config", default_ipsec_mode_configs()),
+        ("ip/hotspot/profile", default_hotspot_profiles()),
+        ("ip/hotspot/user/profile", default_hotspot_user_profiles()),
+        ("system/logging/action", default_logging_actions()),
+    ] {
+        let rows = generic_tables.entry(table.to_string()).or_default();
+        for builtin in defaults {
+            let bname = builtin.get("name").cloned().unwrap_or_default();
+            if !rows
+                .iter()
+                .any(|r| r.get("name").map(String::as_str) == Some(bname.as_str()))
+            {
+                rows.insert(0, builtin);
+            }
+        }
+    }
+    let ipsec_pols = generic_tables
+        .entry("ip/ipsec/policy".to_string())
+        .or_default();
+    if !ipsec_pols
+        .iter()
+        .any(|r| r.get("default").map(String::as_str) == Some("yes"))
+    {
+        ipsec_pols.insert(0, default_ipsec_policy_template());
+    }
+    let log_rules = generic_tables
+        .entry("system/logging".to_string())
+        .or_default();
+    if log_rules.is_empty() {
+        *log_rules = default_logging_rules();
+    }
+}
+
+fn default_ipsec_profiles() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*IPSEC_PROF_DEF".into());
+    r.insert("name".into(), "default".into());
+    r.insert("hash-algorithm".into(), "sha256".into());
+    r.insert("prf-algorithm".into(), "auto".into());
+    r.insert("enc-algorithm".into(), "aes-256,aes-128".into());
+    r.insert("dh-group".into(), "modp2048".into());
+    r.insert("proposal-check".into(), "obey".into());
+    r.insert("lifetime".into(), "1d".into());
+    r.insert("nat-traversal".into(), "yes".into());
+    r.insert("dpd-interval".into(), "8s".into());
+    r.insert("dpd-maximum-failures".into(), "4".into());
+    r.insert("default".into(), "yes".into());
+    vec![r]
+}
+
+fn default_ipsec_proposals() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*IPSEC_PROP_DEF".into());
+    r.insert("name".into(), "default".into());
+    r.insert("auth-algorithms".into(), "sha256".into());
+    r.insert("enc-algorithms".into(), "aes-256-gcm,aes-256-cbc".into());
+    r.insert("lifetime".into(), "30m".into());
+    r.insert("pfs-group".into(), "modp2048".into());
+    r.insert("disabled".into(), "no".into());
+    r.insert("default".into(), "yes".into());
+    vec![r]
+}
+
+fn default_ipsec_policy_groups() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*IPSEC_GRP_DEF".into());
+    r.insert("name".into(), "default".into());
+    r.insert("default".into(), "yes".into());
+    vec![r]
+}
+
+fn default_ipsec_mode_configs() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*IPSEC_MC_DEF".into());
+    r.insert("name".into(), "request-only".into());
+    r.insert("responder".into(), "no".into());
+    r.insert("address-prefix-length".into(), "24".into());
+    r.insert("system-dns".into(), "yes".into());
+    r.insert("use-responder-dns".into(), "exclusively".into());
+    r.insert("default".into(), "yes".into());
+    vec![r]
+}
+
+fn default_ipsec_policy_template() -> BTreeMap<String, String> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*IPSEC_POL_DEF".into());
+    r.insert("template".into(), "yes".into());
+    r.insert("group".into(), "default".into());
+    r.insert("src-address".into(), "0.0.0.0/0".into());
+    r.insert("dst-address".into(), "0.0.0.0/0".into());
+    r.insert("protocol".into(), "all".into());
+    r.insert("action".into(), "encrypt".into());
+    r.insert("level".into(), "require".into());
+    r.insert("ipsec-protocols".into(), "esp".into());
+    r.insert("proposal".into(), "default".into());
+    r.insert("disabled".into(), "no".into());
+    r.insert("default".into(), "yes".into());
+    r
+}
+
+fn default_ipsec_settings() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*IPSEC_SET1".into());
+    r.insert("xauth-use-radius".into(), "no".into());
+    r.insert("accounting".into(), "yes".into());
+    r.insert("interim-update".into(), "0s".into());
+    vec![r]
+}
+
+fn default_hotspot_profiles() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*HS_PROF_DEF".into());
+    r.insert("name".into(), "default".into());
+    r.insert("hotspot-address".into(), "0.0.0.0".into());
+    r.insert("dns-name".into(), String::new());
+    r.insert("html-directory".into(), "hotspot".into());
+    r.insert("http-cookie-lifetime".into(), "3d".into());
+    r.insert("login-by".into(), "cookie,http-chap".into());
+    r.insert("use-radius".into(), "no".into());
+    r.insert("default".into(), "yes".into());
+    vec![r]
+}
+
+fn default_hotspot_user_profiles() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*HS_UPROF_DEF".into());
+    r.insert("name".into(), "default".into());
+    r.insert("idle-timeout".into(), "none".into());
+    r.insert("keepalive-timeout".into(), "2m".into());
+    r.insert("status-autorefresh".into(), "1m".into());
+    r.insert("shared-users".into(), "1".into());
+    r.insert("transparent-proxy".into(), "no".into());
+    r.insert("default".into(), "yes".into());
+    vec![r]
+}
+
+fn default_logging_actions() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*LOG_ACT_MEM".into());
+    r.insert("name".into(), "memory".into());
+    r.insert("target".into(), "memory".into());
+    r.insert("memory-lines".into(), "1000".into());
+    r.insert("memory-stop-on-full".into(), "no".into());
+    r.insert("default".into(), "yes".into());
+    vec![r]
+}
+
+fn default_logging_rules() -> Vec<BTreeMap<String, String>> {
+    ["info", "error", "warning", "critical"]
+        .iter()
+        .enumerate()
+        .map(|(i, topic)| {
+            let mut r = BTreeMap::new();
+            r.insert(".id".into(), format!("*LOG_RULE_{}", i + 1));
+            r.insert("topics".into(), (*topic).into());
+            r.insert("action".into(), "memory".into());
+            r.insert("prefix".into(), String::new());
+            r.insert("disabled".into(), "no".into());
+            r.insert("default".into(), "yes".into());
+            r
+        })
+        .collect()
 }
 
 impl MockBackend {

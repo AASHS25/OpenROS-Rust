@@ -4052,6 +4052,11 @@ pub(crate) fn handle_logging_actions<B: SystemBackend>(
             def.add_bool(0xFE000D, true); // default preset
             objs.push(def);
             for r in &rows {
+                if r.get("default").map(String::as_str) == Some("yes")
+                    || r.get("name").map(String::as_str) == Some("memory")
+                {
+                    continue;
+                }
                 let mut o = M2Message::new();
                 let rid = r
                     .get(".id")
@@ -4182,6 +4187,9 @@ pub(crate) fn handle_logging_rules<B: SystemBackend>(
                 objs.push(o);
             }
             for r in &rows {
+                if r.get("default").map(String::as_str) == Some("yes") {
+                    continue;
+                }
                 let mut o = M2Message::new();
                 let rid = r
                     .get(".id")
