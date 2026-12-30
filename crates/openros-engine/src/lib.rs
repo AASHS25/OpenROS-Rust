@@ -7871,6 +7871,16 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ip/ipsec/key" => &["name", "key-size"],
         "ip/ipsec/settings" => &["xauth-use-radius", "accounting", "interim-update"],
         "ip/firewall/layer7-protocol" => &["name", "regexp", "comment"],
+        "tool/romon" => &["enabled", "id", "secrets", "current-id"],
+        "tool/romon/port" => &[
+            "interface",
+            "forbid",
+            "cost",
+            "secrets",
+            "disabled",
+            "comment",
+            "default",
+        ],
         "ip/neighbor/discovery-settings" => &[
             "discover-interface-list",
             "discover-interval",

@@ -87,6 +87,7 @@ struct SharedRuntime {
     snmp_state: Arc<Mutex<openros_daemons::snmp::SnmpState>>,
     traffic_flow_config: Arc<Mutex<openros_daemons::traffic_flow::TrafficFlowConfig>>,
     capsman_state: Arc<Mutex<openros_daemons::capsman::CapsmanState>>,
+    romon_state: Arc<Mutex<openros_daemons::romon::RomonState>>,
     ntp_server_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -500,6 +501,62 @@ fn sync_runtime_services(rt: &SharedRuntime) {
             dns.set_adlist_entries(entries);
         }
         dns.write_cache_tsv(Path::new("/run/openros-dns-cache.tsv"));
+    }
+
+    // 3a. Sync live RoMON L2 (EtherType 0x88BF) state
+    {
+        let romon_row = snap.generic_tables.get("tool/romon").and_then(|v| v.first());
+        let enabled = romon_row
+            .and_then(|r| r.get("enabled"))
+            .map(String::as_str)
+            == Some("yes");
+        let configured_id = romon_row
+            .and_then(|r| r.get("id"))
+            .and_then(|s| openros_daemons::romon::parse_mac(s))
+            .filter(|m| *m != [0u8; 6]);
+        let secrets: Vec<String> = romon_row
+            .and_then(|r| r.get("secrets"))
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ports: Vec<openros_daemons::romon::RomonPortConfig> = snap
+            .generic_tables
+            .get("tool/romon/port")
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| openros_daemons::romon::RomonPortConfig {
+                        interface: r.get("interface").cloned().unwrap_or_else(|| "all".into()),
+                        forbid: r.get("forbid").map(String::as_str) == Some("yes"),
+                        cost: r
+                            .get("cost")
+                            .and_then(|c| c.parse::<u32>().ok())
+                            .unwrap_or(100),
+                        secrets: r
+                            .get("secrets")
+                            .map(|s| {
+                                s.split(',')
+                                    .map(|p| p.trim().to_string())
+                                    .filter(|p| !p.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        disabled: r.get("disabled").map(String::as_str) == Some("yes"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut rs = rt.romon_state.lock().expect("romon_state mutex poisoned");
+        rs.enabled = enabled;
+        rs.configured_id = configured_id;
+        if rs.current_id == [0u8; 6] {
+            rs.current_id = openros_daemons::romon::detect_default_romon_id();
+        }
+        rs.secrets = secrets;
+        rs.ports = ports;
     }
 
     // 3b. Sync live SNMPv2c Agent state
@@ -1023,10 +1080,15 @@ pub fn run_unified_daemon(
         capsman_state: Arc::new(Mutex::new(
             openros_daemons::capsman::CapsmanState::default(),
         )),
+        romon_state: Arc::new(Mutex::new(openros_daemons::romon::RomonState {
+            current_id: openros_daemons::romon::detect_default_romon_id(),
+            ..Default::default()
+        })),
         ntp_server_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
 
     sync_runtime_services(&shared);
+    openros_daemons::romon::spawn_romon_listener(Arc::clone(&shared.romon_state));
 
     let winbox_port = service_port(&shared.engine, "winbox", 8291);
     let www_port = service_port(&shared.engine, "www", 80);

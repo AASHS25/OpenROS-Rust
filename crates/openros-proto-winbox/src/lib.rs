@@ -1580,6 +1580,12 @@ fn dispatch_message<B: SystemBackend>(
         ([13, 1], _) => vec![handle_users(session, msg, cmd, engine)],
         ([13, 2], STD_LIST) => vec![handle_user_groups(msg, engine)],
         ([13, 3], STD_LIST) => vec![handle_user_policies(msg)],
+        // Tools -> RoMON: Ports ([127, 1]), Settings & Ping ([127, 2]), Discovery ([127, 4])
+        ([127, 1], _) => vec![windows::handle_romon_ports(session, msg, cmd, engine)],
+        ([127, 2], _) => vec![windows::handle_romon_settings_and_ping(
+            session, msg, cmd, engine,
+        )],
+        ([127, 4], _) => vec![windows::handle_romon_discovery(msg, cmd, engine)],
         // Graceful empty responses for subscriptions, gets & auxiliary item/list windows
         (_, STD_SUBSCRIBE | STD_UNSUBSCRIBE | STD_ITEM_GET | STD_GET) => {
             vec![base_reply(msg)]

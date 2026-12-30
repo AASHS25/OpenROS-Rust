@@ -1710,6 +1710,61 @@ pub fn handle_http_request<B: SystemBackend>(
         );
     }
 
+    // Live RoMON L2 Discovery peers endpoint (EtherType 0x88BF)
+    if menu_path == "tool/romon/discover" && req.method == "GET" {
+        let peers = openros_daemons::romon::read_romon_peers();
+        let neighbors = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            guard.backend().list_generic("ip/neighbor")
+        };
+        let rows: Vec<JsonValue> = peers
+            .into_iter()
+            .map(|p| {
+                let neigh = neighbors.iter().find(|n| {
+                    n.get("mac-address")
+                        .is_some_and(|m| m.eq_ignore_ascii_case(&p.address))
+                });
+                let identity = if !p.identity.is_empty() {
+                    p.identity
+                } else {
+                    neigh
+                        .and_then(|n| n.get("identity"))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                let version = if let Some(v) = neigh
+                    .and_then(|n| n.get("version"))
+                    .filter(|v| !v.is_empty())
+                {
+                    v.clone()
+                } else {
+                    p.version
+                };
+                let board = if !p.board.is_empty() {
+                    p.board
+                } else {
+                    neigh
+                        .and_then(|n| n.get("board"))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                json!({
+                    "address": p.address,
+                    "cost": p.cost,
+                    "hops": p.hops,
+                    "path": p.path.join(","),
+                    "l2mtu": p.l2mtu,
+                    "identity": identity,
+                    "version": version,
+                    "board": board,
+                    "uptime": format!("{}s", p.uptime_secs),
+                    "active": if p.active { "yes" } else { "no" },
+                })
+            })
+            .collect();
+        return HttpResponse::json(200, "OK", &JsonValue::Array(rows));
+    }
+
     // Proxy-LB raw haproxy.cfg GET/POST endpoint for WebFig editor
     if menu_path == "tool/proxy-lb/raw-config" {
         if req.method == "GET" {

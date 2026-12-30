@@ -20,6 +20,7 @@ pub mod graphing;
 pub mod mndp;
 pub mod mvrpd;
 pub mod netwatch;
+pub mod romon;
 pub mod rstpd;
 pub mod scheduler;
 pub mod snmp;

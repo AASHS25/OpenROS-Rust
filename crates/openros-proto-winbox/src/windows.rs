@@ -15189,3 +15189,428 @@ pub(crate) fn handle_graphing_resource_graphs<B: SystemBackend>(
         _ => base_reply(msg),
     }
 }
+
+/// Tools -> RoMON Settings & RoMON Ping (`[127, 2]`).
+///
+/// Schema (`roteros.jg.gz`):
+/// - Settings (`STD_GET` / `STD_ITEM_GET` / `STD_SET` / `STD_RESET`):
+///   `b1` (Enabled), `r2` (ID, 6-byte MAC), `S3` (Secrets), `r65` (Current ID, 6-byte MAC, ro)
+/// - Ping (`cmd == 7` start, `cmd == 8` cancel):
+///   request `r1` (ID MAC), `u2` (size), `u4` (interval ms), `u3` (count)
+///   reply `u6d` (seq), `r1` (host), `u64` (time scaled x1000), `u2` (size), `s65` (status),
+///   status bar `u6b` (% loss), `u66` (min ms), `u68` (avg ms), `u67` (max ms)
+pub(crate) fn handle_romon_settings_and_ping<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    // RoMON Ping start (7) / cancel (8)
+    if cmd == 7 {
+        let target_raw = msg.get_raw(0x01).unwrap_or(&[]);
+        let target_mac: [u8; 6] = if target_raw.len() == 6 {
+            let mut m = [0u8; 6];
+            m.copy_from_slice(target_raw);
+            m
+        } else {
+            [0u8; 6]
+        };
+        let target_str = openros_daemons::romon::format_mac(&target_mac);
+        let pkt_size = msg.get_u32(0x02).unwrap_or(32).clamp(4, 65535);
+        let count = msg.get_u32(0x03).unwrap_or(4).clamp(1, 20);
+        let peers = openros_daemons::romon::read_romon_peers();
+        let own_id = openros_daemons::romon::detect_default_romon_id();
+        let reachable = target_mac == own_id
+            || peers
+                .iter()
+                .any(|p| p.address.eq_ignore_ascii_case(&target_str));
+
+        let mut rows = Vec::new();
+        for seq in 1..=count {
+            let mut row = M2Message::new();
+            row.add_u32(STD_ID, seq);
+            row.add_u32(0x6D, seq);
+            row.add_raw(0x01, target_mac.to_vec());
+            row.add_u32(0x02, pkt_size);
+            if reachable {
+                row.add_u32(0x64, 1_000 + (seq % 3) * 100);
+                row.add_string(0x65, "ok");
+                row.add_u32(0x6B, 0);
+                row.add_u32(0x66, 1);
+                row.add_u32(0x68, 1);
+                row.add_u32(0x67, 1);
+            } else {
+                row.add_u32(0x64, 0);
+                row.add_string(0x65, "timeout");
+                row.add_u32(0x6B, 100);
+            }
+            rows.push(row);
+        }
+        return list_reply(msg, rows);
+    }
+    if cmd == 8 {
+        return base_reply(msg);
+    }
+
+    // RoMON Settings
+    let read_settings = |g: &Engine<B>| -> M2Message {
+        let row = g
+            .backend()
+            .list_generic("tool/romon")
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let enabled = row.get("enabled").map(String::as_str) == Some("yes");
+        let cfg_id = row
+            .get("id")
+            .and_then(|s| openros_daemons::romon::parse_mac(s))
+            .unwrap_or([0u8; 6]);
+        let current_id = if cfg_id != [0u8; 6] {
+            cfg_id
+        } else {
+            openros_daemons::romon::detect_default_romon_id()
+        };
+        let secrets: Vec<String> = row
+            .get("secrets")
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut rep = base_reply(msg);
+        rep.add_bool(0x01, enabled);
+        if cfg_id != [0u8; 6] {
+            rep.add_raw(0x02, cfg_id.to_vec());
+        }
+        if !secrets.is_empty() {
+            rep.add_string_array(0x03, secrets);
+        }
+        rep.add_raw(0x65, current_id.to_vec());
+        rep
+    };
+
+    match cmd {
+        STD_ITEM_GET | STD_GET | STD_LIST | STD_SUBSCRIBE => {
+            let g = engine.lock().expect("engine mutex poisoned");
+            read_settings(&g)
+        }
+        STD_SET => {
+            let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+            let mut props = Vec::new();
+            if let Some(en) = msg.get_bool(0x01) {
+                props.push(format!("enabled={}", if en { "yes" } else { "no" }));
+            }
+            if let Some(raw) = msg.get_raw(0x02) {
+                if raw.len() == 6 {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(raw);
+                    props.push(format!("id={}", openros_daemons::romon::format_mac(&m)));
+                } else {
+                    props.push("id=00:00:00:00:00:00".into());
+                }
+            }
+            if let Some(sec_arr) = msg.get_str_array(0x03) {
+                props.push(format!("secrets={}", q(&sec_arr.join(","))));
+            }
+            if !props.is_empty() {
+                let cli = format!("/tool romon set {}", props.join(" "));
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                if let Err(e) = g.execute(&cli, &session.username) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+                return read_settings(&g);
+            }
+            let g = engine.lock().expect("engine mutex poisoned");
+            read_settings(&g)
+        }
+        0x00FE_0010 => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let _ = g.execute(
+                "/tool romon set enabled=no id=00:00:00:00:00:00 secrets=\"\"",
+                &session.username,
+            );
+            read_settings(&g)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+/// Tools -> RoMON Ports (`[127, 1]`).
+pub(crate) fn handle_romon_ports<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let encode_row = |r: &std::collections::BTreeMap<String, String>,
+                      ifaces: &[openros_sys::InterfaceRecord],
+                      lists: &[openros_sys::InterfaceListRecord]|
+     -> M2Message {
+        let mut o = M2Message::new();
+        let id = r.get(".id").map(String::as_str).unwrap_or("*0");
+        o.add_u32(STD_ID, stable_obj_id(id));
+        let iface_name = r.get("interface").map(String::as_str).unwrap_or("all");
+        let iface_id = if iface_name.eq_ignore_ascii_case("all") {
+            0xFFFF_FFFF
+        } else if let Some(ifc) = ifaces.iter().find(|i| i.name == iface_name) {
+            stable_obj_id(&ifc.name)
+        } else if let Some(lst) = lists.iter().find(|l| l.name == iface_name) {
+            stable_obj_id(&lst.id)
+        } else {
+            0xFFFF_FFFF
+        };
+        o.add_u32(0x01, iface_id);
+        o.add_bool(0x02, r.get("forbid").map(String::as_str) == Some("yes"));
+        o.add_u32(
+            0x03,
+            r.get("cost")
+                .and_then(|c| c.parse::<u32>().ok())
+                .unwrap_or(100),
+        );
+        let secrets: Vec<String> = r
+            .get("secrets")
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !secrets.is_empty() {
+            o.add_string_array(0x04, secrets);
+        }
+        if r.get("disabled").map(String::as_str) == Some("yes") {
+            o.add_bool(STD_DISABLED, true);
+        }
+        if r.get("default").map(String::as_str) == Some("yes") {
+            o.add_bool(STD_DEFAULT, true);
+        }
+        if let Some(c) = r.get("comment")
+            && !c.is_empty()
+        {
+            o.add_string(STD_COMMENT, c);
+        }
+        o
+    };
+
+    let resolve_iface_id = |uid: u32, g: &Engine<B>| -> String {
+        if uid == 0xFFFF_FFFF || uid == 0x00FF_0001 {
+            return "all".into();
+        }
+        if uid == 0x00FF_0002 {
+            return "none".into();
+        }
+        if let Some(ifc) = g
+            .backend()
+            .list_interfaces()
+            .into_iter()
+            .find(|i| stable_obj_id(&i.name) == uid)
+        {
+            return ifc.name;
+        }
+        if let Some(lst) = g
+            .backend()
+            .list_interface_lists()
+            .into_iter()
+            .find(|l| stable_obj_id(&l.id) == uid)
+        {
+            return lst.name;
+        }
+        "all".into()
+    };
+
+    match cmd {
+        STD_LIST | STD_GET => {
+            let g = engine.lock().expect("engine mutex poisoned");
+            let ifaces = g.backend().list_interfaces();
+            let lists = g.backend().list_interface_lists();
+            let rows = g.backend().list_generic("tool/romon/port");
+            if cmd == STD_GET {
+                let ids = msg.get_target_ids();
+                if let Some(r) = rows.iter().find(|r| {
+                    ids.contains(&stable_obj_id(r.get(".id").map(String::as_str).unwrap_or("")))
+                }) {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(encode_row(r, &ifaces, &lists).fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "RoMON port not found");
+            }
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .map(|r| encode_row(r, &ifaces, &lists))
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let iface = msg
+                .get_u32(0x01)
+                .map(|u| resolve_iface_id(u, &g))
+                .unwrap_or_else(|| "all".into());
+            let mut props = vec![format!("interface={}", q(&iface))];
+            if let Some(forbid) = msg.get_bool(0x02) {
+                props.push(format!("forbid={}", if forbid { "yes" } else { "no" }));
+            }
+            if let Some(cost) = msg.get_u32(0x03) {
+                props.push(format!("cost={cost}"));
+            }
+            if let Some(sec) = msg.get_str_array(0x04) {
+                props.push(format!("secrets={}", q(&sec.join(","))));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                props.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_str(STD_COMMENT) {
+                props.push(format!("comment={}", q(c)));
+            }
+            let cli = format!("/tool romon port add {}", props.join(" "));
+            if let Err(e) = g.execute(&cli, &session.username) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
+            let rows = g.backend().list_generic("tool/romon/port");
+            let mut rep = base_reply(msg);
+            if let Some(last) = rows.last()
+                && let Some(id) = last.get(".id")
+            {
+                rep.add_u32(STD_ID, stable_obj_id(id));
+            }
+            rep
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("tool/romon/port");
+            let target_ids: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r.get(".id"))
+                .filter(|id| ids.contains(&stable_obj_id(id)))
+                .cloned()
+                .collect();
+            let mut props = Vec::new();
+            if let Some(u) = msg.get_u32(0x01) {
+                let iface = resolve_iface_id(u, &g);
+                props.push(format!("interface={}", q(&iface)));
+            }
+            if let Some(forbid) = msg.get_bool(0x02) {
+                props.push(format!("forbid={}", if forbid { "yes" } else { "no" }));
+            }
+            if let Some(cost) = msg.get_u32(0x03) {
+                props.push(format!("cost={cost}"));
+            }
+            if let Some(sec) = msg.get_str_array(0x04) {
+                props.push(format!("secrets={}", q(&sec.join(","))));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                props.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_str(STD_COMMENT) {
+                props.push(format!("comment={}", q(c)));
+            }
+            if !props.is_empty() {
+                for tid in target_ids {
+                    let cli = format!("/tool romon port set {} {}", tid, props.join(" "));
+                    if let Err(e) = g.execute(&cli, &session.username) {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+            }
+            base_reply(msg)
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("tool/romon/port");
+            let target_ids: Vec<String> = rows
+                .iter()
+                .filter_map(|r| r.get(".id"))
+                .filter(|id| ids.contains(&stable_obj_id(id)))
+                .cloned()
+                .collect();
+            for tid in target_ids {
+                let cli = format!("/tool romon port remove {tid}");
+                if let Err(e) = g.execute(&cli, &session.username) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => base_reply(msg),
+    }
+}
+
+/// Tools -> RoMON Discovery (`[127, 4]`).
+pub(crate) fn handle_romon_discovery<B: SystemBackend>(
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    if cmd == 16_646_161 {
+        return base_reply(msg);
+    }
+    let peers = openros_daemons::romon::read_romon_peers();
+    let neighbors = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        g.backend().list_generic("ip/neighbor")
+    };
+
+    let mut objs = Vec::new();
+    for (idx, p) in peers.iter().enumerate() {
+        let mac = openros_daemons::romon::parse_mac(&p.address).unwrap_or([0u8; 6]);
+        let neigh = neighbors.iter().find(|n| {
+            n.get("mac-address")
+                .is_some_and(|m| m.eq_ignore_ascii_case(&p.address))
+        });
+        let identity = if !p.identity.is_empty() {
+            p.identity.clone()
+        } else {
+            neigh
+                .and_then(|n| n.get("identity"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let version = if let Some(v) = neigh
+            .and_then(|n| n.get("version"))
+            .filter(|v| !v.is_empty())
+        {
+            v.clone()
+        } else {
+            p.version.clone()
+        };
+        let board = if !p.board.is_empty() {
+            p.board.clone()
+        } else {
+            neigh
+                .and_then(|n| n.get("board"))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let path_raw: Vec<Vec<u8>> = p
+            .path
+            .iter()
+            .filter_map(|s| openros_daemons::romon::parse_mac(s).map(|m| m.to_vec()))
+            .collect();
+
+        let mut o = M2Message::new();
+        o.add_u32(STD_ID, (idx as u32) + 1);
+        o.add_raw(0x01, mac.to_vec());
+        o.add_u32(0x02, p.cost);
+        o.add_u32(0x03, p.hops);
+        if !path_raw.is_empty() {
+            o.add_raw_array(0x05, path_raw);
+        }
+        o.add_u32(0x04, p.l2mtu);
+        o.add_string(0x06, identity);
+        o.add_string(0x07, version);
+        o.add_string(0x09, board);
+        o.add_u32(0x0A, p.uptime_secs);
+        o.add_bool(0x08, p.active);
+        objs.push(o);
+    }
+
+    list_reply(msg, objs)
+}

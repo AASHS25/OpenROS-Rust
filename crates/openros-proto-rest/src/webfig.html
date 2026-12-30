@@ -473,6 +473,7 @@ const NAV = [
   { id:'log', label:'Log', icon:'log' },
   { id:'tools', label:'Tools', icon:'tools', children:[
     { id:'tools/graphing', label:'Graphing (MRTG)' },
+    { id:'tools/romon', label:'RoMON' },
     { id:'tools/ping', label:'Ping' },
     { id:'tools/traceroute', label:'Traceroute' },
     { id:'tools/torch', label:'Torch' },
@@ -1403,6 +1404,22 @@ const VIEWS = {
     ],
     actions:[
       { label:'Open /graphs/ (Standalone)', fn:()=>{ location.href='/graphs/'; } }
+    ]
+  },
+  'tools/romon': {
+    title:'RoMON (Layer-2 0x88BF)', icon:'tools',
+    tabs:[
+      { id:'settings', label:'Settings', kind:'singleton', endpoint:'/rest/generic/tool/romon', fields:[
+        {k:'enabled',l:'Enabled',type:'select',opts:['no','yes']},{k:'id',l:'ID (MAC, 00:00:00:00:00:00 = auto)',def:'00:00:00:00:00:00'},{k:'secrets',l:'Secrets (comma-separated)',type:'password'}
+      ]},
+      { id:'ports', label:'Ports', endpoint:'/rest/generic/tool/romon/port', cols:[
+        {k:'interface',l:'Interface'},{k:'forbid',l:'Forbid'},{k:'cost',l:'Cost'},{k:'disabled',l:'Disabled'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'interface',l:'Interface',req:true,def:'all'},{k:'forbid',l:'Forbid',type:'select',opts:['no','yes']},{k:'cost',l:'Cost',def:'100'},{k:'secrets',l:'Secrets',type:'password'},{k:'disabled',l:'Disabled',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'discovery', label:'Discovery', endpoint:'/rest/tool/romon/discover', readonly:true, cols:[
+        {k:'address',l:'Address'},{k:'cost',l:'Cost'},{k:'hops',l:'Hops'},{k:'path',l:'Path'},{k:'l2mtu',l:'L2MTU'},{k:'identity',l:'Identity'},{k:'version',l:'Version'},{k:'board',l:'Board'},{k:'active',l:'Active'}
+      ]}
     ]
   },
   'tools/ping': { title:'Ping', icon:'tools', tabs:[{ id:'ping', label:'Ping', kind:'tool_cmd', cmdPrefix:'/ping', fields:[{k:'address',l:'Ping To',def:'1.1.1.1',req:true},{k:'count',l:'Count',def:'4'}]}] },

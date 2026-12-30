@@ -2186,6 +2186,8 @@ fn ensure_builtin_ppp_and_vpn_tables(
         ("interface/l2tp-server/server", default_l2tp_server()),
         ("interface/sstp-server/server", default_sstp_server()),
         ("ip/ipsec/settings", default_ipsec_settings()),
+        ("tool/romon", default_romon_settings()),
+        ("tool/romon/port", default_romon_ports()),
     ] {
         let entry = generic_tables.entry(table.to_string()).or_default();
         if entry.is_empty() {
@@ -2359,6 +2361,27 @@ fn default_logging_rules() -> Vec<BTreeMap<String, String>> {
             r
         })
         .collect()
+}
+
+fn default_romon_settings() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*ROMON_SET".into());
+    r.insert("enabled".into(), "no".into());
+    r.insert("id".into(), "00:00:00:00:00:00".into());
+    r.insert("secrets".into(), String::new());
+    vec![r]
+}
+
+fn default_romon_ports() -> Vec<BTreeMap<String, String>> {
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*ROMON_PORT_ALL".into());
+    r.insert("interface".into(), "all".into());
+    r.insert("forbid".into(), "no".into());
+    r.insert("cost".into(), "100".into());
+    r.insert("secrets".into(), String::new());
+    r.insert("disabled".into(), "no".into());
+    r.insert("default".into(), "yes".into());
+    vec![r]
 }
 
 impl MockBackend {

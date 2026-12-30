@@ -1572,6 +1572,22 @@ pub const MENUS: &[MenuSpec] = &[
         description: "Firewall Layer7 protocol regex matchers",
     },
     MenuSpec {
+        path: "tool/romon",
+        singleton: true,
+        columns: &["enabled", "id", "secrets", "current-id"],
+        verbs: &["print", "get", "set", "reset", "export"],
+        description: "RoMON (Router Management Overlay Network) settings",
+    },
+    MenuSpec {
+        path: "tool/romon/port",
+        singleton: false,
+        columns: &["interface", "forbid", "cost", "secrets", "disabled", "comment"],
+        verbs: &[
+            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+        ],
+        description: "RoMON L2 port rules (EtherType 0x88BF)",
+    },
+    MenuSpec {
         path: "ip/firewall/connection",
         singleton: false,
         columns: &[

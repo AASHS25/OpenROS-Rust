@@ -155,6 +155,11 @@ impl M2Message {
         self
     }
 
+    pub fn add_raw_array(&mut self, name: u32, v: Vec<Vec<u8>>) -> &mut Self {
+        self.fields.push((name & 0x00FF_FFFF, M2Value::RawArray(v)));
+        self
+    }
+
     pub fn add_msg_array(&mut self, name: u32, v: Vec<M2Message>) -> &mut Self {
         self.fields.push((name & 0x00FF_FFFF, M2Value::MsgArray(v)));
         self
