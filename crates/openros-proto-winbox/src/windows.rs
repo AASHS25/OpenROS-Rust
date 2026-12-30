@@ -3936,6 +3936,7 @@ pub(crate) fn handle_log<B: SystemBackend>(
                 let mut o = M2Message::new();
                 o.add_u32(STD_ID, *id);
                 o.add_string(STD_NAME, *name);
+                o.add_string(0x01, *name);
                 o
             })
             .collect();
