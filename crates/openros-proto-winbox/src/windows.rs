@@ -15297,41 +15297,44 @@ pub(crate) fn handle_romon_settings_and_ping<B: SystemBackend>(
             let g = engine.lock().expect("engine mutex poisoned");
             read_settings(&g)
         }
-        STD_SET => {
-            let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-            let mut props = Vec::new();
+        STD_ITEM_SET | STD_SET => {
+            let mut fields = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend()
+                    .list_generic("tool/romon")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            };
             if let Some(en) = msg.get_bool(0x01) {
-                props.push(format!("enabled={}", if en { "yes" } else { "no" }));
+                fields.insert("enabled".into(), if en { "yes" } else { "no" }.into());
             }
             if let Some(raw) = msg.get_raw(0x02) {
                 if raw.len() == 6 {
                     let mut m = [0u8; 6];
                     m.copy_from_slice(raw);
-                    props.push(format!("id={}", openros_daemons::romon::format_mac(&m)));
+                    fields.insert("id".into(), openros_daemons::romon::format_mac(&m));
                 } else {
-                    props.push("id=00:00:00:00:00:00".into());
+                    fields.insert("id".into(), "00:00:00:00:00:00".into());
                 }
             }
             if let Some(sec_arr) = msg.get_str_array(0x03) {
-                props.push(format!("secrets={}", q(&sec_arr.join(","))));
+                fields.insert("secrets".into(), sec_arr.join(","));
             }
-            if !props.is_empty() {
-                let cli = format!("/tool romon set {}", props.join(" "));
-                let mut g = engine.lock().expect("engine mutex poisoned");
-                if let Err(e) = g.execute(&cli, &session.username) {
-                    return error_reply(msg, ERR_FAILED, &e);
-                }
-                return read_settings(&g);
+            let _ = session;
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            if let Err(e) = g.set_generic_singleton("tool/romon", fields) {
+                return error_reply(msg, ERR_FAILED, &e);
             }
-            let g = engine.lock().expect("engine mutex poisoned");
             read_settings(&g)
         }
         0x00FE_0010 => {
+            let mut fields = std::collections::BTreeMap::new();
+            fields.insert("enabled".into(), "no".into());
+            fields.insert("id".into(), "00:00:00:00:00:00".into());
+            fields.insert("secrets".into(), String::new());
             let mut g = engine.lock().expect("engine mutex poisoned");
-            let _ = g.execute(
-                "/tool romon set enabled=no id=00:00:00:00:00:00 secrets=\"\"",
-                &session.username,
-            );
+            let _ = g.set_generic_singleton("tool/romon", fields);
             read_settings(&g)
         }
         _ => base_reply(msg),
