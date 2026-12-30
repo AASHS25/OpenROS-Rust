@@ -208,12 +208,15 @@ pub fn encode_discovery_frame(
 }
 
 /// Encode a MikroTik RouterOS 7-compatible unicast `type=0x02` RoMON Discovery Reply
-/// carrying Identity (`0x03`), Version (`0x04`), Board (`0x05`), and Uptime (`0x06`) TLVs.
+/// carrying the echoed requester hop TLV (`0x01`, if provided), our hop TLV (`0x01`),
+/// Identity (`0x03`), Version (`0x04`), Board (`0x05`), and Uptime (`0x06`) TLVs.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_discovery_reply(
     dst_eth_mac: [u8; 6],
     src_eth_mac: [u8; 6],
     dst_romon_id: [u8; 6],
     src_romon_id: [u8; 6],
+    requester_tlv: Option<&[u8]>,
     port_index: u16,
     l2mtu: u16,
     cost: u16,
@@ -221,7 +224,7 @@ pub fn encode_discovery_reply(
     board: &str,
     uptime_secs: u32,
 ) -> Vec<u8> {
-    let mut pl = Vec::with_capacity(160);
+    let mut pl = Vec::with_capacity(192);
     // [0..4]: type=0x02, sub=0x00, total_eth_len_be16 (patched at end)
     pl.extend_from_slice(&[0x02, 0x00, 0x00, 0x00]);
     // [4..28]: 24 zero bytes
@@ -232,6 +235,14 @@ pub fn encode_discovery_reply(
     pl.extend_from_slice(&src_romon_id);
     // [40..48]: 8 zero bytes
     pl.extend_from_slice(&[0u8; 8]);
+    // Echo requester's 0x01 0x22 TLV first (exact RouterOS 7.24.4 format)
+    if let Some(req_tlv) = requester_tlv
+        && req_tlv.len() == 36
+        && req_tlv[0] == 0x01
+        && req_tlv[1] == 0x22
+    {
+        pl.extend_from_slice(req_tlv);
+    }
     // TLV 0x01 (len 0x22 = 34 bytes): our hop entry
     let mut hop = [0u8; 34];
     hop[0..6].copy_from_slice(&src_romon_id);
@@ -616,22 +627,71 @@ pub fn spawn_romon_listener(state: Arc<Mutex<RomonState>>) {
         })
         .ok();
 
-    // 2. Live L2 0x88BF Discovery RX thread
+    // 2. Live L2 0x88BF Discovery RX manager (spawns per-interface tcpdump listeners
+    //    because `-i any` Linux cooked v2 rejects `vlan and ether proto 0x88bf`).
     std::thread::Builder::new()
-        .name("openros-romon-rx".into())
+        .name("openros-romon-rx-mgr".into())
+        .spawn(move || {
+            let mut active_ifaces: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            loop {
+                let (enabled, snap_state) = {
+                    let Ok(s) = state.lock() else {
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    };
+                    (s.enabled, s.clone())
+                };
+                if !enabled {
+                    if let Ok(mut s) = state.lock()
+                        && !s.peers.is_empty()
+                    {
+                        s.peers.clear();
+                        write_romon_peers(&[]);
+                    }
+                    active_ifaces.clear();
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+
+                if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+                    for e in entries.flatten() {
+                        let Ok(ifname) = e.file_name().into_string() else {
+                            continue;
+                        };
+                        if ifname == "lo" || active_ifaces.contains(&ifname) {
+                            continue;
+                        }
+                        let (allowed, _) = snap_state.is_port_allowed(&ifname);
+                        if !allowed {
+                            continue;
+                        }
+                        let oper = std::fs::read_to_string(format!(
+                            "/sys/class/net/{ifname}/operstate"
+                        ))
+                        .unwrap_or_default();
+                        if oper.trim() != "up" && oper.trim() != "unknown" {
+                            continue;
+                        }
+                        active_ifaces.insert(ifname.clone());
+                        let st_clone = Arc::clone(&state);
+                        spawn_iface_romon_rx(ifname, st_clone);
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        })
+        .ok();
+}
+
+fn spawn_iface_romon_rx(ifname: String, state: Arc<Mutex<RomonState>>) {
+    std::thread::Builder::new()
+        .name(format!("romon-rx-{ifname}"))
         .spawn(move || loop {
             let enabled = state.lock().map(|s| s.enabled).unwrap_or(false);
             if !enabled {
-                if let Ok(mut s) = state.lock()
-                    && !s.peers.is_empty()
-                {
-                    s.peers.clear();
-                    write_romon_peers(&[]);
-                }
-                std::thread::sleep(Duration::from_secs(2));
-                continue;
+                return;
             }
-
             let tcpdump_bin = if std::path::Path::new("/usr/bin/tcpdump").exists() {
                 "/usr/bin/tcpdump"
             } else if std::path::Path::new("/usr/sbin/tcpdump").exists() {
@@ -643,7 +703,7 @@ pub fn spawn_romon_listener(state: Arc<Mutex<RomonState>>) {
             let child = Command::new(tcpdump_bin)
                 .args([
                     "-i",
-                    "any",
+                    &ifname,
                     "-U",
                     "-n",
                     "-s",
@@ -694,7 +754,10 @@ pub fn spawn_romon_listener(state: Arc<Mutex<RomonState>>) {
                 if incl_len > buf.len() {
                     buf.resize(incl_len.min(65536), 0);
                 }
-                if incl_len == 0 || incl_len > buf.len() || stdout.read_exact(&mut buf[..incl_len]).is_err() {
+                if incl_len == 0
+                    || incl_len > buf.len()
+                    || stdout.read_exact(&mut buf[..incl_len]).is_err()
+                {
                     break;
                 }
 
@@ -708,21 +771,24 @@ pub fn spawn_romon_listener(state: Arc<Mutex<RomonState>>) {
                     && let Some(frame) = decode_romon_payload(eth_src, payload)
                 {
                     let now = now_epoch();
-                    let mut reply_info: Option<([u8; 6], String, RomonState)> = None;
+                    let mut reply_info: Option<([u8; 6], String, u32)> = None;
                     if let Ok(mut s) = state.lock() {
                         let own_id = s.effective_id();
                         if frame.originator_id != own_id && frame.originator_id != [0u8; 6] {
                             let addr = format_mac(&frame.originator_id);
                             let prev = s.peers.get(&frame.originator_id).cloned();
+                            // Filter out our own ID from path if echoed in type=0x02 reply
                             let path_strs: Vec<String> = frame
                                 .path
                                 .iter()
+                                .filter(|id| **id != own_id)
                                 .map(format_mac)
                                 .collect();
+                            let hops = path_strs.len().max(1) as u32;
                             let entry = RomonPeer {
                                 address: addr.clone(),
                                 cost: frame.cost as u32,
-                                hops: frame.hops.max(1),
+                                hops,
                                 path: if path_strs.is_empty() {
                                     vec![addr]
                                 } else {
@@ -761,73 +827,64 @@ pub fn spawn_romon_listener(state: Arc<Mutex<RomonState>>) {
                             let snapshot: Vec<RomonPeer> = s.peers.values().cloned().collect();
                             write_romon_peers(&snapshot);
 
-                            // If we received an unencrypted Discovery Request (`0x01`), reply with
-                            // a unicast `0x02` Discovery Reply carrying our Identity/Version/Board/Uptime!
                             if frame.frame_type == 0x01 && !frame.encrypted {
-                                let ident = if s.identity.is_empty() {
-                                    "OpenROS".into()
-                                } else {
-                                    s.identity.clone()
-                                };
-                                reply_info = Some((own_id, ident, s.clone()));
+                                let (allowed, cost) = s.is_port_allowed(&ifname);
+                                if allowed {
+                                    let ident = if s.identity.is_empty() {
+                                        "OpenROS".into()
+                                    } else {
+                                        s.identity.clone()
+                                    };
+                                    reply_info = Some((own_id, ident, cost));
+                                }
                             }
                         }
                     }
-                    if let Some((own_id, ident, snap_state)) = reply_info
+                    if let Some((own_id, ident, cost)) = reply_info
                         && std::path::Path::new("/sbin/openros-romon-tx").exists()
-                        && let Ok(entries) = std::fs::read_dir("/sys/class/net")
+                        && let Some(if_mac) = std::fs::read_to_string(format!(
+                            "/sys/class/net/{ifname}/address"
+                        ))
+                        .ok()
+                        .and_then(|s| parse_mac(&s))
+                        .filter(|m| *m != [0u8; 6])
                     {
-                        let uptime = read_uptime_secs();
-                        for e in entries.flatten() {
-                            let Ok(ifname) = e.file_name().into_string() else {
-                                continue;
-                            };
-                            if ifname == "lo" {
-                                continue;
+                        let l2mtu = std::fs::read_to_string(format!(
+                            "/sys/class/net/{ifname}/mtu"
+                        ))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                        .unwrap_or(1500)
+                        .max(1500);
+                        let req_tlv = if payload.len() >= 84 && payload[48] == 0x01 && payload[49] == 0x22 {
+                            Some(&payload[48..84])
+                        } else {
+                            None
+                        };
+                        let reply = encode_discovery_reply(
+                            eth_src,
+                            if_mac,
+                            frame.originator_id,
+                            own_id,
+                            req_tlv,
+                            1,
+                            l2mtu,
+                            cost.min(u16::MAX as u32) as u16,
+                            &ident,
+                            "OpenROS-Rust x86_64",
+                            read_uptime_secs(),
+                        );
+                        if let Ok(mut tx) = Command::new("/sbin/openros-romon-tx")
+                            .arg(&ifname)
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            if let Some(mut stdin) = tx.stdin.take() {
+                                let _ = stdin.write_all(&reply);
                             }
-                            let (allowed, cost) = snap_state.is_port_allowed(&ifname);
-                            if !allowed {
-                                continue;
-                            }
-                            let Some(if_mac) = std::fs::read_to_string(format!(
-                                "/sys/class/net/{ifname}/address"
-                            ))
-                            .ok()
-                            .and_then(|s| parse_mac(&s))
-                            .filter(|m| *m != [0u8; 6]) else {
-                                continue;
-                            };
-                            let l2mtu = std::fs::read_to_string(format!(
-                                "/sys/class/net/{ifname}/mtu"
-                            ))
-                            .ok()
-                            .and_then(|s| s.trim().parse::<u16>().ok())
-                            .unwrap_or(1500)
-                            .max(1500);
-                            let reply = encode_discovery_reply(
-                                eth_src,
-                                if_mac,
-                                frame.originator_id,
-                                own_id,
-                                1,
-                                l2mtu,
-                                cost.min(u16::MAX as u32) as u16,
-                                &ident,
-                                "OpenROS-Rust x86_64",
-                                uptime,
-                            );
-                            if let Ok(mut tx) = Command::new("/sbin/openros-romon-tx")
-                                .arg(&ifname)
-                                .stdin(Stdio::piped())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn()
-                            {
-                                if let Some(mut stdin) = tx.stdin.take() {
-                                    let _ = stdin.write_all(&reply);
-                                }
-                                let _ = tx.wait();
-                            }
+                            let _ = tx.wait();
                         }
                     }
                 }
@@ -892,6 +949,7 @@ mod tests {
             src_mac,
             dst_id,
             src_id,
+            None,
             1,
             1500,
             100,
