@@ -293,6 +293,144 @@ pub(crate) fn handle_bridge_ports<B: SystemBackend>(
     }
 }
 
+pub(crate) fn handle_firewall_layer7<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    if cmd == STD_NEXT && msg.get_u32(STD_CURSOR).is_some() {
+        return base_reply(msg);
+    }
+    match cmd {
+        STD_LIST | STD_GET => {
+            let rows = engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .list_generic("ip/firewall/layer7-protocol");
+            let objs: Vec<M2Message> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let mut o = M2Message::new();
+                    let id = r
+                        .get(".id")
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or((i + 1) as u32);
+                    o.add_u32(STD_ID, id);
+                    o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or(""));
+                    o.add_string(0x01, r.get("regexp").map(String::as_str).unwrap_or(""));
+                    if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+                        o.add_string(STD_COMMENT, c);
+                    }
+                    o
+                })
+                .collect();
+            if cmd == STD_GET {
+                if let Some(want) = msg.get_u32(STD_ID)
+                    && let Some(found) = objs.into_iter().find(|o| o.get_u32(STD_ID) == Some(want))
+                {
+                    let mut rep = base_reply(msg);
+                    rep.fields.extend(found.fields);
+                    return rep;
+                }
+                return error_reply(msg, ERR_NO_ITEM, "Layer7 protocol not found");
+            }
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let name = msg
+                .get_text(STD_NAME)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "l7-1".into());
+            let regexp = msg.get_text(0x01).unwrap_or_default();
+            let mut parts = vec![
+                format!("name=\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\"")),
+                format!("regexp=\"{}\"", regexp.replace('\\', "\\\\").replace('"', "\\\"")),
+            ];
+            if let Some(c) = msg.get_text(STD_COMMENT).filter(|s| !s.is_empty()) {
+                parts.push(format!("comment=\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\"")));
+            }
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            match g.execute(
+                &format!("/ip firewall layer7-protocol add {}", parts.join(" ")),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET | STD_COMMENT => {
+            let Some(id) = msg.get_u32(STD_ID) else {
+                return error_reply(msg, ERR_NO_ITEM, "Missing layer7 protocol id");
+            };
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/firewall/layer7-protocol");
+            let Some(rid) = rows
+                .iter()
+                .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
+                .and_then(|r| r.get(".id").cloned())
+            else {
+                return error_reply(msg, ERR_NO_ITEM, "Layer7 protocol not found");
+            };
+            let mut parts = Vec::new();
+            if let Some(n) = msg.get_text(STD_NAME).filter(|s| !s.is_empty()) {
+                parts.push(format!("name=\"{}\"", n.replace('\\', "\\\\").replace('"', "\\\"")));
+            }
+            if let Some(rx) = msg.get_text(0x01) {
+                parts.push(format!("regexp=\"{}\"", rx.replace('\\', "\\\\").replace('"', "\\\"")));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\"")));
+            }
+            if parts.is_empty() {
+                return base_reply(msg);
+            }
+            match g.execute(
+                &format!("/ip firewall layer7-protocol set {rid} {}", parts.join(" ")),
+                &session.username,
+            ) {
+                Ok(_) => base_reply(msg),
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/firewall/layer7-protocol");
+            for &id in &ids {
+                if let Some(rid) = rows
+                    .iter()
+                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
+                    .and_then(|r| r.get(".id").cloned())
+                {
+                    let _ = g.execute(
+                        &format!("/ip firewall layer7-protocol remove {rid}"),
+                        &session.username,
+                    );
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        _ => base_reply(msg),
+    }
+}
+
 pub(crate) fn handle_bridge_settings<B: SystemBackend>(
     _session: &SessionState,
     msg: &M2Message,
@@ -368,9 +506,137 @@ pub(crate) fn handle_bridge_settings<B: SystemBackend>(
             rep.add_u64(0x45, 0);
             // Connection Tracking fields (0x02..0x11, 0x5A..0x5C, 0xCE..0xCF, 0x190)
             encode_ct(&mut rep, &ct);
+            // Neighbor Discovery Settings fields on shared [20, 17] (b34, u35, u31, u37, u38, b50, b39, b3a, b3c, b54, b4e)
+            let disc = tables
+                .get("ip/neighbor/discovery-settings")
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_default();
+            let iface_list_name = disc
+                .get("discover-interface-list")
+                .map(String::as_str)
+                .unwrap_or("all");
+            let (negated, clean_list) = if let Some(rest) = iface_list_name.strip_prefix('!') {
+                (true, rest.trim())
+            } else {
+                (false, iface_list_name.trim())
+            };
+            let list_id = if clean_list.eq_ignore_ascii_case("none") {
+                0x00FF_0002
+            } else if clean_list.is_empty() || clean_list.eq_ignore_ascii_case("all") {
+                0x00FF_0001
+            } else {
+                let g = engine.lock().expect("engine mutex poisoned");
+                g.backend()
+                    .list_interface_lists()
+                    .iter()
+                    .find(|l| l.name.eq_ignore_ascii_case(clean_list))
+                    .map(|l| stable_obj_id(&l.id))
+                    .unwrap_or(0x00FF_0001)
+            };
+            rep.add_bool(0x34, negated);
+            rep.add_u32(0x35, list_id);
+            let disc_interval: u32 = disc
+                .get("discover-interval")
+                .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+                .unwrap_or(60)
+                .clamp(5, 32767);
+            rep.add_u32(0x31, disc_interval);
+            rep.add_bool(0x50, disc.get("lldp-med-net-policy-vlan").is_some());
+            rep.add_bool(0x39, disc.get("lldp-mac-phy-config").map(String::as_str) == Some("yes"));
+            rep.add_bool(0x3A, disc.get("lldp-max-frame-size").map(String::as_str) == Some("yes"));
+            rep.add_bool(0x3C, disc.get("lldp-vlan-info").map(String::as_str) == Some("yes"));
+            let proto_str = disc.get("protocol").map(String::as_str).unwrap_or("cdp,lldp,mndp");
+            let mut proto_mask = 0u32;
+            for p in proto_str.split(',').map(|x| x.trim().to_ascii_lowercase()) {
+                match p.as_str() {
+                    "cdp" => proto_mask |= 1 << 0,
+                    "lldp" => proto_mask |= 1 << 1,
+                    "mndp" => proto_mask |= 1 << 2,
+                    _ => {}
+                }
+            }
+            if proto_mask == 0 {
+                proto_mask = 0b111;
+            }
+            rep.add_u32(0x37, proto_mask);
+            let mode_code = match disc.get("mode").map(String::as_str).unwrap_or("tx-and-rx") {
+                "tx-only" => 1,
+                "rx-only" => 2,
+                _ => 0,
+            };
+            rep.add_u32(0x38, mode_code);
+            rep.add_bool(0x54, disc.get("dying-gasp").map(String::as_str) != Some("no"));
+            rep.add_bool(0x4E, disc.get("add-dns-entries").map(String::as_str) == Some("yes"));
             rep
         }
         STD_SET | STD_ITEM_SET => {
+            // Persist Neighbor Discovery Settings fields when present on [20, 17]
+            if msg.get_u32(0x35).is_some()
+                || msg.get_u32(0x31).is_some()
+                || msg.get_u32(0x37).is_some()
+                || msg.get_u32(0x38).is_some()
+                || msg.get_bool(0x54).is_some()
+                || msg.get_bool(0x4E).is_some()
+            {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let mut fields = g
+                    .backend()
+                    .list_generic("ip/neighbor/discovery-settings")
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                if let Some(lid) = msg.get_u32(0x35) {
+                    let lname = if lid == 0x00FF_0002 {
+                        "none".to_string()
+                    } else if lid == 0x00FF_0001 || lid == 0 {
+                        "all".to_string()
+                    } else {
+                        g.backend()
+                            .list_interface_lists()
+                            .iter()
+                            .find(|l| stable_obj_id(&l.id) == lid)
+                            .map(|l| l.name.clone())
+                            .unwrap_or_else(|| "all".into())
+                    };
+                    let prefix = if msg.get_bool(0x34).unwrap_or(false) { "!" } else { "" };
+                    fields.insert("discover-interface-list".into(), format!("{prefix}{lname}"));
+                }
+                if let Some(iv) = msg.get_u32(0x31) {
+                    fields.insert("discover-interval".into(), format!("{}s", iv.clamp(5, 32767)));
+                }
+                if let Some(pm) = msg.get_u32(0x37) {
+                    let mut ps = Vec::new();
+                    if pm & 1 != 0 { ps.push("cdp"); }
+                    if pm & 2 != 0 { ps.push("lldp"); }
+                    if pm & 4 != 0 { ps.push("mndp"); }
+                    fields.insert("protocol".into(), ps.join(","));
+                }
+                if let Some(mc) = msg.get_u32(0x38) {
+                    let m = match mc {
+                        1 => "tx-only",
+                        2 => "rx-only",
+                        _ => "tx-and-rx",
+                    };
+                    fields.insert("mode".into(), m.into());
+                }
+                if let Some(b) = msg.get_bool(0x39) {
+                    fields.insert("lldp-mac-phy-config".into(), if b { "yes" } else { "no" }.into());
+                }
+                if let Some(b) = msg.get_bool(0x3A) {
+                    fields.insert("lldp-max-frame-size".into(), if b { "yes" } else { "no" }.into());
+                }
+                if let Some(b) = msg.get_bool(0x3C) {
+                    fields.insert("lldp-vlan-info".into(), if b { "yes" } else { "no" }.into());
+                }
+                if let Some(b) = msg.get_bool(0x54) {
+                    fields.insert("dying-gasp".into(), if b { "yes" } else { "no" }.into());
+                }
+                if let Some(b) = msg.get_bool(0x4E) {
+                    fields.insert("add-dns-entries".into(), if b { "yes" } else { "no" }.into());
+                }
+                let _ = g.set_generic_singleton("ip/neighbor/discovery-settings", fields);
+            }
             let write_flag = |path: &str, v: bool| {
                 if std::path::Path::new(path).exists() {
                     let _ = std::fs::write(path, if v { "1\n" } else { "0\n" });

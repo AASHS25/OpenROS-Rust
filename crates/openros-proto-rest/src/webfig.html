@@ -833,6 +833,11 @@ const VIEWS = {
       ], fields:[
         {k:'list',l:'List',req:true},{k:'address',l:'Address',req:true},{k:'comment',l:'Comment'}
       ]},
+      { id:'layer7', label:'Layer7 Protocols', endpoint:'/rest/ip/firewall/layer7-protocol', cols:[
+        {k:'name',l:'Name'},{k:'regexp',l:'Regexp'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'l7-1'},{k:'regexp',l:'Regexp',req:true,placeholder:'^.+youtube\\.com.*$'},{k:'comment',l:'Comment'}
+      ]},
       { id:'conns', label:'Connections', endpoint:'/rest/ip/firewall/connection', readonly:true, cols:[
         {k:'protocol',l:'Protocol'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'tcp-state',l:'State'},{k:'timeout',l:'Timeout'}
       ]},
@@ -884,7 +889,7 @@ const VIEWS = {
       { id:'installed-sa', label:'Installed SAs', endpoint:'/rest/ip/ipsec/installed-sa', readonly:true, cols:[
         {k:'spi',l:'SPI'},{k:'state',l:'State'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'enc-algorithm',l:'Encryption'},{k:'current-bytes',l:'Current Bytes'}
       ]},
-      { id:'settings', label:'Settings', endpoint:'/rest/ip/ipsec/settings', singleton:true, fields:[
+      { id:'settings', label:'Settings', kind:'singleton', endpoint:'/rest/generic/ip/ipsec/settings', fields:[
         {k:'xauth-use-radius',l:'XAuth Use Radius',type:'select',opts:['no','yes']},{k:'accounting',l:'Radius Accounting',type:'select',opts:['yes','no']},{k:'interim-update',l:'Interim Update',def:'0s'}
       ]}
     ]

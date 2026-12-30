@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.5.11-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.5.19-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -22,6 +22,12 @@
 
 ## What's New (v0.5.x Milestone)
 
+- **Full WinBox 4 & WebFig IPsec, Layer7, Discovery Settings, Live DNS Cache, Fast Log & SSH SFTP/SCP (`v0.5.12`–`v0.5.19`)**:
+  - Added full **IP → IPsec** support across all 12 WinBox 4 `[85, *]` tabs (`Policies`, `Peers`, `Identities`, `Profiles`, `Proposals`, `Groups`, `Mode Configs`, `Active Peers`, `Installed SAs`, `Keys`, `Settings`, `Statistics`) and 10 WebFig tabs, with strongSwan `swanctl` sync and shared RouterOS built-in presets (`IPsec`, `Hotspot`, `Logging`) synced across WinBox, WebFig, REST, and CLI.
+  - Added **IP → Firewall → Layer7 Protocols (`[20, 45]`)** CRUD in WinBox 4, WebFig, REST, and CLI, and **IP → Neighbors → Discovery Settings (`[20, 17]`)** with built-in `all`/`none` interface lists (`[20, 90]`).
+  - Routed local router `/etc/resolv.conf` through the built-in caching DNS proxy (`127.0.0.1:53`) so **IP → DNS → Cache (`[14, 1]`)** populates live on every lookup.
+  - Optimized WinBox 4 & WebFig **Log** with O(1) tail reading (`read_log_tail`), chunked 1,000-entry streaming, deduplication, router timezone timestamp sync (`Asia/Jakarta`, etc.), static `0="all"` topic map (zero `EnumConvertor` crashes), and refined NTP stepping (`150ms`).
+  - Enabled secure **SSH SFTP/SCP** file uploads (`scp file.orospkg admin@router:/files/` or `/rw/files/`) in `/bin/openrosd-ssh-shell`.
 - **WinBox 4 Log Crash Fix (`v0.5.11`)**:
   - Fixed `EnumConvertor::toString(void*)` null-pointer crash (`SIGSEGV` at `0x0`) in WinBox 4.5 when opening/rendering **Log (`[3, 4]`)** and **System → Logging → Rules (`[3, 2]`)** by replacing dynamic `[3, 3]` topic enum lookups in `roteros.jg.gz` with a synchronous static RouterOS topic map (matching `ROUTEROS_LOG_TOPICS`), and added `0x01` alongside `STD_NAME` on `[3, 3]`.
 - **DHCP Client Default Route Fix (`v0.5.10` — fixes [#2](https://github.com/dionipe/OpenROS-Rust/issues/2))**:
@@ -107,7 +113,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.5.11)
+├── Cargo.toml                    # Cargo workspace (v0.5.19)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend

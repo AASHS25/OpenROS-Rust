@@ -1495,8 +1495,9 @@ fn dispatch_message<B: SystemBackend>(
         ([20, 88], STD_LIST) => vec![windows::handle_firewall_chains(msg, engine, "raw", true)],
         // IPv4 Addresses ([20, 1])
         ([20, 1], _) => vec![handle_ip_addresses(session, msg, cmd, engine)],
-        // Firewall Filter ([20, 3]), NAT ([20, 5]), Mangle ([20, 7]), Raw ([20, 87]), Address-List ([20, 35]/[20, 34])
+        // Firewall Filter ([20, 3]), NAT ([20, 5]), Mangle ([20, 7]), Raw ([20, 87]), Address-List ([20, 35]/[20, 34]), Layer7 ([20, 45])
         ([20, 3], _) => vec![windows::handle_firewall(session, msg, cmd, engine, "filter")],
+        ([20, 45], _) => vec![windows::handle_firewall_layer7(session, msg, cmd, engine)],
         ([20, 5], _) => vec![windows::handle_firewall(session, msg, cmd, engine, "nat")],
         ([20, 7], _) => vec![windows::handle_firewall(session, msg, cmd, engine, "mangle")],
         ([20, 87], _) => vec![windows::handle_firewall(session, msg, cmd, engine, "raw")],
@@ -1830,6 +1831,22 @@ fn handle_interface_lists<B: SystemBackend>(
                 guard.backend().list_interface_lists()
             };
             let mut objs = Vec::new();
+            let has_all = lists.iter().any(|l| l.name.eq_ignore_ascii_case("all"));
+            if !has_all {
+                let mut all_o = M2Message::new();
+                all_o.add_u32(STD_ID, 0x00FF_0001);
+                all_o.add_string(STD_NAME, "all");
+                all_o.add_string(0x01, "all");
+                objs.push(all_o);
+            }
+            let has_none = lists.iter().any(|l| l.name.eq_ignore_ascii_case("none"));
+            if !has_none {
+                let mut none_o = M2Message::new();
+                none_o.add_u32(STD_ID, 0x00FF_0002);
+                none_o.add_string(STD_NAME, "none");
+                none_o.add_string(0x01, "none");
+                objs.push(none_o);
+            }
             for l in &lists {
                 let mut o = M2Message::new();
                 o.add_u32(STD_ID, stable_obj_id(&l.id));

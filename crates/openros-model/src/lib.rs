@@ -1565,6 +1565,13 @@ pub const MENUS: &[MenuSpec] = &[
         description: "IPv4 firewall address lists (nftables sets)",
     },
     MenuSpec {
+        path: "ip/firewall/layer7-protocol",
+        singleton: false,
+        columns: &["name", "regexp", "comment"],
+        verbs: &["print", "add", "set", "remove", "comment", "find", "export"],
+        description: "Firewall Layer7 protocol regex matchers",
+    },
+    MenuSpec {
         path: "ip/firewall/connection",
         singleton: false,
         columns: &[

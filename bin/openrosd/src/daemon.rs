@@ -418,12 +418,36 @@ fn sync_runtime_services(rt: &SharedRuntime) {
 
     // 3. Sync live DNS caching proxy
     {
-        let upstreams: Vec<SocketAddr> = snap
+        let mut upstreams: Vec<SocketAddr> = snap
             .dns
             .servers
             .iter()
-            .filter_map(|s| s.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 53)))
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_loopback())
+            .map(|ip| SocketAddr::new(ip, 53))
             .collect();
+        // Also pick up any DHCP-supplied nameservers from /etc/resolv.conf when /ip/dns servers are empty
+        if let Ok(rc) = std::fs::read_to_string("/etc/resolv.conf") {
+            for line in rc.lines() {
+                if let Some(rest) = line.trim().strip_prefix("nameserver")
+                    && let Ok(ip) = rest.trim().parse::<IpAddr>()
+                    && !ip.is_loopback()
+                {
+                    let sa = SocketAddr::new(ip, 53);
+                    if !upstreams.contains(&sa) {
+                        upstreams.push(sa);
+                    }
+                }
+            }
+        }
+        // Route local router DNS queries through our caching proxy (127.0.0.1:53) so /ip/dns/cache populates live
+        if !upstreams.is_empty() {
+            let mut resolv = String::from("nameserver 127.0.0.1\n");
+            for u in &upstreams {
+                resolv.push_str(&format!("nameserver {}\n", u.ip()));
+            }
+            let _ = std::fs::write("/etc/resolv.conf", resolv);
+        }
         let static_records: Vec<(String, IpAddr)> = snap
             .dns_static
             .iter()
