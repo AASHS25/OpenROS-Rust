@@ -458,7 +458,7 @@
     /* Sponsors Section */
     .sponsor-grid {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 18px;
     }
 
@@ -499,6 +499,10 @@
 
     .sponsor-logo-mat img.square {
       max-height: 68px;
+    }
+
+    .sponsor-logo-mat img.blend-dark {
+      mix-blend-mode: multiply;
     }
 
     .sponsor-name {
@@ -852,6 +856,16 @@ sudo bash scripts/fast-security-rebuild.sh --kernel 7.3.2 --audit</pre>
             <div class="sponsor-name">NOCS</div>
             <div class="sponsor-links">
               <a href="https://nocs-system.com" target="_blank" rel="noopener">nocs-system.com</a>
+            </div>
+          </div>
+
+          <div class="sponsor-card">
+            <div class="sponsor-logo-mat">
+              <img class="blend-dark" src="assets/sponsor/x86.png" alt="X86 True Performance" loading="lazy" />
+            </div>
+            <div class="sponsor-name">X86</div>
+            <div class="sponsor-links">
+              <span>True Performance</span>
             </div>
           </div>
         </div>
