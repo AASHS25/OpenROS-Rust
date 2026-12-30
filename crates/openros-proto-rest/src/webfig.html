@@ -423,6 +423,7 @@ const NAV = [
     { id:'ip/firewall', label:'Firewall' },
     { id:'ip/cgnat-pba', label:'CGNAT (PBA)' },
     { id:'ip/hotspot', label:'Hotspot' },
+    { id:'ip/ipsec', label:'IPsec' },
     { id:'ip/pool', label:'Pool' },
     { id:'ip/routes', label:'Routes' },
     { id:'ip/services', label:'Services' },
@@ -836,6 +837,56 @@ const VIEWS = {
         {k:'protocol',l:'Protocol'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'tcp-state',l:'State'},{k:'timeout',l:'Timeout'}
       ]},
       { id:'tracking', label:'Connection Tracking', kind:'conntrack_tracking' }
+    ]
+  },
+
+  'ip/ipsec': {
+    title:'IPsec (strongSwan IKEv2)', icon:'ip',
+    tabs:[
+      { id:'policies', label:'Policies', endpoint:'/rest/ip/ipsec/policy', cols:[
+        {k:'peer',l:'Peer'},{k:'tunnel',l:'Tunnel'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'protocol',l:'Protocol'},{k:'action',l:'Action'},{k:'proposal',l:'Proposal'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'peer',l:'Peer',placeholder:'site-b'},{k:'tunnel',l:'Tunnel',type:'select',opts:['yes','no']},{k:'src-address',l:'Src. Address',def:'0.0.0.0/0'},{k:'src-port',l:'Src. Port'},{k:'dst-address',l:'Dst. Address',def:'0.0.0.0/0'},{k:'dst-port',l:'Dst. Port'},{k:'protocol',l:'Protocol',type:'select',opts:['all','tcp','udp','icmp','ipsec']},{k:'action',l:'Action',type:'select',opts:['encrypt','none','discard']},{k:'level',l:'Level',type:'select',opts:['require','use','unique']},{k:'ipsec-protocols',l:'IPsec Protocols',type:'select',opts:['esp','ah']},{k:'proposal',l:'Proposal',def:'default'},{k:'group',l:'Group',def:'default'},{k:'template',l:'Template',type:'select',opts:['no','yes']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'peers', label:'Peers', endpoint:'/rest/ip/ipsec/peer', cols:[
+        {k:'name',l:'Name'},{k:'address',l:'Address'},{k:'local-address',l:'Local Address'},{k:'profile',l:'Profile'},{k:'exchange-mode',l:'Exchange Mode'},{k:'passive',l:'Passive'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'peer1'},{k:'address',l:'Address',req:true,placeholder:'203.0.113.10/32'},{k:'local-address',l:'Local Address',placeholder:'0.0.0.0'},{k:'port',l:'Port',def:'500'},{k:'profile',l:'Profile',def:'default'},{k:'exchange-mode',l:'Exchange Mode',type:'select',opts:['ike2','main','aggressive']},{k:'passive',l:'Passive',type:'select',opts:['no','yes']},{k:'send-initial-contact',l:'Send INITIAL_CONTACT',type:'select',opts:['yes','no']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'identities', label:'Identities', endpoint:'/rest/ip/ipsec/identity', cols:[
+        {k:'peer',l:'Peer'},{k:'auth-method',l:'Auth. Method'},{k:'my-id-type',l:'My ID Type'},{k:'remote-id-type',l:'Remote ID Type'},{k:'generate-policy',l:'Generate Policy'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'peer',l:'Peer',req:true,placeholder:'peer1'},{k:'auth-method',l:'Auth. Method',type:'select',opts:['pre-shared-key','digital-signature','rsa-key','eap','eap-radius']},{k:'secret',l:'Secret (PSK)',placeholder:'Min 12 chars'},{k:'username',l:'Username'},{k:'password',l:'Password'},{k:'policy-template-group',l:'Policy Template Group',def:'default'},{k:'my-id-type',l:'My ID Type',type:'select',opts:['auto','fqdn','user-fqdn','key-id','address','dn']},{k:'my-id',l:'My ID'},{k:'remote-id-type',l:'Remote ID Type',type:'select',opts:['auto','ignore','fqdn','user-fqdn','key-id','address','dn']},{k:'remote-id',l:'Remote ID'},{k:'mode-config',l:'Mode Configuration'},{k:'generate-policy',l:'Generate Policy',type:'select',opts:['no','port-override','port-strict']},{k:'comment',l:'Comment'}
+      ]},
+      { id:'profiles', label:'Profiles', endpoint:'/rest/ip/ipsec/profile', cols:[
+        {k:'name',l:'Name'},{k:'hash-algorithm',l:'Hash'},{k:'enc-algorithm',l:'Encryption'},{k:'dh-group',l:'DH Group'},{k:'lifetime',l:'Lifetime'},{k:'nat-traversal',l:'NAT-T'},{k:'dpd-interval',l:'DPD Interval'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'profile1'},{k:'hash-algorithm',l:'Hash Algorithm',type:'select',opts:['sha256','sha384','sha512','sha1','md5']},{k:'enc-algorithm',l:'Encryption Algorithm',def:'aes-256,aes-128'},{k:'dh-group',l:'DH Group',def:'modp2048'},{k:'proposal-check',l:'Proposal Check',type:'select',opts:['obey','strict','claim','exact']},{k:'lifetime',l:'Lifetime',def:'1d'},{k:'nat-traversal',l:'NAT Traversal',type:'select',opts:['yes','no']},{k:'dpd-interval',l:'DPD Interval',def:'8s'},{k:'dpd-maximum-failures',l:'DPD Max Failures',def:'4'}
+      ]},
+      { id:'proposals', label:'Proposals', endpoint:'/rest/ip/ipsec/proposal', cols:[
+        {k:'name',l:'Name'},{k:'auth-algorithms',l:'Auth. Algorithms'},{k:'enc-algorithms',l:'Encr. Algorithms'},{k:'lifetime',l:'Lifetime'},{k:'pfs-group',l:'PFS Group'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'proposal1'},{k:'auth-algorithms',l:'Auth. Algorithms',def:'sha256'},{k:'enc-algorithms',l:'Encr. Algorithms',def:'aes-256-gcm,aes-256-cbc'},{k:'lifetime',l:'Lifetime',def:'30m'},{k:'pfs-group',l:'PFS Group',type:'select',opts:['modp2048','modp3072','modp4096','ecp256','ecp384','ecp521','none']}
+      ]},
+      { id:'groups', label:'Groups', endpoint:'/rest/ip/ipsec/policy/group', cols:[
+        {k:'name',l:'Name'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'group1'}
+      ]},
+      { id:'mode-configs', label:'Mode Configs', endpoint:'/rest/ip/ipsec/mode-config', cols:[
+        {k:'name',l:'Name'},{k:'responder',l:'Responder'},{k:'address',l:'Address'},{k:'address-prefix-length',l:'Prefix Len'}
+      ], fields:[
+        {k:'name',l:'Name',req:true,def:'modeconf1'},{k:'responder',l:'Responder',type:'select',opts:['no','yes']},{k:'address',l:'Address'},{k:'address-prefix-length',l:'Address Prefix Length',def:'24'},{k:'system-dns',l:'System DNS',type:'select',opts:['yes','no']}
+      ]},
+      { id:'active-peers', label:'Active Peers', endpoint:'/rest/ip/ipsec/active-peers', readonly:true, cols:[
+        {k:'id',l:'ID'},{k:'state',l:'State'},{k:'local-address',l:'Local Address'},{k:'remote-address',l:'Remote Address'},{k:'side',l:'Side'}
+      ]},
+      { id:'installed-sa', label:'Installed SAs', endpoint:'/rest/ip/ipsec/installed-sa', readonly:true, cols:[
+        {k:'spi',l:'SPI'},{k:'state',l:'State'},{k:'src-address',l:'Src. Address'},{k:'dst-address',l:'Dst. Address'},{k:'enc-algorithm',l:'Encryption'},{k:'current-bytes',l:'Current Bytes'}
+      ]},
+      { id:'settings', label:'Settings', endpoint:'/rest/ip/ipsec/settings', singleton:true, fields:[
+        {k:'xauth-use-radius',l:'XAuth Use Radius',type:'select',opts:['no','yes']},{k:'accounting',l:'Radius Accounting',type:'select',opts:['yes','no']},{k:'interim-update',l:'Interim Update',def:'0s'}
+      ]}
     ]
   },
 

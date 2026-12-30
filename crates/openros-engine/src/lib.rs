@@ -3247,66 +3247,59 @@ impl<B: SystemBackend> Engine<B> {
                     rows.push(row);
                 }
                 if self.backend.backend_name() != "mock" {
-                    if let Ok(raw) = std::fs::read_to_string("/run/openrosd.log") {
-                        let tail: Vec<&str> = raw.lines().rev().take(40).collect();
-                        for line in tail.into_iter().rev() {
-                            let msg = line.trim();
-                            if !msg.is_empty() {
-                                let topic = if msg.contains("winbox") {
-                                    "winbox,info"
-                                } else {
-                                    "system,daemon"
-                                };
-                                lines.push(format!(" daemon   {:<20} {}", topic, msg));
-                                let mut row = BTreeMap::new();
-                                row.insert("time".into(), "daemon".into());
-                                row.insert("topics".into(), topic.into());
-                                row.insert("message".into(), msg.to_string());
-                                rows.push(row);
-                            }
+                    let (_, dlines) = Self::read_log_tail("/run/openrosd.log", 32 * 1024, 60);
+                    for (_, msg) in dlines {
+                        if msg.starts_with("openros-winbox: WinBox [") {
+                            continue;
                         }
+                        let topic = if msg.contains("winbox") {
+                            "winbox,info"
+                        } else if msg.contains("error") || msg.contains("failed") {
+                            "system,error"
+                        } else {
+                            "system,daemon"
+                        };
+                        lines.push(format!(" daemon   {:<20} {}", topic, msg));
+                        let mut row = BTreeMap::new();
+                        row.insert("time".into(), "daemon".into());
+                        row.insert("topics".into(), topic.into());
+                        row.insert("message".into(), msg);
+                        rows.push(row);
                     }
-                    if let Ok(raw) = std::fs::read_to_string("/run/openros-ipsec.log") {
-                        let tail: Vec<&str> = raw.lines().rev().take(30).collect();
-                        for line in tail.into_iter().rev() {
-                            let msg = line.trim();
-                            if !msg.is_empty() {
-                                lines.push(format!(" ipsec    {:<20} {}", "ipsec,info", msg));
-                                let mut row = BTreeMap::new();
-                                row.insert("time".into(), "ipsec".into());
-                                row.insert("topics".into(), "ipsec,info".into());
-                                row.insert("message".into(), msg.to_string());
-                                rows.push(row);
-                            }
-                        }
+                    let (_, ilines) = Self::read_log_tail("/run/openros-ipsec.log", 16 * 1024, 40);
+                    for (_, msg) in ilines {
+                        lines.push(format!(" ipsec    {:<20} {}", "ipsec,info", msg));
+                        let mut row = BTreeMap::new();
+                        row.insert("time".into(), "ipsec".into());
+                        row.insert("topics".into(), "ipsec,info".into());
+                        row.insert("message".into(), msg);
+                        rows.push(row);
                     }
-                    if let Ok(raw) = std::fs::read_to_string("/run/openros-syslog.log") {
-                        let tail: Vec<&str> = raw.lines().rev().take(30).collect();
-                        for line in tail.into_iter().rev() {
-                            let msg = line.trim();
-                            if !msg.is_empty()
-                                && (msg.contains("pppd")
-                                    || msg.contains("xl2tpd")
-                                    || msg.contains("pptpd")
-                                    || msg.contains("pptpctrl")
-                                    || msg.contains("pppoe")
-                                    || msg.contains("openvpn"))
-                            {
-                                let topic = if msg.contains("xl2tpd") {
-                                    "l2tp,info"
-                                } else if msg.contains("pptp") {
-                                    "pptp,info"
-                                } else {
-                                    "ppp,info"
-                                };
-                                lines.push(format!(" vpn      {:<20} {}", topic, msg));
-                                let mut row = BTreeMap::new();
-                                row.insert("time".into(), "vpn".into());
-                                row.insert("topics".into(), topic.into());
-                                row.insert("message".into(), msg.to_string());
-                                rows.push(row);
-                            }
-                        }
+                    let (_, slines) = Self::read_log_tail("/run/openros-syslog.log", 32 * 1024, 60);
+                    for (_, msg) in slines {
+                        let topic = if msg.contains("pppoe") {
+                            "pppoe,info"
+                        } else if msg.contains("xl2tpd") {
+                            "l2tp,info"
+                        } else if msg.contains("pptp") {
+                            "pptp,info"
+                        } else if msg.contains("pppd") || msg.contains("openvpn") {
+                            "ppp,info"
+                        } else if msg.contains("dhcp") || msg.contains("udhcpc") {
+                            "dhcp,info"
+                        } else if msg.contains("bird") || msg.contains("bgp") {
+                            "bgp,info"
+                        } else if msg.contains("charon") || msg.contains("ipsec") {
+                            "ipsec,info"
+                        } else {
+                            "system,info"
+                        };
+                        lines.push(format!(" syslog   {:<20} {}", topic, msg));
+                        let mut row = BTreeMap::new();
+                        row.insert("time".into(), "syslog".into());
+                        row.insert("topics".into(), topic.into());
+                        row.insert("message".into(), msg);
+                        rows.push(row);
                     }
                     if let Ok(out) = std::process::Command::new("dmesg").output() {
                         let raw = String::from_utf8_lossy(&out.stdout);
