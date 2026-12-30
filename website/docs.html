@@ -585,6 +585,18 @@
           <code>/interface macsec</code> (+ MKA Profiles), <code>/interface bonding</code>,
           dan <code>/interface vrrp</code> secara penuh melalui WinBox 4, WebFig, maupun CLI.
         </p>
+
+        <h3>Neighbor Discovery Settings (CDP / LLDP / MNDP)</h3>
+        <p>
+          Pengaturan penemuan perangkat tetangga dapat dikonfigurasi melalui <strong>WinBox 4 → IP → Neighbors → Discovery Settings</strong>
+          atau CLI, lengkap dengan built-in interface list <code>all</code> dan <code>none</code>, interval discovery, pilihan protokol
+          (<code>cdp</code>, <code>lldp</code>, <code>mndp</code>), mode (<code>tx-and-rx</code>, <code>tx-only</code>, <code>rx-only</code>), serta opsi LLDP &amp; Dying Gasp.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/ip neighbor discovery-settings set discover-interface-list=all discover-interval=1m protocol=cdp,lldp,mndp mode=tx-and-rx
+/ip neighbor print</code></pre>
+        </div>
         <h3>Dukungan Hardware NIC SFP / 10G–100G &amp; Anti-Stuck Boot (Linux 7.3 LTS)</h3>
         <p>
           Mulai <strong>v0.4.10</strong>, kernel OpenROS-Rust mengaktifkan <code>CONFIG_MODULES=y</code>: driver standar (<code>virtio_net</code>, <code>vmxnet3</code>, <code>e1000</code>, <code>e1000e</code>, <code>igb</code>, <code>igc</code>, <code>ixgbe</code>, <code>r8169</code>, <code>tg3</code>, <code>sky2</code>, USB Ethernet) tetap <strong>built-in</strong>, sementara driver Enterprise SFP/QSFP dikompilasi sebagai <strong>modul <code>.ko</code></strong> yang dimuat secara asinkron dengan batas waktu (<code>timeout 12s</code>) agar kartu PCI yang bermasalah tidak pernah menggantung proses boot:
@@ -635,15 +647,17 @@
           <pre><code>/ip dhcp-relay add name=relay1 interface=ether2 dhcp-server=10.10.0.2 local-address=192.168.50.1 add-relay-info=yes relay-info-remote-id=router-core-1</code></pre>
         </div>
 
-        <h3>DNS Resolver &amp; Static Entry</h3>
+        <h3>DNS Resolver, Static Entry &amp; Live Cache</h3>
         <p>
-          Pengaturan <code>/ip dns set servers=...</code> otomatis disinkronkan ke <code>/etc/resolv.conf</code>
-          agar resolver lokal, paket updater, dan container dapat melakukan resolusi domain.
+          Pengaturan <code>/ip dns set servers=...</code> otomatis mengarahkan <code>/etc/resolv.conf</code> melalui
+          resolver caching lokal (<code>127.0.0.1</code>) terlebih dahulu dengan upstream server sebagai fallback,
+          sehingga setiap lookup domain router maupun klien langsung tercatat secara live di <strong>IP → DNS → Cache</strong> (WinBox 4 &amp; WebFig).
         </p>
         <div class="code-wrap">
           <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
           <pre><code>/ip dns set servers=1.1.1.1,8.8.8.8 allow-remote-requests=yes
 /ip dns static add name=router.lan address=192.168.88.1
+/ip dns cache print
 /ip dns cache flush</code></pre>
         </div>
       </section>
@@ -680,6 +694,17 @@
 /ip firewall filter add chain=input connection-state=established,related action=accept
 /ip firewall filter add chain=input in-interface=ether1 protocol=icmp action=accept
 /ip firewall filter add chain=forward action=fasttrack-connection connection-state=established,related</code></pre>
+        </div>
+
+        <h3>Layer7 Protocols</h3>
+        <p>
+          Pencocokan pola regex <strong>IP → Firewall → Layer7 Protocols</strong> tersedia penuh di <strong>WinBox 4</strong>,
+          <strong>WebFig</strong>, REST API, dan CLI.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/ip firewall layer7-protocol add name=youtube regexp="^.+(youtube.com|googlevideo.com).*$"
+/ip firewall layer7-protocol print</code></pre>
         </div>
 
         <h3>Queues (Simple Queues &amp; Queue Tree)</h3>
@@ -806,6 +831,20 @@
 /ppp secret add name=cust01 password=rahasia service=pppoe profile=paket-50m
 /interface pppoe-server server add service-name=isp-fiber interface=ether2 default-profile=paket-50m one-session-per-host=yes</code></pre>
         </div>
+
+        <h3>IPsec (strongSwan IKEv2 — WinBox 4 &amp; WebFig)</h3>
+        <p>
+          OpenROS-Rust menyediakan dukungan <strong>IP → IPsec</strong> penuh berbasis <strong>strongSwan (<code>swanctl</code>)</strong>
+          pada seluruh <strong>12 tab WinBox 4</strong> (<em>Policies, Peers, Identities, Profiles, Proposals, Groups, Mode Configs, Active Peers, Installed SAs, Keys, Settings, Statistics</em>) dan <strong>10 tab WebFig</strong> (termasuk <em>Settings</em> singleton), dengan preset bawaan <code>default</code> yang otomatis tersinkronisasi antara WinBox, WebFig, REST, dan CLI.
+        </p>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>CLI</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>/ip ipsec profile add name=ike2-prof hash-algorithm=sha256 enc-algorithm=aes-256 dh-group=modp2048
+/ip ipsec proposal add name=ike2-prop auth-algorithms=sha256 enc-algorithms=aes-256-cbc pfs-group=modp2048
+/ip ipsec peer add name=site-b address=203.0.113.10/32 profile=ike2-prof exchange-mode=ike2
+/ip ipsec identity add peer=site-b auth-method=pre-shared-key secret="rahasia-ipsec"
+/ip ipsec policy add peer=site-b tunnel=yes src-address=192.168.88.0/24 dst-address=192.168.99.0/24 proposal=ike2-prop</code></pre>
+        </div>
       </section>
 
       <!-- 8b. CAPsMAN -->
@@ -844,6 +883,13 @@
           <strong>IP → Traffic Flow</strong> atau WebFig <strong>IP → Traffic Flow</strong>.
         </p>
 
+        <h3>Log Cepat O(1), Sinkronisasi Timezone &amp; NTP</h3>
+        <p>
+          Menu <strong>Log</strong> di WinBox 4, WebFig, dan CLI (<code>/log print</code>) menggunakan pembacaan tail cepat O(1)
+          dengan deduplikasi serta timestamp yang otomatis mengikuti timezone router (<code>/system clock set time-zone-name=Asia/Jakarta</code>).
+          Aturan logging dikelola lewat <strong>System → Logging → Rules</strong>, dan klien NTP menyinkronkan waktu secara halus (threshold step <code>150ms</code>).
+        </p>
+
         <h3>Tools Diagnostik</h3>
         <ul>
           <li><code>/ping 1.1.1.1 count=4</code> dan <code>/tool traceroute 8.8.8.8</code></li>
@@ -870,11 +916,15 @@
           Atau melalui WinBox 4: <strong>System → Packages → Check For Updates → Download&amp;Install</strong>.
         </p>
 
-        <h3>Upgrade Offline &amp; Downgrade</h3>
+        <h3>Upgrade Offline (SCP/SFTP) &amp; Downgrade</h3>
         <ul>
-          <li><strong>Offline</strong>: Upload file <code>openros-rust-&lt;versi&gt;-x86_64.orospkg</code> ke menu <strong>Files</strong> (lewat WinBox 4, WebFig, atau <code>scp</code>), lalu klik <strong>Apply Changes</strong> atau jalankan <code>/system reboot</code>.</li>
+          <li><strong>Offline</strong>: Upload file <code>openros-rust-&lt;versi&gt;-x86_64.orospkg</code> ke menu <strong>Files</strong> (lewat WinBox 4, WebFig, atau <code>scp</code>/<code>sftp</code>), lalu jalankan <code>/system package upgrade</code> dan <code>/system reboot</code>.</li>
           <li><strong>Rollback / Downgrade</strong>: Jalankan <code>/system package downgrade</code> (atau tombol <strong>Downgrade</strong> di WinBox) untuk kembali ke versi sebelumnya.</li>
         </ul>
+        <div class="code-wrap">
+          <div class="code-hdr"><span>SCP dari Host</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
+          <pre><code>scp openros-rust-0.5.19-x86_64.orospkg admin@&lt;IP-ROUTER&gt;:/files/</code></pre>
+        </div>
       </section>
 
       <!-- 11. Extra Packages -->

@@ -84,6 +84,13 @@ Mulai **v0.4.10**, kernel Linux 7.3 LTS mengaktifkan `CONFIG_MODULES=y`: driver 
 ### Tunnel, MACVLAN & MACsec (WinBox 4 & CLI)
 Mendukung penuh pembuatan & pengelolaan **GRE Tunnel**, **IP Tunnel (IPIP)**, **EoIP**, **VXLAN**, **MACVLAN**, serta **MACsec** (+ **MKA Profiles**) langsung dari WinBox 4, WebFig, maupun CLI.
 
+### Neighbor Discovery Settings (CDP / LLDP / MNDP)
+Kelola protokol penemuan perangkat tetangga lewat **WinBox 4 → IP → Neighbors → Discovery Settings** atau CLI, lengkap dengan built-in interface list `all` dan `none`:
+```text
+/ip neighbor discovery-settings set discover-interface-list=all discover-interval=1m protocol=cdp,lldp,mndp mode=tx-and-rx
+/ip neighbor print
+```
+
 ---
 
 ## 4. DHCP Server, DHCP Relay, Hotspot & DNS
@@ -100,9 +107,13 @@ Mendukung penuh pembuatan & pengelolaan **GRE Tunnel**, **IP Tunnel (IPIP)**, **
 # DHCP Relay (RFC 2131 / RFC 3046 Option 82)
 /ip dhcp-relay add name=relay1 interface=ether2 dhcp-server=10.10.0.2 local-address=192.168.50.1 add-relay-info=yes relay-info-remote-id=router-core-1
 
-# DNS Resolver & Static Entry (otomatis sinkron ke /etc/resolv.conf)
+# DNS Resolver, Static Entry & Live Cache
+# /etc/resolv.conf otomatis mengarah ke resolver lokal (127.0.0.1) terlebih dahulu dengan fallback upstream,
+# sehingga setiap lookup router langsung tercatat live di IP -> DNS -> Cache (WinBox 4 & WebFig)
 /ip dns set servers=1.1.1.1,8.8.8.8 allow-remote-requests=yes
 /ip dns static add name=router.lan address=192.168.88.1
+/ip dns cache print
+/ip dns cache flush
 ```
 
 ### Hotspot (Captive Portal)
@@ -126,6 +137,11 @@ Mendukung penuh pembuatan & pengelolaan **GRE Tunnel**, **IP Tunnel (IPIP)**, **
 /queue tree add name=wan-down parent=global packet-mark=down-pkt queue=default-small max-limit=100M
 ```
 - **RAM-aware Conntrack**: OpenROS-Rust otomatis menyetel `nf_conntrack_max` sesuai kapasitas RAM router dan dapat disesuaikan secara live lewat **IP → Firewall → Connections → Tracking** (WinBox 4 & WebFig).
+- **Layer7 Protocols**: Mendukung CRUD penuh `/ip firewall layer7-protocol` di **WinBox 4** (`IP → Firewall → Layer7 Protocols`), **WebFig**, REST API, dan CLI:
+  ```text
+  /ip firewall layer7-protocol add name=youtube regexp="^.+(youtube.com|googlevideo.com).*$"
+  /ip firewall layer7-protocol print
+  ```
 
 ---
 
@@ -177,6 +193,16 @@ Seluruh menu ini juga dapat dikelola dari **WinBox 4** (`Routing → BGP`, `Rout
 ```
 Pantau sesi live, statistik `accel-cmd show stat`, preview `/etc/accel-ppp.conf`, serta tombol **Kick** melalui **WebFig → PPP → Accel-PPP (BRAS)** atau **WinBox 4 → PPP → Active**.
 
+### IPsec (strongSwan IKEv2 — WinBox 4 & WebFig)
+OpenROS-Rust mengintegrasikan **strongSwan (`swanctl`)** secara penuh di seluruh **12 tab WinBox 4** (`IP → IPsec`: *Policies, Peers, Identities, Profiles, Proposals, Groups, Mode Configs, Active Peers, Installed SAs, Keys, Settings, Statistics*) dan **10 tab WebFig** (*Settings* singleton tersinkronisasi), lengkap dengan preset bawaan `default` yang konsisten di WinBox, WebFig, REST, dan CLI:
+```text
+/ip ipsec profile add name=ike2-prof hash-algorithm=sha256 enc-algorithm=aes-256 dh-group=modp2048
+/ip ipsec proposal add name=ike2-prop auth-algorithms=sha256 enc-algorithms=aes-256-cbc pfs-group=modp2048
+/ip ipsec peer add name=site-b address=203.0.113.10/32 profile=ike2-prof exchange-mode=ike2
+/ip ipsec identity add peer=site-b auth-method=pre-shared-key secret="rahasia-ipsec"
+/ip ipsec policy add peer=site-b tunnel=yes src-address=192.168.88.0/24 dst-address=192.168.99.0/24 proposal=ike2-prop
+```
+
 ### CAPsMAN Wireless Controller (UDP 5246/5247)
 Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk menjalankan listener CAPWAP UDP `5246`/`5247` serta mengelola seluruh profil **CAP Interface**, **Provisioning**, **Configurations**, **Channels**, **Datapaths**, **Security Cfg.**, **Access List**, **Rates**, **Remote CAP**, **Radio**, dan **Registration Table**.
 
@@ -191,16 +217,23 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 ```
 
 - **Traffic Flow (NetFlow v5 / v9 / IPFIX)**: atur melalui WinBox **IP → Traffic Flow** atau WebFig **IP → Traffic Flow**.
+- **Log Cepat O(1), Sinkronisasi Timezone & NTP**: pembacaan log di WinBox 4, WebFig, dan `/log print` menggunakan tailing cepat O(1) dengan deduplikasi serta timestamp yang otomatis mengikuti timezone router (`/system clock set time-zone-name=Asia/Jakarta`). Aturan filter log dikelola via **System → Logging → Rules** (`all`, `info`, `warning`, `error`, `critical`, dll.), sementara klien NTP menyinkronkan waktu secara halus (threshold step `150ms`).
 - **Diagnostik**: `/ping`, `/tool traceroute`, `/tool torch`, Speed Test, Netwatch, Traffic Monitor, Packet Sniffer, Email SMTP, dan PPPoE AC Scan.
 
 ---
 
 ## 9. Upgrade Sistem & Paket Ekstra Modular (`.orospkg`)
 
-### Upgrade Online & Rollback
+### Upgrade Online, Offline (SCP/SFTP) & Rollback
 ```text
+# Upgrade online via GitHub Releases
 /system package update check-for-updates
 /system package update install
+
+# Upgrade offline: upload .orospkg via SCP/SFTP ke /files/ (atau WinBox/WebFig Files)
+# scp openros-rust-0.5.19-x86_64.orospkg admin@<IP-ROUTER>:/files/
+/system package upgrade
+/system reboot
 
 # Rollback ke versi sebelumnya
 /system package downgrade
