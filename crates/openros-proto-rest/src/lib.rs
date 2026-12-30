@@ -589,6 +589,26 @@ fn authorize_rest_request<B: SystemBackend>(
                         &json!({"error": 403, "message": "not enough permissions"}),
                     ));
                 }
+                // [V-03] Mutating /user or /user/group requires `policy` (not just `write`)
+                let rest_sub = req
+                    .path
+                    .split('?')
+                    .next()
+                    .unwrap_or(&req.path)
+                    .trim_start_matches("/rest/");
+                if is_write
+                    && (rest_sub == "user"
+                        || rest_sub.starts_with("user/")
+                        || rest_sub == "generic/user"
+                        || rest_sub.starts_with("generic/user/"))
+                    && !guard.has_policy(&canonical, Policy::Policy)
+                {
+                    return Err(HttpResponse::json(
+                        403,
+                        "Forbidden",
+                        &json!({"error": 403, "message": "not enough permissions (requires policy)"}),
+                    ));
+                }
                 canonical
             }
             Err(_) => {
@@ -1847,7 +1867,10 @@ pub fn handle_http_request<B: SystemBackend>(
         };
         let res = {
             let mut guard = engine.lock().expect("engine mutex poisoned");
-            guard.execute(cmd_line, &actor)
+            // [P-07] Use an isolated stateless context for /rest/exec so menu navigation
+            // never leaks across WebFig actions or between different users.
+            let mut stateless_ctx = Vec::new();
+            guard.execute_in_context(&mut stateless_ctx, cmd_line, &actor)
         };
         return match res {
             Ok(out) => HttpResponse::json(200, "OK", &json!({"text": out.text, "rows": out.rows})),

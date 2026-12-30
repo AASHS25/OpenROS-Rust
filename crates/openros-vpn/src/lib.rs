@@ -212,6 +212,14 @@ pub fn validate_wireguard_peers(peers: &[WireGuardPeer]) -> Result<(), String> {
 // ---- IPsec (strongSwan / swanctl.conf) ----
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsecChild {
+    pub name: String,
+    pub local_ts: String,
+    pub remote_ts: String,
+    pub esp_proposal: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpsecPeer {
     pub name: String,
     pub remote_address: String,
@@ -222,6 +230,8 @@ pub struct IpsecPeer {
     pub local_ts: String,
     pub remote_ts: String,
     #[serde(default)]
+    pub children: Vec<IpsecChild>,
+    #[serde(default)]
     pub disabled: bool,
 }
 
@@ -229,19 +239,26 @@ const WEAK_ALGOS: &[&str] = &[
     "md5", "sha1", "des", "3des", "modp768", "modp1024", "modp1536",
 ];
 
+fn validate_proposal(prop: &str) -> Result<(), String> {
+    let lower = prop.to_ascii_lowercase();
+    for weak in WEAK_ALGOS {
+        if lower.split(['-', ',']).any(|tok| tok == *weak) {
+            return Err(format!(
+                "refused weak IPsec algorithm '{weak}' in proposal '{prop}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate IPsec peer proposals (refusing weak algorithms like MD5, SHA-1, DES, DH < 2048).
 pub fn validate_ipsec_peer(peer: &IpsecPeer) -> Result<(), String> {
     IpAddr::from_str(&peer.remote_address)
         .map_err(|_| format!("invalid IPsec remote-address '{}'", peer.remote_address))?;
-    for prop in [&peer.ike_proposal, &peer.esp_proposal] {
-        let lower = prop.to_ascii_lowercase();
-        for weak in WEAK_ALGOS {
-            if lower.split(['-', ',']).any(|tok| tok == *weak) {
-                return Err(format!(
-                    "refused weak IPsec algorithm '{weak}' in proposal '{prop}'"
-                ));
-            }
-        }
+    validate_proposal(&peer.ike_proposal)?;
+    validate_proposal(&peer.esp_proposal)?;
+    for child in &peer.children {
+        validate_proposal(&child.esp_proposal)?;
     }
     if peer.psk.len() < 12 {
         return Err("IPsec pre-shared key must be at least 12 characters".into());
@@ -264,12 +281,24 @@ pub fn render_swanctl_config(peers: &[IpsecPeer]) -> Result<String, String> {
         out.push_str("    local { auth = psk }\n");
         out.push_str("    remote { auth = psk }\n");
         out.push_str("    children {\n");
-        out.push_str(&format!("      {} {{\n", p.name));
-        out.push_str(&format!("        local_ts = {}\n", p.local_ts));
-        out.push_str(&format!("        remote_ts = {}\n", p.remote_ts));
-        out.push_str(&format!("        esp_proposals = {}\n", p.esp_proposal));
-        out.push_str("        start_action = start\n");
-        out.push_str("      }\n    }\n  }\n");
+        if p.children.is_empty() {
+            out.push_str(&format!("      {} {{\n", p.name));
+            out.push_str(&format!("        local_ts = {}\n", p.local_ts));
+            out.push_str(&format!("        remote_ts = {}\n", p.remote_ts));
+            out.push_str(&format!("        esp_proposals = {}\n", p.esp_proposal));
+            out.push_str("        start_action = start\n");
+            out.push_str("      }\n");
+        } else {
+            for ch in &p.children {
+                out.push_str(&format!("      {} {{\n", ch.name));
+                out.push_str(&format!("        local_ts = {}\n", ch.local_ts));
+                out.push_str(&format!("        remote_ts = {}\n", ch.remote_ts));
+                out.push_str(&format!("        esp_proposals = {}\n", ch.esp_proposal));
+                out.push_str("        start_action = start\n");
+                out.push_str("      }\n");
+            }
+        }
+        out.push_str("    }\n  }\n");
     }
     out.push_str("}\nsecrets {\n");
     for p in peers.iter().filter(|p| !p.disabled) {
@@ -421,6 +450,7 @@ mod tests {
             psk: "very-strong-secret-key".into(),
             local_ts: "192.168.88.0/24".into(),
             remote_ts: "192.168.99.0/24".into(),
+            children: Vec::new(),
             disabled: false,
         };
         assert!(render_swanctl_config(&[weak]).is_err());
@@ -434,6 +464,7 @@ mod tests {
             psk: "very-strong-secret-key".into(),
             local_ts: "192.168.88.0/24".into(),
             remote_ts: "192.168.99.0/24".into(),
+            children: Vec::new(),
             disabled: false,
         };
         let conf = render_swanctl_config(&[strong]).unwrap();

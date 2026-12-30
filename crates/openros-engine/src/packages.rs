@@ -11,8 +11,34 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use sha2::{Digest, Sha256};
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
 
 pub const GITHUB_REPO: &str = "dionipe/OpenROS-Rust";
 pub const UPDATE_TABLE: &str = "system/package/update";
@@ -878,23 +904,19 @@ pub fn download_update(
                     None
                 }
             }) {
-                let sha_cmd = Command::new("sha256sum").arg(&part_path).output();
-                if let Ok(h_out) = sha_cmd
-                    && h_out.status.success()
-                {
-                    let actual = String::from_utf8_lossy(&h_out.stdout)
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if !actual.is_empty() && actual != expected {
-                        let _ = fs::remove_file(&part_path);
-                        state.status = "ERROR: SHA256 checksum mismatch".into();
-                        state.state = 1;
-                        return Err(format!(
-                            "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
-                        ));
-                    }
+                let actual = sha256_file_hex(&part_path).map_err(|e| {
+                    let _ = fs::remove_file(&part_path);
+                    state.status = "ERROR: SHA256 verification failed".into();
+                    state.state = 1;
+                    format!("SHA256 verification failed for {asset_name}: {e}")
+                })?;
+                if actual != expected {
+                    let _ = fs::remove_file(&part_path);
+                    state.status = "ERROR: SHA256 checksum mismatch".into();
+                    state.state = 1;
+                    return Err(format!(
+                        "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
+                    ));
                 }
             }
         }
@@ -1014,21 +1036,15 @@ pub fn download_extra_package(
                     None
                 }
             }) {
-                let sha_cmd = Command::new("sha256sum").arg(&part_path).output();
-                if let Ok(h_out) = sha_cmd
-                    && h_out.status.success()
-                {
-                    let actual = String::from_utf8_lossy(&h_out.stdout)
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if !actual.is_empty() && actual != expected {
-                        let _ = fs::remove_file(&part_path);
-                        return Err(format!(
-                            "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
-                        ));
-                    }
+                let actual = sha256_file_hex(&part_path).map_err(|e| {
+                    let _ = fs::remove_file(&part_path);
+                    format!("SHA256 verification failed for {asset_name}: {e}")
+                })?;
+                if actual != expected {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(format!(
+                        "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
+                    ));
                 }
             }
         }

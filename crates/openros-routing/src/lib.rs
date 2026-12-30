@@ -765,7 +765,10 @@ pub fn routing_config_from_tables(
                 redistribute_connected: is_yes(r, "redistribute-connected")
                     || r.get("output-redistribute")
                         .is_some_and(|v| v.contains("connected")),
-                disabled: is_yes(r, "disabled"),
+                // [S-01] Propagate disabled/deleted BGP instance state to its connections
+                disabled: is_yes(r, "disabled")
+                    || inst.is_some_and(|i| is_yes(i, "disabled"))
+                    || (!inst_name.is_empty() && inst.is_none()),
             });
         }
     }
@@ -833,7 +836,12 @@ pub fn routing_config_from_tables(
                     .and_then(|i| i.get("router-id").cloned())
                     .or_else(|| r.get("router-id").cloned())
                     .unwrap_or_default(),
-                disabled: is_yes(r, "disabled"),
+                // [S-01] Propagate disabled/deleted OSPF instance state to its areas
+                disabled: is_yes(r, "disabled")
+                    || match inst {
+                        Some(i) => is_yes(i, "disabled"),
+                        None => !inst_name.is_empty() || ospf_insts.is_empty(),
+                    },
             });
         }
     }

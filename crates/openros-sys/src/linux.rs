@@ -2035,11 +2035,25 @@ pub mod native {
 
         fn list_arp(&self) -> Vec<ArpRecord> {
             let mut entries = self.kernel_arp().unwrap_or_default();
+            let shadow_arps = self.shadow.list_arp();
+            // [U-02] Preserve stable shadow ID & comment on kernel-present static ARP entries
+            for e in &mut entries {
+                if let Some(s) = shadow_arps
+                    .iter()
+                    .find(|s| s.interface == e.interface && s.address == e.address)
+                {
+                    e.id = s.id.clone();
+                    if !s.comment.is_empty() {
+                        e.comment = s.comment.clone();
+                    }
+                    e.dynamic = false;
+                }
+            }
             let seen: BTreeSet<(String, String)> = entries
                 .iter()
                 .map(|e| (e.interface.clone(), e.address.clone()))
                 .collect();
-            for s in self.shadow.list_arp() {
+            for s in shadow_arps {
                 if !seen.contains(&(s.interface.clone(), s.address.clone())) {
                     entries.push(s);
                 }
@@ -2087,47 +2101,93 @@ pub mod native {
             }
             self.shadow.add_arp(address, mac_address, iface, comment)
         }
-        fn remove_arp(&mut self, id_or_index: &str) -> Result<(), String> {
-            let entries = self.list_arp();
-            if let Ok(idx) = MockBackend::resolve_index_or_name_pub(
+        fn set_arp_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String> {
+            let entries = self.shadow.list_arp();
+            let idx = MockBackend::resolve_index_or_name_pub(
                 &entries,
                 id_or_index,
                 |a| &a.id,
                 |a| &a.address,
+            )?;
+            let rec = &entries[idx];
+            if let (Ok(ifidx), Ok(ip)) = (
+                self.find_ifindex(&rec.interface),
+                Ipv4Addr::from_str(&rec.address),
             ) {
-                let rec = &entries[idx];
-                if let (Ok(ifidx), Ok(ip)) = (
-                    self.find_ifindex(&rec.interface),
-                    Ipv4Addr::from_str(&rec.address),
-                ) {
+                if disabled {
+                    let _ = std::process::Command::new("ip")
+                        .args(["neigh", "del", &rec.address, "dev", &rec.interface])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                } else if let Some(mac_bytes) = parse_mac_bytes(&rec.mac_address) {
                     let handle = self.handle.clone();
                     let _ = self.run_nl(async move {
-                        let mut neighs = handle
+                        handle
                             .neighbours()
-                            .get()
-                            .set_family(IpVersion::V4)
-                            .execute();
-                        while let Ok(Some(msg)) = neighs.try_next().await {
-                            if msg.header.ifindex != ifidx {
-                                continue;
-                            }
-                            let matched = msg.attributes.iter().any(|a| {
-                                matches!(
-                                    a,
-                                    NeighbourAttribute::Destination(
-                                        netlink_packet_route::neighbour::NeighbourAddress::Inet(d)
-                                    ) if *d == ip
-                                )
-                            });
-                            if matched {
-                                let _ = handle.neighbours().del(msg).execute().await;
-                                break;
-                            }
-                        }
+                            .add(ifidx, IpAddr::V4(ip))
+                            .link_local_address(&mac_bytes)
+                            .state(NeighbourState::Permanent)
+                            .replace()
+                            .execute()
+                            .await
+                            .map_err(|e| format!("netlink arp enable failed: {e}"))
                     });
                 }
             }
-            let _ = self.shadow.remove_arp(id_or_index);
+            self.shadow.set_arp_disabled(&rec.id, disabled)
+        }
+        fn remove_arp(&mut self, id_or_index: &str) -> Result<(), String> {
+            // [U-02] Resolve target once from the displayed list and delete the exact
+            // matching (interface, address) from both kernel and shadow store.
+            let entries = self.list_arp();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &entries,
+                id_or_index,
+                |a| &a.id,
+                |a| &a.address,
+            )?;
+            let rec = entries[idx].clone();
+            if let (Ok(ifidx), Ok(ip)) = (
+                self.find_ifindex(&rec.interface),
+                Ipv4Addr::from_str(&rec.address),
+            ) {
+                let handle = self.handle.clone();
+                let _ = self.run_nl(async move {
+                    let mut neighs = handle
+                        .neighbours()
+                        .get()
+                        .set_family(IpVersion::V4)
+                        .execute();
+                    while let Ok(Some(msg)) = neighs.try_next().await {
+                        if msg.header.ifindex != ifidx {
+                            continue;
+                        }
+                        let matched = msg.attributes.iter().any(|a| {
+                            matches!(
+                                a,
+                                NeighbourAttribute::Destination(
+                                    netlink_packet_route::neighbour::NeighbourAddress::Inet(d)
+                                ) if *d == ip
+                            )
+                        });
+                        if matched {
+                            let _ = handle.neighbours().del(msg).execute().await;
+                            break;
+                        }
+                    }
+                });
+            }
+            let matching_shadow_ids: Vec<String> = self
+                .shadow
+                .list_arp()
+                .into_iter()
+                .filter(|s| s.interface == rec.interface && s.address == rec.address)
+                .map(|s| s.id)
+                .collect();
+            for sid in matching_shadow_ids {
+                let _ = self.shadow.remove_arp(&sid);
+            }
             Ok(())
         }
 
@@ -2326,6 +2386,22 @@ pub mod native {
             use_peer_dns: bool,
             comment: String,
         ) -> Result<String, String> {
+            self.add_dhcp_client_with_disabled(
+                interface,
+                add_default_route,
+                use_peer_dns,
+                false,
+                comment,
+            )
+        }
+        fn add_dhcp_client_with_disabled(
+            &mut self,
+            interface: String,
+            add_default_route: bool,
+            use_peer_dns: bool,
+            disabled: bool,
+            comment: String,
+        ) -> Result<String, String> {
             let iface = self.resolve_interface_name(&interface)?;
             let _ = self.find_ifindex(&iface)?;
             let mut snap = self.shadow.snapshot();
@@ -2346,7 +2422,11 @@ pub mod native {
                 use_peer_dns,
                 comment,
             )?;
-            let _ = start_udhcpc(&iface, add_default_route, use_peer_dns);
+            if disabled {
+                let _ = self.shadow.set_dhcp_client_disabled(&id, true);
+            } else {
+                let _ = start_udhcpc(&iface, add_default_route, use_peer_dns);
+            }
             Ok(id)
         }
         fn set_dhcp_client(
@@ -2605,6 +2685,17 @@ pub mod native {
         fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String> {
             self.shadow.remove_dns_static(id_or_index)
         }
+        fn set_dns_static(
+            &mut self,
+            id_or_index: &str,
+            name: Option<String>,
+            address: Option<String>,
+            disabled: Option<bool>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            self.shadow
+                .set_dns_static(id_or_index, name, address, disabled, comment)
+        }
 
         fn list_generic(&self, table: &str) -> Vec<BTreeMap<String, String>> {
             self.shadow.list_generic(table)
@@ -2803,6 +2894,50 @@ pub mod native {
                 }
                 for br in &restored_bridges {
                     self.reconcile_bridge_vlans(br);
+                }
+                // [C-15] Re-apply disabled (admin-down) state for all disabled interfaces
+                // after bridges, VLANs, addresses, and tier-3 virtual interfaces are created.
+                let snap_after = self.shadow.snapshot();
+                let mut disabled_ifaces: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                for iface in &snap_after.interfaces {
+                    if iface.disabled {
+                        disabled_ifaces.insert(iface.name.clone());
+                    }
+                }
+                for br in &snap_after.bridges {
+                    if br.disabled {
+                        disabled_ifaces.insert(br.name.clone());
+                    }
+                }
+                for vl in &snap_after.vlans {
+                    if vl.disabled {
+                        disabled_ifaces.insert(vl.name.clone());
+                    }
+                }
+                for tbl in [
+                    "interface/wireguard",
+                    "interface/vxlan",
+                    "interface/bonding",
+                    "interface/macvlan",
+                    "interface/veth",
+                    "interface/vrrp",
+                    "interface/gre",
+                    "interface/ipip",
+                    "interface/6to4",
+                ] {
+                    if let Some(rows) = snap_after.generic_tables.get(tbl) {
+                        for r in rows {
+                            if r.get("disabled").map(String::as_str) == Some("yes")
+                                && let Some(name) = r.get("name").filter(|n| !n.is_empty())
+                            {
+                                disabled_ifaces.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                for name in disabled_ifaces {
+                    let _ = self.set_interface_disabled(&name, true);
                 }
             }
             res

@@ -129,7 +129,16 @@ pub async fn serve_listener<B: SystemBackend + 'static>(
     let local = listener.local_addr()?;
     eprintln!("openros-winbox ({VERSION_BANNER}) listening on {local}");
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        let allowed = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            let svcs = g.backend().list_generic("ip/service");
+            openros_engine::service_allows_peer(&svcs, "winbox", peer.ip())
+        };
+        if !allowed {
+            drop(stream);
+            continue;
+        }
         let engine = Arc::clone(&engine);
         let auth = Arc::clone(&auth);
         let creds = Arc::clone(&creds);
@@ -569,7 +578,10 @@ async fn handle_client<B: SystemBackend>(
                 if has_active_term {
                     replies.extend(drain_terminal_streams(&mut session, &engine));
                 }
-                for reply in replies {
+                for reply in replies
+                    .into_iter()
+                    .flat_map(split_oversized_list_reply)
+                {
                     let wire_plain = reply.encode();
                     let mut iv = [0u8; 16];
                     fill_random(&mut iv);
@@ -667,6 +679,73 @@ pub(crate) fn stable_obj_id(raw: &str) -> u32 {
     if n == 0 { 1 } else { n }
 }
 
+/// [B-02] Split any oversized `STD_OBJECTS` list reply (> 44 KB) into sequential WinBox chunks
+/// on the same `SYS_REQID`, keeping `STD_FINISHED` and `STD_FRESH` only on the final chunk.
+fn split_oversized_list_reply(reply: M2Message) -> Vec<M2Message> {
+    let objs_key = STD_OBJECTS & 0x00FF_FFFF;
+    let fin_key = STD_FINISHED & 0x00FF_FFFF;
+    let fresh_key = STD_FRESH & 0x00FF_FFFF;
+
+    let Some(obj_pos) = reply
+        .fields
+        .iter()
+        .position(|(k, v)| *k == objs_key && matches!(v, crate::m2::M2Value::MsgArray(_)))
+    else {
+        return vec![reply];
+    };
+
+    if reply.encode().len() <= 44_000 {
+        return vec![reply];
+    }
+
+    let mut base_fields = Vec::with_capacity(reply.fields.len());
+    let mut tail_fields = Vec::new();
+    let mut all_objs: Vec<M2Message> = Vec::new();
+    for (idx, (k, v)) in reply.fields.into_iter().enumerate() {
+        if idx == obj_pos {
+            if let crate::m2::M2Value::MsgArray(arr) = v {
+                all_objs = arr;
+            }
+        } else if k == fin_key || k == fresh_key {
+            tail_fields.push((k, v));
+        } else {
+            base_fields.push((k, v));
+        }
+    }
+
+    let mut chunks: Vec<Vec<M2Message>> = Vec::new();
+    let mut batch = Vec::new();
+    let mut body_bytes = 0usize;
+    for o in all_objs {
+        let sz = o.encode().len() + 6;
+        if body_bytes + sz > 44_000 && !batch.is_empty() {
+            chunks.push(std::mem::take(&mut batch));
+            body_bytes = 0;
+        }
+        body_bytes += sz;
+        batch.push(o);
+    }
+    if !batch.is_empty() || chunks.is_empty() {
+        chunks.push(batch);
+    }
+
+    let last_idx = chunks.len() - 1;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let mut m = M2Message {
+                fields: base_fields.clone(),
+            };
+            m.add_msg_array(STD_OBJECTS, chunk);
+            if i == last_idx {
+                m.fields.extend(tail_fields.clone());
+            }
+            m
+        })
+        .collect()
+}
+
 pub(crate) fn list_reply_chunked(msg: &M2Message, mut objs: Vec<M2Message>) -> Vec<M2Message> {
     let wanted_ids = msg.get_target_ids();
     if !wanted_ids.is_empty() && !wanted_ids.iter().all(|&id| id == 0 || id == u32::MAX) {
@@ -676,13 +755,13 @@ pub(crate) fn list_reply_chunked(msg: &M2Message, mut objs: Vec<M2Message>) -> V
         });
     }
     let total_count = objs.len() as u32;
-    let limit = msg
-        .get_u32(0x00FE_0018) // STD_LIMIT
-        .filter(|&n| n > 0)
-        .unwrap_or(1000)
-        .min(1000) as usize;
-    let was_truncated = objs.len() > limit;
-    let mut limited: Vec<M2Message> = objs.into_iter().take(limit).collect();
+    let start = msg.get_u32(0x00FE_0003).unwrap_or(0) as usize;
+    let explicit_limit = msg.get_u32(0x00FE_0018).filter(|&n| n > 0).map(|n| n as usize);
+    let remaining: Vec<M2Message> = objs.into_iter().skip(start).collect();
+    let (mut limited, was_truncated) = match explicit_limit {
+        Some(lim) if remaining.len() > lim => (remaining.into_iter().take(lim).collect(), true),
+        _ => (remaining, false),
+    };
     if was_truncated && let Some(last) = limited.last_mut() {
         for (k, v) in &mut last.fields {
             if *k == (crate::m2::STD_NEXT & 0x00FF_FFFF) {
@@ -694,7 +773,7 @@ pub(crate) fn list_reply_chunked(msg: &M2Message, mut objs: Vec<M2Message>) -> V
 
     if limited.is_empty() {
         let mut rep = base_reply(msg);
-        rep.add_u32(STD_COUNT, 0);
+        rep.add_u32(STD_COUNT, total_count);
         rep.add_msg_array(STD_OBJECTS, Vec::new());
         if want_fresh {
             rep.add_msg(STD_FRESH, M2Message::new());
@@ -703,6 +782,7 @@ pub(crate) fn list_reply_chunked(msg: &M2Message, mut objs: Vec<M2Message>) -> V
         return vec![rep];
     }
 
+    let next_cursor = (start + limited.len()) as u32;
     let mut chunks: Vec<Vec<M2Message>> = Vec::new();
     let mut batch = Vec::new();
     let mut body_bytes = 0usize;
@@ -728,10 +808,14 @@ pub(crate) fn list_reply_chunked(msg: &M2Message, mut objs: Vec<M2Message>) -> V
             rep.add_u32(STD_COUNT, total_count);
             rep.add_msg_array(STD_OBJECTS, chunk);
             if i == last_idx {
-                if want_fresh {
-                    rep.add_msg(STD_FRESH, M2Message::new());
+                if was_truncated {
+                    rep.add_u32(0x00FE_0003, next_cursor);
+                } else {
+                    if want_fresh {
+                        rep.add_msg(STD_FRESH, M2Message::new());
+                    }
+                    rep.add_bool(STD_FINISHED, true);
                 }
-                rep.add_bool(STD_FINISHED, true);
             }
             rep
         })
@@ -747,27 +831,16 @@ pub(crate) fn list_reply(msg: &M2Message, mut objs: Vec<M2Message>) -> M2Message
         });
     }
     let total_count = objs.len() as u32;
-    let limit = msg
-        .get_u32(0x00FE_0018) // STD_LIMIT
-        .filter(|&n| n > 0)
-        .unwrap_or(512)
-        .min(512) as usize;
-    let mut bounded = Vec::with_capacity(objs.len().min(limit));
-    let mut body_bytes = 0usize;
-    let was_truncated = objs.len() > limit;
-    let mut byte_truncated = false;
-    for o in objs.into_iter().take(limit) {
-        let sz = o.encode().len() + 6;
-        if body_bytes + sz > 48_000 && !bounded.is_empty() {
-            byte_truncated = true;
-            break;
-        }
-        body_bytes += sz;
-        bounded.push(o);
-    }
+    let start = msg.get_u32(0x00FE_0003).unwrap_or(0) as usize;
+    let explicit_limit = msg.get_u32(0x00FE_0018).filter(|&n| n > 0).map(|n| n as usize);
+    let remaining: Vec<M2Message> = objs.into_iter().skip(start).collect();
+    let (mut selected, was_truncated) = match explicit_limit {
+        Some(lim) if remaining.len() > lim => (remaining.into_iter().take(lim).collect(), true),
+        _ => (remaining, false),
+    };
     // Never leave a dangling STD_NEXT on the final object of a truncated ordered list
-    if (was_truncated || byte_truncated)
-        && let Some(last) = bounded.last_mut()
+    if was_truncated
+        && let Some(last) = selected.last_mut()
     {
         for (k, v) in &mut last.fields {
             if *k == (crate::m2::STD_NEXT & 0x00FF_FFFF) {
@@ -775,13 +848,18 @@ pub(crate) fn list_reply(msg: &M2Message, mut objs: Vec<M2Message>) -> M2Message
             }
         }
     }
+    let next_cursor = (start + selected.len()) as u32;
     let mut rep = base_reply(msg);
     rep.add_u32(STD_COUNT, total_count);
-    rep.add_msg_array(STD_OBJECTS, bounded);
-    if msg.get_u32(STD_FLAGS).unwrap_or(0) & 0x2000_0000 != 0 {
-        rep.add_msg(STD_FRESH, M2Message::new());
+    rep.add_msg_array(STD_OBJECTS, selected);
+    if was_truncated {
+        rep.add_u32(0x00FE_0003, next_cursor);
+    } else {
+        if msg.get_u32(STD_FLAGS).unwrap_or(0) & 0x2000_0000 != 0 {
+            rep.add_msg(STD_FRESH, M2Message::new());
+        }
+        rep.add_bool(STD_FINISHED, true);
     }
-    rep.add_bool(STD_FINISHED, true);
     rep
 }
 
@@ -1265,9 +1343,38 @@ fn dispatch_message<B: SystemBackend>(
         return vec![base_reply(msg)];
     }
 
+    // [R-01] & [V-03] Enforce RBAC policies on all mutating WinBox GUI commands
+    let is_read_only_winbox = matches!(
+        cmd,
+        STD_LIST
+            | STD_GET
+            | STD_ITEM_GET
+            | STD_COUNT
+            | STD_CAPABILITIES
+            | STD_SUBSCRIBE
+            | STD_UNSUBSCRIBE
+            | STD_POLL
+            | STD_CANCEL
+    ) || matches!((to, cmd), ([13, 4], 7) | ([120], 5))
+        || matches!(to, [76] | [22] | [26] | [45, 5] | [127, 4])
+        || (to == [2, 2] && !matches!(cmd, 1 | 2));
+    if !is_read_only_winbox {
+        let allowed = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            let has_write = guard.actor_has_policy(&session.username, openros_auth::Policy::Write);
+            let needs_policy = matches!(to, [13, 1] | [13, 2]);
+            has_write
+                && (!needs_policy
+                    || guard.actor_has_policy(&session.username, openros_auth::Policy::Policy))
+        };
+        if !allowed {
+            return vec![error_reply(msg, ERR_FAILED, "not enough permissions")];
+        }
+    }
+
     match (to, cmd) {
         // WinBox 3/4 login sysinfo & capabilities
-        ([13, 4], 7) => vec![handle_login_sysinfo(msg)],
+        ([13, 4], 7) => vec![handle_login_sysinfo(session, msg, engine)],
         // System Clock ([24, 0]) & Timezone dropdown ([24, 7])
         ([24, 0], _) => vec![windows::handle_system_clock(session, msg, cmd, engine)],
         ([24, 7], _) => vec![windows::handle_system_timezones(msg, cmd)],
@@ -1625,14 +1732,22 @@ fn dispatch_message<B: SystemBackend>(
     }
 }
 
-fn handle_login_sysinfo(msg: &M2Message) -> M2Message {
+fn handle_login_sysinfo<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let policy_mask = {
+        let guard = engine.lock().expect("engine mutex poisoned");
+        guard.actor_policy_mask(&session.username)
+    };
     let mut rep = base_reply(msg);
     rep.add_bool(0x26, false); // password not expired
     rep.add_bool(0x1C, true); // password present
     rep.add_bool(0x13, false); // no default-config popup
     rep.add_u32(0x0F, 0);
     rep.add_u32(0x10, 0);
-    rep.add_u32(0x0B, 0xFFFF_FFFF); // full policy mask
+    rep.add_u32(0x0B, policy_mask);
 
     // Feature capability bitmask (matching openros_winbox_shell_session.py exactly)
     let mut bits: Vec<u32> = vec![

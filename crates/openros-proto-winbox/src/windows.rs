@@ -1027,7 +1027,69 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
 
     let append_matchers = |parts: &mut Vec<String>,
                            ifaces: &[openros_sys::InterfaceRecord],
-                           iface_lists: &[openros_sys::InterfaceListRecord]| {
+                           iface_lists: &[openros_sys::InterfaceListRecord]|
+     -> Result<(), String> {
+        // [N-02] Reject unsupported WinBox firewall matchers (e.g. Layer7 protocol, content,
+        // tls-host, time, limit) instead of silently dropping them and widening the rule.
+        for (raw_k, val) in &msg.fields {
+            let k = *raw_k & 0x00FF_FFFF;
+            if k >= 0x00FE_0000 {
+                continue;
+            }
+            let supported = matches!(
+                k,
+                0x01
+                    | 0x02
+                    | 0x0B
+                    | 0x16
+                    | 0x19
+                    | 0x1A
+                    | 0x27
+                    | 0x28
+                    | 0x29
+                    | 0x2D
+                    | 0x32..=0x35
+                    | 0x59
+                    | 0x5A
+                    | 0x62
+                    | 0x63
+                    | 0x80
+                    | 0x81
+                    | 0xC8
+                    | 0xCA
+                    | 0xD5..=0xD8
+                    | 0xE2
+                    | 0x190
+                    | 0x191
+                    | 0x194
+                    | 0x1A1..=0x1A3
+                    | 0x1B3
+                    | 0x1B4
+                    | 0x1B7
+                    | 0x1B8
+                    | 0x3E8..=0x3EF
+                    | 0x44E
+                    | 0x44F
+                    | 0x7D2
+                    | 0x7D3
+                    | 0xBBA
+                    | 0xBBB
+            );
+            if !supported {
+                let is_active = match val {
+                    crate::m2::M2Value::Bool(b) => *b,
+                    crate::m2::M2Value::Str(s) => !s.is_empty(),
+                    crate::m2::M2Value::U32(n) => *n != 0,
+                    crate::m2::M2Value::U32Array(a) => !a.is_empty(),
+                    _ => true,
+                };
+                if is_active {
+                    return Err(format!(
+                        "unsupported firewall matcher field 0x{k:x} (not supported by nftables backend)"
+                    ));
+                }
+            }
+        }
         if msg.get_bool(0x194) == Some(true)
             && let Some(p) = msg.get_u32(0x0B)
         {
@@ -1135,9 +1197,13 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                 parts.push(format!("to-ports={p_lo}"));
             }
         }
+        if let Some(log_b) = msg.get_bool(0x80) {
+            parts.push(format!("log={}", if log_b { "yes" } else { "no" }));
+        }
         if let Some(lp) = msg.get_text(0x2D).filter(|s| !s.is_empty()) {
             parts.push(format!("log-prefix=\"{}\"", escape_q(&lp)));
         }
+        Ok(())
     };
 
     match cmd {
@@ -1214,7 +1280,9 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
             let mut parts = vec![format!(
                 "/ip firewall {table} add chain={chain} action={action}"
             )];
-            append_matchers(&mut parts, &ifaces, &iface_lists);
+            if let Err(e) = append_matchers(&mut parts, &ifaces, &iface_lists) {
+                return error_reply(msg, ERR_FAILED, &e);
+            }
             if let Some(dis) = msg.get_bool(STD_DISABLED) {
                 parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
             }
@@ -1265,7 +1333,9 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                     };
                     parts.push(format!("action={act}"));
                 }
-                append_matchers(&mut parts, &ifaces, &iface_lists);
+                if let Err(e) = append_matchers(&mut parts, &ifaces, &iface_lists) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
                 if let Some(dis) = msg.get_bool(STD_DISABLED) {
                     parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
                 }
@@ -1448,15 +1518,21 @@ pub(crate) fn handle_address_lists<B: SystemBackend>(
             } else {
                 return error_reply(msg, ERR_FAILED, "Missing address");
             };
+            let mut cmd_str = format!(
+                "/ip firewall address-list add list=\"{}\" address=\"{}\"",
+                escape_q(&list),
+                escape_q(&address)
+            );
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                cmd_str.push_str(if dis { " disabled=yes" } else { " disabled=no" });
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT)
+                && !c.is_empty()
+            {
+                cmd_str.push_str(&format!(" comment=\"{}\"", escape_q(&c)));
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
-            match guard.execute(
-                &format!(
-                    "/ip firewall address-list add list=\"{}\" address=\"{}\"",
-                    escape_q(&list),
-                    escape_q(&address)
-                ),
-                &session.username,
-            ) {
+            match guard.execute(&cmd_str, &session.username) {
                 Ok(out) => {
                     let id = out
                         .rows
@@ -1470,6 +1546,31 @@ pub(crate) fn handle_address_lists<B: SystemBackend>(
                 }
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing address-list id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let entries = guard.backend().list_address_lists();
+            for &id in &ids {
+                let Some(rec) = entries.iter().find(|e| stable_obj_id(&e.id) == id) else {
+                    continue;
+                };
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    let verb = if dis { "disable" } else { "enable" };
+                    if let Err(e) = guard.execute(
+                        &format!("/ip firewall address-list {verb} {}", rec.id),
+                        &session.username,
+                    ) {
+                        return error_reply(msg, ERR_FAILED, &e);
+                    }
+                }
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
         }
         STD_REMOVE => {
             let Some(id) = msg.get_u32(STD_ID) else {
@@ -1535,10 +1636,19 @@ pub(crate) fn handle_dhcp_clients<B: SystemBackend>(
             let Some(iface) = ifaces.get(iface_id.saturating_sub(1) as usize) else {
                 return error_reply(msg, ERR_NO_ITEM, "Interface not found");
             };
-            match guard.execute(
-                &format!("/ip dhcp-client add interface={}", iface.name),
-                &session.username,
-            ) {
+            let mut parts = vec![format!("/ip dhcp-client add interface={}", iface.name)];
+            if let Some(upd) = msg.get_bool(0x04) {
+                parts.push(format!("use-peer-dns={}", if upd { "yes" } else { "no" }));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT)
+                && !c.is_empty()
+            {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
+            }
+            match guard.execute(&parts.join(" "), &session.username) {
                 Ok(out) => {
                     let id = out
                         .rows
@@ -1563,8 +1673,14 @@ pub(crate) fn handle_dhcp_clients<B: SystemBackend>(
                 return error_reply(msg, ERR_NO_ITEM, "DHCP client not found");
             };
             let mut parts = vec![format!("/ip dhcp-client set {}", rec.id)];
+            if let Some(upd) = msg.get_bool(0x04) {
+                parts.push(format!("use-peer-dns={}", if upd { "yes" } else { "no" }));
+            }
             if let Some(dis) = msg.get_bool(STD_DISABLED) {
                 parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT) {
+                parts.push(format!("comment=\"{}\"", escape_q(&c)));
             }
             if let Err(e) = guard.execute(&parts.join(" "), &session.username) {
                 return error_reply(msg, ERR_FAILED, &e);
@@ -3957,14 +4073,20 @@ pub(crate) fn handle_dns_static<B: SystemBackend>(
                 return error_reply(msg, ERR_FAILED, "Missing DNS IPv4 address");
             };
             let ip = le_u32_to_ipv4(ip_u32);
+            let mut cmd_str = format!(
+                "/ip dns static add name=\"{}\" address={ip}",
+                escape_q(&name)
+            );
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                cmd_str.push_str(if dis { " disabled=yes" } else { " disabled=no" });
+            }
+            if let Some(c) = msg.get_text(STD_COMMENT)
+                && !c.is_empty()
+            {
+                cmd_str.push_str(&format!(" comment=\"{}\"", escape_q(&c)));
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
-            match guard.execute(
-                &format!(
-                    "/ip dns static add name=\"{}\" address={ip}",
-                    escape_q(&name)
-                ),
-                &session.username,
-            ) {
+            match guard.execute(&cmd_str, &session.username) {
                 Ok(out) => {
                     let id = out
                         .rows
@@ -3978,6 +4100,40 @@ pub(crate) fn handle_dns_static<B: SystemBackend>(
                 }
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing DNS static id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let recs = guard.backend().list_dns_static();
+            for &id in &ids {
+                let Some(rec) = recs.iter().find(|r| stable_obj_id(&r.id) == id) else {
+                    continue;
+                };
+                let mut parts = vec![format!("/ip dns static set {}", rec.id)];
+                if let Some(n) = msg.get_text(0x01).or_else(|| msg.get_text(STD_NAME)) {
+                    parts.push(format!("name=\"{}\"", escape_q(&n)));
+                }
+                if let Some(ip_u32) = msg.get_u32(0x05) {
+                    parts.push(format!("address={}", le_u32_to_ipv4(ip_u32)));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", escape_q(&c)));
+                }
+                if parts.len() > 1
+                    && let Err(e) = guard.execute(&parts.join(" "), &session.username)
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            let mut rep = base_reply(msg);
+            rep.add_u32(STD_ID, ids[0]);
+            rep
         }
         STD_REMOVE => {
             let Some(id) = msg.get_u32(STD_ID) else {

@@ -56,6 +56,8 @@ struct IpcRequest {
     actor: String,
     #[serde(default)]
     line: String,
+    #[serde(default)]
+    peer_ip: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1044,15 +1046,206 @@ fn load_webfig_tls() -> Option<Arc<openros_proto_rosapi::ServerConfig>> {
     None
 }
 
-fn service_port(engine: &Arc<Mutex<Engine<Box<dyn SystemBackend>>>>, name: &str, default: u16) -> u16 {
+/// Returns `(enabled, port)` for a named `/ip service` entry.
+fn service_config(
+    engine: &Arc<Mutex<Engine<Box<dyn SystemBackend>>>>,
+    name: &str,
+    default_port: u16,
+    default_enabled: bool,
+) -> (bool, u16) {
     let guard = engine.lock().expect("engine mutex poisoned");
-    guard
+    match guard
         .backend()
         .list_generic("ip/service")
         .into_iter()
         .find(|r| r.get("name").map(String::as_str) == Some(name))
-        .and_then(|r| r.get("port").and_then(|p| p.parse::<u16>().ok()))
-        .unwrap_or(default)
+    {
+        Some(r) => {
+            let enabled = r.get("disabled").map(String::as_str) != Some("yes");
+            let port = r
+                .get("port")
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(default_port);
+            (enabled, port)
+        }
+        None => (default_enabled, default_port),
+    }
+}
+
+/// Reconcile Dropbear SSH daemon with `/ip service` (`ssh` `disabled` and `port`).
+fn reconcile_ssh_daemon(engine: &Arc<Mutex<Engine<Box<dyn SystemBackend>>>>) {
+    use std::sync::OnceLock;
+    static LAST_SSH: OnceLock<Mutex<Option<(bool, u16)>>> = OnceLock::new();
+    if !Path::new("/sbin/dropbear").exists() {
+        return;
+    }
+    let desired = service_config(engine, "ssh", 22, true);
+    let cell = LAST_SSH.get_or_init(|| Mutex::new(None));
+    let mut prev = cell.lock().expect("ssh state mutex poisoned");
+    if *prev == Some(desired) {
+        return;
+    }
+    // Only manage Dropbear if we've already seen a prior state (change) or if ssh is disabled/non-22 at boot
+    let is_initial_default = prev.is_none() && desired == (true, 22);
+    *prev = Some(desired);
+    if is_initial_default {
+        return;
+    }
+    let _ = std::process::Command::new("killall")
+        .arg("dropbear")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if desired.0 {
+        let port_arg = desired.1.to_string();
+        let _ = std::process::Command::new("/sbin/dropbear")
+            .args([
+                "-R",
+                "-w",
+                "-p",
+                &port_arg,
+                "-r",
+                "/rw/etc/dropbear/dropbear_ed25519_host_key",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+struct ManagedListener {
+    active_port: Option<u16>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ManagedListener {
+    fn new() -> Self {
+        Self {
+            active_port: None,
+            handle: None,
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+        self.active_port = None;
+    }
+}
+
+fn reconcile_tcp_listeners(
+    shared: &Arc<SharedRuntime>,
+    webfig_tls: &Option<Arc<openros_proto_rosapi::ServerConfig>>,
+    winbox: &mut ManagedListener,
+    www: &mut ManagedListener,
+    www_ssl: &mut ManagedListener,
+    api: &mut ManagedListener,
+    api_ssl: &mut ManagedListener,
+) {
+    // WinBox
+    let (en, port) = service_config(&shared.engine, "winbox", 8291, true);
+    if !en {
+        winbox.stop();
+    } else if winbox.active_port != Some(port) {
+        winbox.stop();
+        let eng = Arc::clone(&shared.engine);
+        let auth = Arc::clone(&shared.auth);
+        let creds = Arc::clone(&shared.winbox_creds);
+        let addr = format!("0.0.0.0:{port}");
+        winbox.handle = Some(tokio::spawn(async move {
+            match TcpListener::bind(&addr).await {
+                Ok(listener) => {
+                    if let Err(e) =
+                        openros_proto_winbox::serve_listener(listener, eng, auth, creds).await
+                    {
+                        eprintln!("openros-winbox stopped: {e}");
+                    }
+                }
+                Err(e) => eprintln!("warning: failed to bind winbox on {addr}: {e}"),
+            }
+        }));
+        winbox.active_port = Some(port);
+    }
+
+    // WebFig / REST HTTP
+    let (en, port) = service_config(&shared.engine, "www", 80, true);
+    if !en {
+        www.stop();
+    } else if www.active_port != Some(port) {
+        www.stop();
+        let eng = Arc::clone(&shared.engine);
+        let auth = Arc::clone(&shared.auth);
+        let addr = format!("0.0.0.0:{port}");
+        www.handle = Some(tokio::spawn(async move {
+            if let Err(e) = openros_proto_rest::serve_async(&addr, eng, auth, None).await {
+                eprintln!("warning: failed to bind rest/webfig on {addr}: {e}");
+            }
+        }));
+        www.active_port = Some(port);
+    }
+
+    // WebFig / REST HTTPS
+    let (en, port) = service_config(&shared.engine, "www-ssl", 443, true);
+    if !en || webfig_tls.is_none() {
+        www_ssl.stop();
+    } else if www_ssl.active_port != Some(port) {
+        www_ssl.stop();
+        if let Some(tls_cfg) = webfig_tls.clone() {
+            let eng = Arc::clone(&shared.engine);
+            let auth = Arc::clone(&shared.auth);
+            let addr = format!("0.0.0.0:{port}");
+            www_ssl.handle = Some(tokio::spawn(async move {
+                if let Err(e) =
+                    openros_proto_rest::serve_async(&addr, eng, auth, Some(tls_cfg)).await
+                {
+                    eprintln!("warning: failed to bind https/webfig on {addr}: {e}");
+                }
+            }));
+            www_ssl.active_port = Some(port);
+        }
+    }
+
+    // RouterOS Binary API (plain)
+    let (en, port) = service_config(&shared.engine, "api", 8728, true);
+    if !en {
+        api.stop();
+    } else if api.active_port != Some(port) {
+        api.stop();
+        let eng = Arc::clone(&shared.engine);
+        let auth = Arc::clone(&shared.auth);
+        let addr = format!("0.0.0.0:{port}");
+        api.handle = Some(tokio::spawn(async move {
+            if let Err(e) = openros_proto_rosapi::serve_async(&addr, eng, auth, None).await {
+                eprintln!("warning: failed to bind rosapi on {addr}: {e}");
+            }
+        }));
+        api.active_port = Some(port);
+    }
+
+    // RouterOS Binary API over TLS (api-ssl, port 8729)
+    let (en, port) = service_config(&shared.engine, "api-ssl", 8729, false);
+    if !en || webfig_tls.is_none() {
+        api_ssl.stop();
+    } else if api_ssl.active_port != Some(port) {
+        api_ssl.stop();
+        if let Some(tls_cfg) = webfig_tls.clone() {
+            let eng = Arc::clone(&shared.engine);
+            let auth = Arc::clone(&shared.auth);
+            let addr = format!("0.0.0.0:{port}");
+            api_ssl.handle = Some(tokio::spawn(async move {
+                if let Err(e) =
+                    openros_proto_rosapi::serve_async(&addr, eng, auth, Some(tls_cfg)).await
+                {
+                    eprintln!("warning: failed to bind rosapi-ssl on {addr}: {e}");
+                }
+            }));
+            api_ssl.active_port = Some(port);
+        }
+    }
+
+    reconcile_ssh_daemon(&shared.engine);
 }
 
 /// Run the unified OpenROS-Rust daemon hosting IPC, WinBox, WebFig/REST, ROSAPI, MNDP, DNS, DHCP.
@@ -1091,10 +1284,6 @@ pub fn run_unified_daemon(
     sync_runtime_services(&shared);
     openros_daemons::romon::spawn_romon_listener(Arc::clone(&shared.romon_state));
 
-    let winbox_port = service_port(&shared.engine, "winbox", 8291);
-    let www_port = service_port(&shared.engine, "www", 80);
-    let www_ssl_port = service_port(&shared.engine, "www-ssl", 443);
-    let api_port = service_port(&shared.engine, "api", 8728);
     let webfig_tls = load_webfig_tls();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1103,10 +1292,27 @@ pub fn run_unified_daemon(
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
     rt.block_on(async move {
-        // 1. Background state reconciler (catches mutations from WinBox, REST, ROSAPI)
+        // 1. Background state & /ip service listener reconciler (WinBox, www, www-ssl, api, api-ssl, ssh)
         {
             let shared_rec = Arc::clone(&shared);
+            let tls_rec = webfig_tls.clone();
             tokio::spawn(async move {
+                let mut winbox_slot = ManagedListener::new();
+                let mut www_slot = ManagedListener::new();
+                let mut www_ssl_slot = ManagedListener::new();
+                let mut api_slot = ManagedListener::new();
+                let mut api_ssl_slot = ManagedListener::new();
+
+                reconcile_tcp_listeners(
+                    &shared_rec,
+                    &tls_rec,
+                    &mut winbox_slot,
+                    &mut www_slot,
+                    &mut www_ssl_slot,
+                    &mut api_slot,
+                    &mut api_ssl_slot,
+                );
+
                 let mut last_rev = {
                     let g = shared_rec.engine.lock().expect("engine mutex poisoned");
                     g.revision()
@@ -1119,66 +1325,17 @@ pub fn run_unified_daemon(
                     };
                     if cur_rev != last_rev {
                         sync_runtime_services(&shared_rec);
+                        reconcile_tcp_listeners(
+                            &shared_rec,
+                            &tls_rec,
+                            &mut winbox_slot,
+                            &mut www_slot,
+                            &mut www_ssl_slot,
+                            &mut api_slot,
+                            &mut api_ssl_slot,
+                        );
                         last_rev = cur_rev;
                     }
-                }
-            });
-        }
-
-        // 2. WinBox (TCP 8291)
-        {
-            let eng = Arc::clone(&shared.engine);
-            let auth = Arc::clone(&shared.auth);
-            let creds = Arc::clone(&shared.winbox_creds);
-            let addr = format!("0.0.0.0:{winbox_port}");
-            tokio::spawn(async move {
-                match TcpListener::bind(&addr).await {
-                    Ok(listener) => {
-                        if let Err(e) =
-                            openros_proto_winbox::serve_listener(listener, eng, auth, creds).await
-                        {
-                            eprintln!("openros-winbox stopped: {e}");
-                        }
-                    }
-                    Err(e) => eprintln!("warning: failed to bind winbox on {addr}: {e}"),
-                }
-            });
-        }
-
-        // 3. WebFig + REST API (TCP 80)
-        {
-            let eng = Arc::clone(&shared.engine);
-            let auth = Arc::clone(&shared.auth);
-            let addr = format!("0.0.0.0:{www_port}");
-            tokio::spawn(async move {
-                if let Err(e) = openros_proto_rest::serve_async(&addr, eng, auth, None).await {
-                    eprintln!("warning: failed to bind rest/webfig on {addr}: {e}");
-                }
-            });
-        }
-
-        // 3b. WebFig + REST API over HTTPS (TCP 443)
-        if let Some(tls_cfg) = webfig_tls {
-            let eng = Arc::clone(&shared.engine);
-            let auth = Arc::clone(&shared.auth);
-            let addr = format!("0.0.0.0:{www_ssl_port}");
-            tokio::spawn(async move {
-                if let Err(e) =
-                    openros_proto_rest::serve_async(&addr, eng, auth, Some(tls_cfg)).await
-                {
-                    eprintln!("warning: failed to bind https/webfig on {addr}: {e}");
-                }
-            });
-        }
-
-        // 4. RouterOS Binary API (TCP 8728)
-        {
-            let eng = Arc::clone(&shared.engine);
-            let auth = Arc::clone(&shared.auth);
-            let addr = format!("0.0.0.0:{api_port}");
-            tokio::spawn(async move {
-                if let Err(e) = openros_proto_rosapi::serve_async(&addr, eng, auth, None).await {
-                    eprintln!("warning: failed to bind rosapi on {addr}: {e}");
                 }
             });
         }
@@ -1382,7 +1539,8 @@ pub fn run_unified_daemon(
                                 .unwrap_or_else(|| "none".into()),
                         )
                     };
-                    let desired = if enabled && port != www_ssl_port {
+                    let (www_ssl_en, www_ssl_p) = service_config(&eng, "www-ssl", 443, true);
+                    let desired = if enabled && (!www_ssl_en || port != www_ssl_p) {
                         Some(port)
                     } else {
                         None
@@ -1916,6 +2074,32 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
             continue;
         };
 
+        // [A-07] Enforce /ip service 'ssh' disabled & address= CIDR restriction when invoked over SSH
+        if let Ok(peer_ip) = req.peer_ip.trim().parse::<std::net::IpAddr>() {
+            let allowed = {
+                let eng = shared.engine.lock().expect("engine mutex poisoned");
+                let svcs = eng.backend().list_generic("ip/service");
+                openros_engine::service_allows_peer(&svcs, "ssh", peer_ip)
+            };
+            if !allowed {
+                let resp = IpcResponse {
+                    ok: false,
+                    text: String::new(),
+                    error: "SSH access denied by /ip service address restriction".into(),
+                    prompt: String::new(),
+                    backend: String::new(),
+                    safe_mode: false,
+                    context: Vec::new(),
+                    interfaces: Vec::new(),
+                };
+                if let Ok(encoded) = serde_json::to_string(&resp) {
+                    let _ = write_half.write_all(encoded.as_bytes()).await;
+                    let _ = write_half.write_all(b"\n").await;
+                }
+                break;
+            }
+        }
+
         let mut should_sync = false;
         let resp = match req.op.as_str() {
             "info" => {
@@ -2058,11 +2242,24 @@ impl IpcCliSession {
             context: Vec::new(),
             interfaces: Vec::new(),
         };
+        let ssh_peer_ip = std::env::var("SSH_CONNECTION")
+            .or_else(|_| std::env::var("SSH_CLIENT"))
+            .ok()
+            .and_then(|v| v.split_whitespace().next().map(String::from))
+            .unwrap_or_default();
         let resp = sess.roundtrip(&IpcRequest {
             op: "info".into(),
             actor: actor.to_string(),
             line: String::new(),
+            peer_ip: ssh_peer_ip,
         })?;
+        if !resp.ok {
+            return Err(if resp.error.is_empty() {
+                "IPC session denied".into()
+            } else {
+                resp.error
+            });
+        }
         sess.prompt = resp.prompt;
         if !resp.backend.is_empty() {
             sess.backend = resp.backend;
@@ -2116,10 +2313,16 @@ impl CliSession for IpcCliSession {
     }
 
     fn execute_line(&mut self, line: &str) -> Result<String, String> {
+        let ssh_peer_ip = std::env::var("SSH_CONNECTION")
+            .or_else(|_| std::env::var("SSH_CLIENT"))
+            .ok()
+            .and_then(|v| v.split_whitespace().next().map(String::from))
+            .unwrap_or_default();
         let resp = self.roundtrip(&IpcRequest {
             op: "exec".into(),
             actor: self.actor.clone(),
             line: line.to_string(),
+            peer_ip: ssh_peer_ip,
         })?;
         if !resp.prompt.is_empty() {
             self.prompt = resp.prompt;

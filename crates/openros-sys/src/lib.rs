@@ -1150,6 +1150,10 @@ pub trait SystemBackend: Send {
         comment: String,
     ) -> Result<String, String>;
     fn remove_arp(&mut self, id_or_index: &str) -> Result<(), String>;
+    fn set_arp_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String> {
+        let _ = (id_or_index, disabled);
+        Err("set_arp_disabled not implemented".into())
+    }
 
     fn list_vrfs(&self) -> Vec<VrfRecord>;
     fn add_vrf(
@@ -1234,6 +1238,20 @@ pub trait SystemBackend: Send {
         use_peer_dns: bool,
         comment: String,
     ) -> Result<String, String>;
+    fn add_dhcp_client_with_disabled(
+        &mut self,
+        interface: String,
+        add_default_route: bool,
+        use_peer_dns: bool,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        let id = self.add_dhcp_client(interface, add_default_route, use_peer_dns, comment)?;
+        if disabled {
+            self.set_dhcp_client_disabled(&id, true)?;
+        }
+        Ok(id)
+    }
     fn set_dhcp_client(
         &mut self,
         id_or_index: &str,
@@ -1321,6 +1339,17 @@ pub trait SystemBackend: Send {
         comment: String,
     ) -> Result<String, String>;
     fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String>;
+    fn set_dns_static(
+        &mut self,
+        id_or_index: &str,
+        name: Option<String>,
+        address: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let _ = (id_or_index, name, address, disabled, comment);
+        Err("set_dns_static not implemented".into())
+    }
 
     fn list_generic(&self, table: &str) -> Vec<BTreeMap<String, String>>;
     fn add_generic(
@@ -1582,6 +1611,9 @@ impl SystemBackend for Box<dyn SystemBackend> {
     fn remove_arp(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_arp(id_or_index)
     }
+    fn set_arp_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String> {
+        (**self).set_arp_disabled(id_or_index, disabled)
+    }
     fn list_vrfs(&self) -> Vec<VrfRecord> {
         (**self).list_vrfs()
     }
@@ -1698,6 +1730,22 @@ impl SystemBackend for Box<dyn SystemBackend> {
         comment: String,
     ) -> Result<String, String> {
         (**self).add_dhcp_client(interface, add_default_route, use_peer_dns, comment)
+    }
+    fn add_dhcp_client_with_disabled(
+        &mut self,
+        interface: String,
+        add_default_route: bool,
+        use_peer_dns: bool,
+        disabled: bool,
+        comment: String,
+    ) -> Result<String, String> {
+        (**self).add_dhcp_client_with_disabled(
+            interface,
+            add_default_route,
+            use_peer_dns,
+            disabled,
+            comment,
+        )
     }
     fn set_dhcp_client(
         &mut self,
@@ -1837,6 +1885,16 @@ impl SystemBackend for Box<dyn SystemBackend> {
     }
     fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_dns_static(id_or_index)
+    }
+    fn set_dns_static(
+        &mut self,
+        id_or_index: &str,
+        name: Option<String>,
+        address: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_dns_static(id_or_index, name, address, disabled, comment)
     }
     fn list_generic(&self, table: &str) -> Vec<BTreeMap<String, String>> {
         (**self).list_generic(table)
@@ -3564,6 +3622,12 @@ impl SystemBackend for MockBackend {
         Ok(())
     }
 
+    fn set_arp_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String> {
+        let idx = Self::resolve_index(&self.arp_entries, id_or_index, |a| &a.id)?;
+        self.arp_entries[idx].disabled = disabled;
+        Ok(())
+    }
+
     fn list_vrfs(&self) -> Vec<VrfRecord> {
         self.vrfs.clone()
     }
@@ -4277,6 +4341,34 @@ impl SystemBackend for MockBackend {
     fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String> {
         let idx = Self::resolve_index(&self.dns_static, id_or_index, |d| &d.id)?;
         self.dns_static.remove(idx);
+        Ok(())
+    }
+
+    fn set_dns_static(
+        &mut self,
+        id_or_index: &str,
+        name: Option<String>,
+        address: Option<String>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index(&self.dns_static, id_or_index, |d| &d.id)?;
+        if let Some(a) = address {
+            if IpAddr::from_str(&a).is_err() {
+                return Err(format!("invalid DNS static address '{a}'"));
+            }
+            self.dns_static[idx].record_type = if a.contains(':') { "AAAA" } else { "A" }.into();
+            self.dns_static[idx].address = a;
+        }
+        if let Some(n) = name {
+            self.dns_static[idx].name = n;
+        }
+        if let Some(d) = disabled {
+            self.dns_static[idx].disabled = d;
+        }
+        if let Some(c) = comment {
+            self.dns_static[idx].comment = c;
+        }
         Ok(())
     }
 

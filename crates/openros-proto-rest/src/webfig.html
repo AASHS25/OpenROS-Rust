@@ -792,7 +792,7 @@ const VIEWS = {
     title:'DNS', icon:'ip',
     tabs:[
       { id:'settings', label:'Settings', kind:'singleton', endpoint:'/rest/ip/dns', fields:[
-        {k:'servers',l:'Servers',placeholder:'1.1.1.1,8.8.8.8'},{k:'allow-remote-requests',l:'Allow Remote Requests',type:'select',opts:['yes','no']},{k:'cache-size',l:'Cache Size (KiB)',def:'2048'}
+        {k:'servers',l:'Servers',placeholder:'1.1.1.1,8.8.8.8'},{k:'allow-remote-requests',l:'Allow Remote Requests',type:'select',opts:['yes','no']}
       ]},
       { id:'static', label:'Static', endpoint:'/rest/ip/dns/static', cols:[
         {k:'name',l:'Name'},{k:'address',l:'Address'},{k:'ttl',l:'TTL'},{k:'comment',l:'Comment'}
@@ -910,7 +910,7 @@ const VIEWS = {
     tabs:[{ id:'routes', label:'Routes', endpoint:'/rest/ip/route', cols:[
       {k:'dst-address',l:'Dst. Address'},{k:'gateway',l:'Gateway'},{k:'distance',l:'Distance'},{k:'routing-table',l:'Routing Table'},{k:'comment',l:'Comment'}
     ], fields:[
-      {k:'dst-address',l:'Dst. Address',req:true,def:'0.0.0.0/0'},{k:'gateway',l:'Gateway',req:true},{k:'distance',l:'Distance',def:'1'},{k:'routing-table',l:'Routing Table',def:'main'},{k:'comment',l:'Comment'}
+      {k:'dst-address',l:'Dst. Address',req:true,def:'0.0.0.0/0'},{k:'gateway',l:'Gateway',req:true},{k:'distance',l:'Distance',def:'1'},{k:'comment',l:'Comment'}
     ]}]
   },
 
@@ -1019,9 +1019,9 @@ const VIEWS = {
   'ipv6/addresses': {
     title:'IPv6 Addresses', icon:'ipv6',
     tabs:[{ id:'list', label:'Addresses', endpoint:'/rest/ipv6/address', cols:[
-      {k:'address',l:'Address'},{k:'interface',l:'Interface'},{k:'advertise',l:'Advertise'},{k:'comment',l:'Comment'}
+      {k:'address',l:'Address'},{k:'interface',l:'Interface'},{k:'comment',l:'Comment'}
     ], fields:[
-      {k:'address',l:'IPv6 Address',req:true,placeholder:'2001:db8:1::1/64'},{k:'interface',l:'Interface',req:true,def:'ether1'},{k:'advertise',l:'Advertise',type:'select',opts:['yes','no']},{k:'comment',l:'Comment'}
+      {k:'address',l:'IPv6 Address',req:true,placeholder:'2001:db8:1::1/64'},{k:'interface',l:'Interface',req:true,def:'ether1'},{k:'comment',l:'Comment'}
     ]}]
   },
   'ipv6/firewall': {
@@ -2030,6 +2030,7 @@ async function saveIfaceModal(name){
 function openFormModal(existing){
   const tab = activeTabSpec();
   const isEdit = !!existing;
+  window._modalOriginal = isEdit ? { ...existing } : null;
   const id = isEdit ? (existing['.id'] || existing.name) : null;
   document.getElementById('modal-title').textContent = (isEdit ? 'Edit ' : 'New ') + tab.label;
   let fieldsHtml = '<div class="form-grid">';
@@ -2041,7 +2042,10 @@ function openFormModal(existing){
     const val = isEdit ? (existing[f.k] ?? '') : (f.def ?? '');
     fieldsHtml += `<label>${esc(f.l)}${f.req?' *':''}</label>`;
     if(f.type === 'select'){
-      fieldsHtml += `<select id="ef-${f.k}">${f.opts.map(o=>`<option value="${esc(o)}" ${String(val)===o?'selected':''}>${esc(o||'(none)')}</option>`).join('')}</select>`;
+      // [V-01] Preserve any existing custom value (e.g. custom user group) not in static opts
+      const opts = f.opts.slice();
+      if(isEdit && val !== '' && !opts.includes(String(val))) opts.push(String(val));
+      fieldsHtml += `<select id="ef-${f.k}">${opts.map(o=>`<option value="${esc(o)}" ${String(val)===o?'selected':''}>${esc(o||'(none)')}</option>`).join('')}</select>`;
     }else if(f.type === 'textarea'){
       fieldsHtml += `<textarea id="ef-${f.k}" placeholder="${esc(f.placeholder||'')}">${esc(val)}</textarea>`;
     }else{
@@ -2061,9 +2065,13 @@ function closeModal(){ document.getElementById('modal-bg').classList.remove('ope
 
 async function saveFormModal(editId){
   const tab = activeTabSpec();
+  const orig = editId ? (window._modalOriginal || {}) : null;
   const body = {};
   const disEl = document.getElementById('ef-disabled');
-  if(disEl) body.disabled = disEl.value;
+  if(disEl){
+    const origDis = orig && orig.disabled === 'yes' ? 'yes' : 'no';
+    if(!editId || disEl.value !== origDis) body.disabled = disEl.value;
+  }
   for(const f of tab.fields){
     const el = document.getElementById('ef-'+f.k);
     if(!el) continue;
@@ -2071,7 +2079,16 @@ async function saveFormModal(editId){
     if(f.req && !v.trim()){ toast(`Field "${f.l}" is required`, true); return; }
     // [P-01] Never send empty password fields on edit/create (empty = unchanged)
     if(f.type === 'password' && v === '') continue;
-    if(v !== '' || editId) body[f.k] = v;
+    if(editId){
+      const origVal = String(orig[f.k] ?? '');
+      if(v !== origVal) body[f.k] = v;
+    }else if(v !== ''){
+      body[f.k] = v;
+    }
+  }
+  if(editId && Object.keys(body).length === 0){
+    closeModal();
+    return;
   }
   try{
     if(editId){
@@ -3345,7 +3362,7 @@ function confirmExec(question, cmd){
 
 async function toggleSafeMode(){
   const active = !!(overviewData && overviewData.safe_mode);
-  await quickExec(active ? 'safe-mode release' : 'safe-mode take');
+  await quickExec(active ? '/safe-mode release' : '/safe-mode take');
 }
 
 function toggleTerminal(){

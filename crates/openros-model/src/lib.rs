@@ -1496,7 +1496,7 @@ pub const MENUS: &[MenuSpec] = &[
         path: "ipv6/address",
         singleton: false,
         columns: &["address", "interface", "disabled", "comment"],
-        verbs: &["print", "add", "remove", "enable", "disable", "find", "export"],
+        verbs: &["print", "add", "set", "remove", "enable", "disable", "find", "export"],
         description: "IPv6 interface addresses",
     },
     MenuSpec {

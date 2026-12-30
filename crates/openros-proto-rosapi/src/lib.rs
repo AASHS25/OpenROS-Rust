@@ -237,8 +237,18 @@ pub async fn serve_async<B: SystemBackend + 'static>(
         "openros-rosapi ({}) listening on {addr}",
         if acceptor.is_some() { "TLS" } else { "TCP" }
     );
+    let svc_name = if acceptor.is_some() { "api-ssl" } else { "api" };
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
+        let allowed = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            let svcs = g.backend().list_generic("ip/service");
+            openros_engine::service_allows_peer(&svcs, svc_name, peer.ip())
+        };
+        if !allowed {
+            drop(stream);
+            continue;
+        }
         let engine = Arc::clone(&engine);
         let auth = Arc::clone(&auth);
         let acceptor = acceptor.clone();
@@ -381,7 +391,19 @@ fn process_sentence<B: SystemBackend>(
         }
         if let Some(attr) = w.strip_prefix('=') {
             if let Some((k, v)) = attr.split_once('=') {
-                cli_parts.push(format!("{k}={}", quote_cli_value(v)));
+                // [A-03] RouterOS API clients pass `=.id=*1` as the item selector for
+                // set/remove/enable/disable/comment/move. Map `.id` -> `numbers` so it is
+                // always treated as a selector and never stored as a regular field.
+                let mapped_k = if k == ".id"
+                    && !cmd.ends_with("/print")
+                    && !cmd.ends_with("/getall")
+                    && !cmd.ends_with("/add")
+                {
+                    "numbers"
+                } else {
+                    k
+                };
+                cli_parts.push(format!("{mapped_k}={}", quote_cli_value(v)));
             } else {
                 cli_parts.push(quote_cli_value(attr));
             }

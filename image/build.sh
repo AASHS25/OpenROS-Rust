@@ -144,7 +144,7 @@ ln -sf /rw/etc/openros/modprobe-blacklist.conf "$ROOTFS_DIR/etc/modprobe.d/openr
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
-for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill killall awk sed tr chmod chown rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk syslogd modprobe insmod rmmod lsmod timeout uname; do
+for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill killall awk sed tr chmod chown rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk syslogd modprobe insmod rmmod lsmod timeout uname sha256sum tar; do
     ln -sf busybox "$ROOTFS_DIR/bin/$cmd"
 done
 
@@ -637,6 +637,7 @@ if [ "$1" = "-c" ] && [ -n "$2" ]; then
                     exit 1
                     ;;
             esac
+            mkdir -p /rw/files && cd /rw/files
             exec $2
             ;;
     esac

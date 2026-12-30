@@ -240,11 +240,59 @@ fn format_ct_state(raw: &str) -> Result<String, String> {
     }
 }
 
+/// [D-02] Allowlist of firewall matcher/action parameters actually compiled by `compile_rule_expr`.
+/// Any unknown or misspelled key (e.g. `src-addres=`, `content=`, `tls-host=`) is rejected so
+/// rules never silently widen into "match everything".
+pub fn validate_firewall_params(params: &BTreeMap<String, String>) -> Result<(), String> {
+    const ALLOWED: &[&str] = &[
+        "connection-state",
+        "in-interface",
+        "out-interface",
+        "in-interface-list",
+        "out-interface-list",
+        "protocol",
+        "src-address",
+        "dst-address",
+        "src-address-list",
+        "dst-address-list",
+        "src-port",
+        "dst-port",
+        "connection-mark",
+        "packet-mark",
+        "routing-mark",
+        "reject-with",
+        "jump-target",
+        "new-connection-mark",
+        "new-packet-mark",
+        "new-routing-mark",
+        "new-dscp",
+        "new-ttl",
+        "new-mss",
+        "to-addresses",
+        "to-ports",
+        "log",
+        "log-prefix",
+        "passthrough",
+    ];
+    for (k, v) in params {
+        if v.trim().is_empty() {
+            continue;
+        }
+        if !ALLOWED.contains(&k.as_str()) {
+            return Err(format!(
+                "unsupported or unknown firewall parameter '{k}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn compile_rule_expr(
     rule: &FirewallRuleRecord,
     state: &StateSnapshot,
     defined_sets: &BTreeSet<String>,
 ) -> Result<String, String> {
+    validate_firewall_params(&rule.params)?;
     let mut terms: Vec<String> = Vec::new();
 
     if let Some(cs) = rule.params.get("connection-state") {
@@ -749,18 +797,43 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
     let has_v6_fw = v6_tables
         .iter()
         .any(|t| state.generic_tables.get(*t).is_some_and(|v| !v.is_empty()));
+    // [D-11] Always flush `table ip6 openros_v6` even when no IPv6 rules remain, so deleting
+    // the last IPv6 rule removes it from the kernel immediately.
+    out.push_str("\ntable ip6 openros_v6\ndelete table ip6 openros_v6\n");
     if has_v6_fw {
-        out.push_str("\ntable ip6 openros_v6\ndelete table ip6 openros_v6\n");
         out.push_str("table ip6 openros_v6 {\n");
         let mut sets6: BTreeMap<String, Vec<String>> = BTreeMap::new();
         if let Some(rows) = state.generic_tables.get("ipv6/firewall/address-list") {
             for r in rows {
-                if r.get("disabled").map(String::as_str) == Some("yes") {
+                if matches!(r.get("disabled").map(String::as_str), Some("yes" | "true")) {
                     continue;
                 }
                 if let (Some(list), Some(addr)) = (r.get("list"), r.get("address")) {
                     let set_id = format!("v6_{}", address_list_set_name(list)?);
                     sets6.entry(set_id).or_default().push(addr.clone());
+                }
+            }
+        }
+        // [D-13] Pre-register any referenced IPv6 address-list as an empty set so
+        // non-existent or all-disabled lists match nothing instead of widening or aborting nft.
+        for tbl_key in [
+            "ipv6/firewall/raw",
+            "ipv6/firewall/mangle",
+            "ipv6/firewall/filter",
+            "ipv6/firewall/nat",
+        ] {
+            if let Some(rows) = state.generic_tables.get(tbl_key) {
+                for r in rows {
+                    if matches!(r.get("disabled").map(String::as_str), Some("yes" | "true")) {
+                        continue;
+                    }
+                    for lk in ["src-address-list", "dst-address-list"] {
+                        if let Some(val) = r.get(lk).filter(|s| !s.is_empty()) {
+                            let (_, name) = split_negation(val);
+                            let sid = format!("v6_{}", address_list_set_name(name)?);
+                            sets6.entry(sid).or_default();
+                        }
+                    }
                 }
             }
         }
@@ -780,6 +853,26 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             ("ipv6/firewall/nat", "dstnat", "dstnat", "nat", -100),
             ("ipv6/firewall/nat", "srcnat", "srcnat", "nat", 100),
         ];
+        const V6_ALLOWED_KEYS: &[&str] = &[
+            ".id",
+            "chain",
+            "action",
+            "protocol",
+            "src-address",
+            "dst-address",
+            "src-port",
+            "dst-port",
+            "in-interface",
+            "out-interface",
+            "src-address-list",
+            "dst-address-list",
+            "connection-state",
+            "log",
+            "log-prefix",
+            "disabled",
+            "comment",
+            "numbers",
+        ];
         for &(tbl_key, ros_ch, nft_ch, kind, prio) in v6_chains {
             let hook = match ros_ch {
                 "dstnat" => "prerouting",
@@ -792,28 +885,36 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             ));
             if let Some(rows) = state.generic_tables.get(tbl_key) {
                 for r in rows {
-                    if r.get("disabled").map(String::as_str) == Some("yes") {
+                    if matches!(r.get("disabled").map(String::as_str), Some("yes" | "true")) {
                         continue;
                     }
                     if r.get("chain").map(String::as_str) != Some(ros_ch) {
                         continue;
                     }
+                    // [D-13] Reject unknown/unsupported IPv6 matcher keys so rules never silently widen
+                    for (k, v) in r {
+                        if !v.is_empty() && !V6_ALLOWED_KEYS.contains(&k.as_str()) {
+                            return Err(format!(
+                                "unsupported IPv6 firewall matcher/property '{k}'"
+                            ));
+                        }
+                    }
                     let mut terms: Vec<String> = Vec::new();
-                    if let Some(cs) = r.get("connection-state") {
+                    if let Some(cs) = r.get("connection-state").filter(|s| !s.is_empty()) {
                         terms.push(format_ct_state(cs)?);
                     }
-                    if let Some(in_if) = r.get("in-interface") {
+                    if let Some(in_if) = r.get("in-interface").filter(|s| !s.is_empty()) {
                         let (neg, n) = split_negation(in_if);
                         validate_iface_name(n)?;
                         terms.push(format!("iifname {}\"{n}\"", if neg { "!= " } else { "" }));
                     }
-                    if let Some(out_if) = r.get("out-interface") {
+                    if let Some(out_if) = r.get("out-interface").filter(|s| !s.is_empty()) {
                         let (neg, n) = split_negation(out_if);
                         validate_iface_name(n)?;
                         terms.push(format!("oifname {}\"{n}\"", if neg { "!= " } else { "" }));
                     }
                     let mut pp: Option<&'static str> = None;
-                    if let Some(p) = r.get("protocol") {
+                    if let Some(p) = r.get("protocol").filter(|s| !s.is_empty()) {
                         let (neg, val) = split_negation(p);
                         let low = val.to_ascii_lowercase();
                         let np = match low.as_str() {
@@ -834,56 +935,65 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                         };
                         terms.push(format!("meta l4proto {}{np}", if neg { "!= " } else { "" }));
                     }
-                    if let Some(src) = r.get("src-address") {
+                    if let Some(src) = r.get("src-address").filter(|s| !s.is_empty()) {
                         let (neg, v) = split_negation(src);
                         terms.push(format!("ip6 saddr {}{v}", if neg { "!= " } else { "" }));
                     }
-                    if let Some(dst) = r.get("dst-address") {
+                    if let Some(dst) = r.get("dst-address").filter(|s| !s.is_empty()) {
                         let (neg, v) = split_negation(dst);
                         terms.push(format!("ip6 daddr {}{v}", if neg { "!= " } else { "" }));
                     }
-                    if let Some(sal) = r.get("src-address-list") {
+                    if let Some(sal) = r.get("src-address-list").filter(|s| !s.is_empty()) {
                         let (neg, name) = split_negation(sal);
                         let sid = format!("v6_{}", address_list_set_name(name)?);
-                        if !sets6.contains_key(&sid) {
-                            return Err(format!("unknown IPv6 src-address-list '{name}'"));
-                        }
                         terms.push(format!("ip6 saddr {}@{sid}", if neg { "!= " } else { "" }));
                     }
-                    if let Some(dal) = r.get("dst-address-list") {
+                    if let Some(dal) = r.get("dst-address-list").filter(|s| !s.is_empty()) {
                         let (neg, name) = split_negation(dal);
                         let sid = format!("v6_{}", address_list_set_name(name)?);
-                        if !sets6.contains_key(&sid) {
-                            return Err(format!("unknown IPv6 dst-address-list '{name}'"));
-                        }
                         terms.push(format!("ip6 daddr {}@{sid}", if neg { "!= " } else { "" }));
                     }
-                    if let Some(sp) = r.get("src-port") {
+                    if let Some(sp) = r.get("src-port").filter(|s| !s.is_empty()) {
                         let Some(proto) = pp else {
                             return Err("IPv6 src-port requires protocol=tcp or protocol=udp".into());
                         };
                         let (neg, pe) = format_ports(sp)?;
                         terms.push(format!("{proto} sport {}{pe}", if neg { "!= " } else { "" }));
                     }
-                    if let Some(dp) = r.get("dst-port") {
+                    if let Some(dp) = r.get("dst-port").filter(|s| !s.is_empty()) {
                         let Some(proto) = pp else {
                             return Err("IPv6 dst-port requires protocol=tcp or protocol=udp".into());
                         };
                         let (neg, pe) = format_ports(dp)?;
                         terms.push(format!("{proto} dport {}{pe}", if neg { "!= " } else { "" }));
                     }
+                    if matches!(r.get("log").map(String::as_str), Some("yes" | "true")) {
+                        let prefix = r
+                            .get("log-prefix")
+                            .map(|s| s.replace('"', ""))
+                            .unwrap_or_else(|| "openros-v6: ".into());
+                        terms.push(format!("log prefix \"{prefix}\""));
+                    }
                     terms.push("counter".into());
-                    let act = match r.get("action").map(String::as_str).unwrap_or("accept") {
-                        "accept" => "accept",
-                        "drop" => "drop",
-                        "reject" => "reject",
-                        "masquerade" => "masquerade",
-                        "notrack" => "notrack",
+                    // [D-12] Never fall back to `accept` for unknown IPv6 actions; support `log`/`return`.
+                    match r.get("action").map(String::as_str).unwrap_or("accept") {
+                        "accept" => terms.push("accept".into()),
+                        "drop" => terms.push("drop".into()),
+                        "reject" => terms.push("reject".into()),
+                        "return" => terms.push("return".into()),
+                        "masquerade" => terms.push("masquerade".into()),
+                        "notrack" => terms.push("notrack".into()),
+                        "log" => {
+                            let prefix = r
+                                .get("log-prefix")
+                                .map(|s| s.replace('"', ""))
+                                .unwrap_or_else(|| "openros-v6: ".into());
+                            terms.push(format!("log prefix \"{prefix}\""));
+                        }
                         other => {
                             return Err(format!("unsupported IPv6 firewall action '{other}'"));
                         }
-                    };
-                    terms.push(act.into());
+                    }
                     if let Some(id) = r.get(".id") {
                         terms.push(format!("comment \"{}\"", id.replace('"', "")));
                     }

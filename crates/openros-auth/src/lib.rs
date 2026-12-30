@@ -669,11 +669,8 @@ impl AuthStore {
         if !self.groups.contains_key(group) {
             return Err(format!("unknown user group '{group}'"));
         }
-        if password
-            .bytes()
-            .any(|b| matches!(b, b'\0' | b'\r' | b'\n' | b':'))
-        {
-            return Err("password cannot contain NUL, colon, or newline".into());
+        if password.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+            return Err("password cannot contain NUL or newline".into());
         }
         let password_hash = if is_crypt_hash(password) {
             password.to_string()

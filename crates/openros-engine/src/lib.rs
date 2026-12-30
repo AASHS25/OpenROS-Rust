@@ -528,6 +528,104 @@ impl<B: SystemBackend> Engine<B> {
         Ok(())
     }
 
+    /// Check whether `actor` holds `policy` according to `/user` and `/user/group`.
+    pub fn actor_has_policy(&self, actor: &str, policy: openros_auth::Policy) -> bool {
+        if matches!(
+            actor,
+            "" | "root" | "system" | "cloud-init" | "scheduler" | "startup" | "boot" | "cli"
+        ) {
+            return true;
+        }
+        let users = self.backend.list_generic("user");
+        let Some(user_row) = users
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some(actor))
+        else {
+            // Default `admin` or unseeded mock unit tests
+            return actor == "admin"
+                || (self.backend.backend_name() == "mock" && users.is_empty());
+        };
+        if matches!(
+            user_row.get("disabled").map(String::as_str),
+            Some("true" | "yes")
+        ) {
+            return false;
+        }
+        let group_name = user_row
+            .get("group")
+            .map(String::as_str)
+            .unwrap_or("read");
+        if let Some(grp) = self
+            .backend
+            .list_generic("user/group")
+            .into_iter()
+            .find(|g| g.get("name").map(String::as_str) == Some(group_name))
+            && let Some(pol_str) = grp.get("policy").filter(|s| !s.trim().is_empty())
+        {
+            return pol_str
+                .split(',')
+                .filter_map(|tok| openros_auth::Policy::parse(tok.trim()).ok())
+                .any(|p| p == policy);
+        }
+        match group_name {
+            "full" => true,
+            "write" => !matches!(
+                policy,
+                openros_auth::Policy::Policy | openros_auth::Policy::Sensitive
+            ),
+            "read" => matches!(
+                policy,
+                openros_auth::Policy::Local
+                    | openros_auth::Policy::Ssh
+                    | openros_auth::Policy::Read
+                    | openros_auth::Policy::Winbox
+                    | openros_auth::Policy::Web
+                    | openros_auth::Policy::Api
+                    | openros_auth::Policy::RestApi
+            ),
+            _ => false,
+        }
+    }
+
+    /// Compute the RouterOS 32-bit WinBox policy mask for `actor`.
+    pub fn actor_policy_mask(&self, actor: &str) -> u32 {
+        use openros_auth::Policy;
+        if self.actor_has_policy(actor, Policy::Write)
+            && self.actor_has_policy(actor, Policy::Policy)
+            && self.actor_has_policy(actor, Policy::Sensitive)
+        {
+            return 0xFFFF_FFFF;
+        }
+        let ordered: [Option<Policy>; 17] = [
+            Some(Policy::Local),     // 0: local
+            None,                    // 1: telnet
+            Some(Policy::Ssh),       // 2: ssh
+            None,                    // 3: ftp
+            Some(Policy::Reboot),    // 4: reboot
+            Some(Policy::Read),      // 5: read
+            Some(Policy::Write),     // 6: write
+            Some(Policy::Policy),    // 7: policy
+            Some(Policy::Test),      // 8: test
+            Some(Policy::Winbox),    // 9: winbox
+            Some(Policy::Password),  // 10: password
+            Some(Policy::Web),       // 11: web
+            None,                    // 12: sniff
+            Some(Policy::Sensitive), // 13: sensitive
+            Some(Policy::Api),       // 14: api
+            None,                    // 15: romon
+            Some(Policy::RestApi),   // 16: rest-api
+        ];
+        let mut mask = 0u32;
+        for (bit, pol) in ordered.iter().enumerate() {
+            if let Some(p) = pol
+                && self.actor_has_policy(actor, *p)
+            {
+                mask |= 1u32 << bit;
+            }
+        }
+        mask
+    }
+
     /// Execute a single RouterOS command line.
     pub fn execute(&mut self, line: &str, actor: &str) -> Result<CommandOutput, String> {
         let trimmed_raw = line.trim();
@@ -538,6 +636,11 @@ impl<B: SystemBackend> Engine<B> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if !self.actor_has_policy(actor, openros_auth::Policy::Write)
+                || !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+            {
+                return Err("not enough permissions".into());
+            }
             let allowed = std::env::var("OPENROS_ALLOW_SHELL_ESCAPE").as_deref() == Ok("1")
                 || std::path::Path::new("/rw/etc/openros/allow-shell-escape").exists();
             if !allowed || self.backend.backend_name() == "mock" {
@@ -572,7 +675,10 @@ impl<B: SystemBackend> Engine<B> {
                 self.context.pop();
                 return Ok(CommandOutput::empty());
             }
-            "/export" | "export" if tokens.len() == 1 && self.context.is_empty() => {
+            "/export" if tokens.len() == 1 => {
+                return Ok(CommandOutput::message(self.export_all()));
+            }
+            "export" if tokens.len() == 1 && self.context.is_empty() => {
                 return Ok(CommandOutput::message(self.export_all()));
             }
             "/ping" | "ping" | "/tool/ping" | "tool/ping" => {
@@ -582,6 +688,9 @@ impl<B: SystemBackend> Engine<B> {
                 return self.exec_traceroute(&tokens[1..]);
             }
             "/undo" | "undo" if tokens.len() == 1 => {
+                if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
+                    return Err("not enough permissions".into());
+                }
                 let Some((desc, prev)) = self.history.undo(self.backend.snapshot()) else {
                     return Err("nothing to undo".into());
                 };
@@ -594,6 +703,9 @@ impl<B: SystemBackend> Engine<B> {
                 return Ok(CommandOutput::message(format!("Undone: {desc}\n")));
             }
             "/redo" | "redo" if tokens.len() == 1 => {
+                if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
+                    return Err("not enough permissions".into());
+                }
                 let Some((desc, next)) = self.history.redo(self.backend.snapshot()) else {
                     return Err("nothing to redo".into());
                 };
@@ -639,6 +751,25 @@ impl<B: SystemBackend> Engine<B> {
                     || menu_path == "tool/profile"
                     || menu_path == "tool/bandwidth-test"
                 {
+                    if matches!(
+                        menu_path.as_str(),
+                        "system/reboot"
+                            | "system/restart"
+                            | "system/shutdown"
+                            | "system/reset-configuration"
+                            | "system/install"
+                    ) && (!self.actor_has_policy(actor, openros_auth::Policy::Write)
+                        || !self.actor_has_policy(actor, openros_auth::Policy::Reboot))
+                    {
+                        return Err("not enough permissions".into());
+                    }
+                    if matches!(
+                        menu_path.as_str(),
+                        "system/sup-output" | "tool/fetch" | "tool/wol"
+                    ) && !self.actor_has_policy(actor, openros_auth::Policy::Write)
+                    {
+                        return Err("not enough permissions".into());
+                    }
                     if let ResolvedMenu::Core(menu) = resolved_menu {
                         return self.dispatch(menu, "run", &args, actor);
                     }
@@ -656,6 +787,42 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             Some(v) => {
+                // [R-01] & [V-03] Enforce RBAC policies inside the command engine so
+                // CLI, SSH, REST, ROSAPI, and WinBox Terminal cannot bypass read/write/policy boundaries.
+                let is_read_only_verb = matches!(
+                    v.as_str(),
+                    "print"
+                        | "get"
+                        | "getall"
+                        | "find"
+                        | "detail"
+                        | "count-only"
+                        | "monitor"
+                        | "export"
+                        | "ping"
+                        | "traceroute"
+                        | "torch"
+                        | "help"
+                        | "?"
+                        | "list"
+                        | "info"
+                        | "status"
+                        | "scan"
+                        | "check"
+                );
+                if !is_read_only_verb {
+                    if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
+                        return Err("not enough permissions".into());
+                    }
+                    if (menu_path == "user"
+                        || menu_path == "user/group"
+                        || menu_path.starts_with("user/"))
+                        && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+                    {
+                        return Err("not enough permissions (requires policy)".into());
+                    }
+                }
+
                 let is_mutation = matches!(
                     v.as_str(),
                     "add"
@@ -687,6 +854,22 @@ impl<B: SystemBackend> Engine<B> {
                     || menu_path.starts_with("interface/sstp-")
                     || menu_path.starts_with("interface/ovpn-");
                 let is_qos_related = menu_path.starts_with("queue/");
+
+                // [N-04] Reject short IPsec PSK secrets immediately at add/set instead of
+                // silently substituting a hardcoded fallback key.
+                if matches!(v.as_str(), "add" | "set")
+                    && matches!(menu_path.as_str(), "ip/ipsec/identity" | "ip/ipsec/peer")
+                {
+                    let (_, kv_sec) = parse_args(&args);
+                    if let Some(sec) = kv_sec.get("secret")
+                        && !sec.is_empty()
+                        && sec.len() < 12
+                    {
+                        return Err(
+                            "IPsec pre-shared key ('secret') must be at least 12 characters".into(),
+                        );
+                    }
+                }
 
                 // Enforce RouterOS 7.24.8 explicit refusal registry (zero silent ignores)
                 if matches!(v.as_str(), "add" | "set") {
@@ -811,7 +994,7 @@ impl<B: SystemBackend> Engine<B> {
                     }
                     self.record_log(
                         "system,info,account",
-                        format!("{actor} executed: {}", line.trim()),
+                        format!("{actor} executed: {}", redact_command_secrets(line.trim())),
                     );
                     self.bump_revision();
                     self.persist_if_enabled()?;
@@ -1531,6 +1714,9 @@ impl<B: SystemBackend> Engine<B> {
         if let Some(nums) = kv.get("numbers") {
             raw_tokens.push(nums.clone());
         }
+        if let Some(id) = kv.get(".id") {
+            raw_tokens.push(id.clone());
+        }
         for p in positional {
             raw_tokens.push(p.clone());
         }
@@ -1649,6 +1835,7 @@ impl<B: SystemBackend> Engine<B> {
             positional
                 .first()
                 .or_else(|| kv.get("numbers"))
+                .or_else(|| kv.get(".id"))
                 .or_else(|| kv.get("name"))
                 .ok_or_else(|| "missing item index or id".to_string())
         };
@@ -4379,6 +4566,16 @@ impl<B: SystemBackend> Engine<B> {
                 })
             }
             ("ip/route", "add") => {
+                // [O-03] Reject non-main `table=` until multi-FIB /ip/route support is wired,
+                // preventing dual-WAN routes from silently hijacking the `main` table.
+                if let Some(tbl) = kv.get("table")
+                    && !tbl.trim().is_empty()
+                    && tbl.trim() != "main"
+                {
+                    return Err(format!(
+                        "refused: property 'table={tbl}' on '/ip/route' is not yet supported (use 'main' or /routing/rule)"
+                    ));
+                }
                 let dst = kv
                     .get("dst-address")
                     .cloned()
@@ -4404,6 +4601,14 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(ret_output(id))
             }
             ("ip/route", "set") => {
+                if let Some(tbl) = kv.get("table")
+                    && !tbl.trim().is_empty()
+                    && tbl.trim() != "main"
+                {
+                    return Err(format!(
+                        "refused: property 'table={tbl}' on '/ip/route' is not yet supported"
+                    ));
+                }
                 let printed = self.dispatch(menu, "print", &[], actor)?;
                 let targets = self.resolve_targets(&positional, &kv, &printed.rows, false)?;
                 let dst = kv.get("dst-address").cloned();
@@ -4528,9 +4733,27 @@ impl<B: SystemBackend> Engine<B> {
                     .get("interface")
                     .ok_or("missing parameter 'interface'")?
                     .clone();
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self.backend.add_arp(address, mac, iface, comment)?;
+                if disabled {
+                    self.backend.set_arp_disabled(&id, true)?;
+                }
                 Ok(ret_output(id))
+            }
+            ("ip/arp", "enable") => {
+                self.backend.set_arp_disabled(sel_arg()?, false)?;
+                Ok(CommandOutput::empty())
+            }
+            ("ip/arp", "disable") => {
+                self.backend.set_arp_disabled(sel_arg()?, true)?;
+                Ok(CommandOutput::empty())
             }
             ("ip/arp", "remove") => {
                 self.backend.remove_arp(sel_arg()?)?;
@@ -4603,6 +4826,11 @@ impl<B: SystemBackend> Engine<B> {
                     row.insert(".id".into(), a.id.clone());
                     row.insert("address".into(), a.address.clone());
                     row.insert("interface".into(), a.interface.clone());
+                    row.insert(
+                        "disabled".into(),
+                        if a.disabled { "yes" } else { "no" }.into(),
+                    );
+                    row.insert("comment".into(), a.comment.clone());
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -4619,9 +4847,63 @@ impl<B: SystemBackend> Engine<B> {
                     .get("interface")
                     .ok_or("missing parameter 'interface'")?
                     .clone();
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self.backend.add_ipv6_address(address, interface, comment)?;
+                if disabled {
+                    self.backend.set_ipv6_address_disabled(&id, true)?;
+                }
                 Ok(ret_output(id))
+            }
+            ("ipv6/address", "set") => {
+                let sel = sel_arg()?;
+                let list = self.backend.list_ipv6_addresses();
+                let cur = if let Ok(idx) = sel.parse::<usize>() {
+                    list.get(idx).cloned()
+                } else {
+                    list.into_iter()
+                        .find(|a| a.id == *sel || a.address == *sel)
+                }
+                .ok_or_else(|| format!("no such ipv6 address '{sel}'"))?;
+                let new_addr = kv
+                    .get("address")
+                    .cloned()
+                    .unwrap_or_else(|| cur.address.clone());
+                let new_iface = kv
+                    .get("interface")
+                    .cloned()
+                    .unwrap_or_else(|| cur.interface.clone());
+                let new_comment = kv
+                    .get("comment")
+                    .cloned()
+                    .unwrap_or_else(|| cur.comment.clone());
+                let new_disabled = if let Some(d) = kv.get("disabled") {
+                    Value::parse_bool(d).ok_or_else(|| format!("invalid boolean '{d}'"))?
+                } else {
+                    cur.disabled
+                };
+                if new_addr != cur.address
+                    || new_iface != cur.interface
+                    || new_comment != cur.comment
+                {
+                    self.backend.remove_ipv6_address(&cur.id)?;
+                    let new_id = self
+                        .backend
+                        .add_ipv6_address(new_addr, new_iface, new_comment)?;
+                    if new_disabled {
+                        self.backend.set_ipv6_address_disabled(&new_id, true)?;
+                    }
+                } else if new_disabled != cur.disabled {
+                    self.backend
+                        .set_ipv6_address_disabled(&cur.id, new_disabled)?;
+                }
+                Ok(CommandOutput::empty())
             }
             ("ipv6/address", "remove") => {
                 self.backend.remove_ipv6_address(sel_arg()?)?;
@@ -4674,10 +4956,20 @@ impl<B: SystemBackend> Engine<B> {
                     .map(|d| d.parse().map_err(|_| format!("invalid distance '{d}'")))
                     .transpose()?
                     .unwrap_or(1);
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self
                     .backend
                     .add_ipv6_route(dst, gateway, distance, comment)?;
+                if disabled {
+                    self.backend.set_ipv6_route_disabled(&id, true)?;
+                }
                 Ok(ret_output(id))
             }
             ("ipv6/route", "remove") => {
@@ -4713,6 +5005,9 @@ impl<B: SystemBackend> Engine<B> {
                         format!(" {}", extra.join(" "))
                     };
                     let (pkts, bytes) = counters.get(&r.id).copied().unwrap_or((0, 0));
+                    if !r.comment.is_empty() {
+                        lines.push(format!(" ;;; {}", r.comment));
+                    }
                     lines.push(format!(
                         " {:<2} {} chain={} action={}{} packets={} bytes={}",
                         i, flag, r.chain, r.action, extra_str, pkts, bytes
@@ -4721,6 +5016,13 @@ impl<B: SystemBackend> Engine<B> {
                     row.insert(".id".into(), r.id.clone());
                     row.insert("chain".into(), r.chain.clone());
                     row.insert("action".into(), r.action.clone());
+                    row.insert(
+                        "disabled".into(),
+                        if r.disabled { "yes" } else { "no" }.into(),
+                    );
+                    if !r.comment.is_empty() {
+                        row.insert("comment".into(), r.comment.clone());
+                    }
                     row.insert("packets".into(), pkts.to_string());
                     row.insert("bytes".into(), bytes.to_string());
                     for (k, v) in &r.params {
@@ -4762,13 +5064,36 @@ impl<B: SystemBackend> Engine<B> {
                 let chain = kv.get("chain").ok_or("missing parameter 'chain'")?.clone();
                 let action = kv.get("action").cloned().unwrap_or_else(|| "accept".into());
                 let comment = kv.get("comment").cloned().unwrap_or_default();
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                let place_before = kv.get("place-before").cloned();
                 let mut params = kv.clone();
-                params.remove("chain");
-                params.remove("action");
-                params.remove("comment");
+                for k in ["chain", "action", "comment", "disabled", "place-before"] {
+                    params.remove(k);
+                }
+                openros_firewall::validate_firewall_params(&params)?;
                 let id = self
                     .backend
                     .add_firewall_rule(table, chain, action, params, comment)?;
+                if disabled {
+                    self.backend.set_firewall_rule_disabled(table, &id, true)?;
+                }
+                if let Some(dest) = place_before {
+                    let rules = self.backend.list_firewall_rules(table);
+                    let dest_idx = if let Ok(n) = dest.parse::<usize>() {
+                        n
+                    } else if let Some(pos) = rules.iter().position(|r| r.id == dest) {
+                        pos
+                    } else {
+                        return Err(format!("invalid place-before target '{dest}'"));
+                    };
+                    self.backend.move_firewall_rule(table, &id, dest_idx)?;
+                }
                 Ok(ret_output(id))
             }
             (
@@ -4788,9 +5113,10 @@ impl<B: SystemBackend> Engine<B> {
                     })
                     .transpose()?;
                 let mut params = kv.clone();
-                for k in ["numbers", "chain", "action", "comment", "disabled"] {
+                for k in ["numbers", ".id", "chain", "action", "comment", "disabled"] {
                     params.remove(k);
                 }
+                openros_firewall::validate_firewall_params(&params)?;
                 for t in targets {
                     self.backend.set_firewall_rule(
                         table,
@@ -4924,8 +5250,18 @@ impl<B: SystemBackend> Engine<B> {
                     .get("address")
                     .ok_or("missing parameter 'address'")?
                     .clone();
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self.backend.add_address_list(list, address, comment)?;
+                if disabled {
+                    self.backend.set_address_list_disabled(&id, true)?;
+                }
                 Ok(ret_output(id))
             }
             ("ip/firewall/address-list", "remove") => {
@@ -5089,20 +5425,21 @@ impl<B: SystemBackend> Engine<B> {
                     .get("use-peer-dns")
                     .and_then(|v| Value::parse_bool(v))
                     .unwrap_or(true);
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
-                let id = self.backend.add_dhcp_client(
+                let id = self.backend.add_dhcp_client_with_disabled(
                     interface,
                     add_default_route,
                     use_peer_dns,
+                    disabled,
                     comment,
                 )?;
-                if kv
-                    .get("disabled")
-                    .and_then(|v| Value::parse_bool(v))
-                    .unwrap_or(false)
-                {
-                    self.backend.set_dhcp_client_disabled(&id, true)?;
-                }
                 Ok(ret_output(id))
             }
             ("ip/dhcp-client", "set") => {
@@ -5498,9 +5835,45 @@ impl<B: SystemBackend> Engine<B> {
                     .get("type")
                     .cloned()
                     .unwrap_or_else(|| if address.contains(':') { "AAAA" } else { "A" }.into());
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self.backend.add_dns_static(name, address, rtype, comment)?;
+                if disabled {
+                    self.backend
+                        .set_dns_static(&id, None, None, Some(true), None)?;
+                }
                 Ok(ret_output(id))
+            }
+            ("ip/dns/static", "set") => {
+                let sel = sel_arg()?;
+                let name = kv.get("name").cloned();
+                let address = kv.get("address").cloned();
+                let disabled = kv
+                    .get("disabled")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?;
+                let comment = kv.get("comment").cloned();
+                self.backend
+                    .set_dns_static(sel, name, address, disabled, comment)?;
+                Ok(CommandOutput::empty())
+            }
+            ("ip/dns/static", "enable") => {
+                self.backend
+                    .set_dns_static(sel_arg()?, None, None, Some(false), None)?;
+                Ok(CommandOutput::empty())
+            }
+            ("ip/dns/static", "disable") => {
+                self.backend
+                    .set_dns_static(sel_arg()?, None, None, Some(true), None)?;
+                Ok(CommandOutput::empty())
             }
             ("ip/dns/static", "remove") => {
                 self.backend.remove_dns_static(sel_arg()?)?;
@@ -8791,10 +9164,45 @@ fn apply_swanctl_from_tables(
     let prof_rows = tables.get("ip/ipsec/profile").cloned().unwrap_or_default();
     let prop_rows = tables.get("ip/ipsec/proposal").cloned().unwrap_or_default();
 
+    let is_disabled = |row: &BTreeMap<String, String>| {
+        matches!(row.get("disabled").map(String::as_str), Some("yes" | "true"))
+    };
+
+    let resolve_esp_prop = |pol: &BTreeMap<String, String>| -> String {
+        pol.get("proposal")
+            .map(String::as_str)
+            .and_then(|pname| {
+                prop_rows
+                    .iter()
+                    .find(|pr| pr.get("name").map(String::as_str) == Some(pname))
+            })
+            .map(|pr| {
+                let enc = pr
+                    .get("enc-algorithms")
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| match s.trim() {
+                        "aes-256-gcm" => "aes256gcm16".to_string(),
+                        "aes-128-gcm" => "aes128gcm16".to_string(),
+                        "aes-256-cbc" => "aes256-sha256".to_string(),
+                        "aes-128-cbc" => "aes128-sha256".to_string(),
+                        other => other.replace('-', ""),
+                    })
+                    .unwrap_or_else(|| "aes256gcm16".into());
+                let pfs = pr.get("pfs-group").map(String::as_str).unwrap_or("modp2048");
+                if pfs == "none" {
+                    enc
+                } else {
+                    format!("{enc}-{pfs}")
+                }
+            })
+            .unwrap_or_else(|| "aes256gcm16-modp2048".into())
+    };
+
     let mut peers = Vec::new();
+    let mut inactive_peer_names = Vec::new();
     for r in &peer_rows {
         let name = r.get("name").cloned().unwrap_or_else(|| "peer1".into());
-        let disabled = r.get("disabled").map(String::as_str) == Some("yes");
+        let disabled = is_disabled(r);
         let raw_remote = r.get("address").cloned().unwrap_or_default();
         let remote = raw_remote
             .split('/')
@@ -8805,6 +9213,44 @@ fn apply_swanctl_from_tables(
         if remote.is_empty() || remote.parse::<std::net::IpAddr>().is_err() {
             continue;
         }
+        if disabled {
+            inactive_peer_names.push(name);
+            continue;
+        }
+        // [N-03] Require an active (non-disabled) identity for this peer (or explicit peer secret)
+        let active_id = id_rows
+            .iter()
+            .find(|i| i.get("peer").map(String::as_str) == Some(name.as_str()) && !is_disabled(i));
+        let psk = active_id
+            .and_then(|i| i.get("secret").cloned())
+            .or_else(|| r.get("secret").cloned())
+            .unwrap_or_default();
+        if psk.is_empty() {
+            // [N-03] & [N-04] Never fall back to a public default PSK; skip peers without an active identity/secret
+            inactive_peer_names.push(name);
+            continue;
+        }
+        if psk.len() < 12 {
+            return Err(format!(
+                "IPsec peer '{name}' pre-shared key must be at least 12 characters"
+            ));
+        }
+
+        // [N-03] & [N-05] Collect ALL active policies for this peer; if policies exist but all are disabled, skip peer
+        let all_peer_pols: Vec<&BTreeMap<String, String>> = pol_rows
+            .iter()
+            .filter(|p| p.get("peer").map(String::as_str) == Some(name.as_str()))
+            .collect();
+        let active_pols: Vec<&BTreeMap<String, String>> = all_peer_pols
+            .iter()
+            .copied()
+            .filter(|p| !is_disabled(p))
+            .collect();
+        if !all_peer_pols.is_empty() && active_pols.is_empty() {
+            inactive_peer_names.push(name);
+            continue;
+        }
+
         let local = r
             .get("local-address")
             .map(|s| s.split('/').next().unwrap_or(s).trim().to_string())
@@ -8833,59 +9279,55 @@ fn apply_swanctl_from_tables(
                 format!("{enc}-{hash}-{dh}")
             })
             .unwrap_or_else(|| "aes256gcm16-prfsha256-modp2048".into());
-        let id_row = id_rows
-            .iter()
-            .find(|i| i.get("peer").map(String::as_str) == Some(name.as_str()));
-        let psk = id_row
-            .and_then(|i| i.get("secret").cloned())
-            .or_else(|| r.get("secret").cloned())
-            .filter(|s| s.len() >= 12)
-            .unwrap_or_else(|| "openros-default-ikev2-psk".into());
-        let pol_row = pol_rows
-            .iter()
-            .find(|p| p.get("peer").map(String::as_str) == Some(name.as_str()));
-        let esp_prop = pol_row
-            .and_then(|p| p.get("proposal").map(String::as_str))
-            .and_then(|pname| {
-                prop_rows
-                    .iter()
-                    .find(|pr| pr.get("name").map(String::as_str) == Some(pname))
-            })
-            .map(|pr| {
-                let enc = pr
-                    .get("enc-algorithms")
-                    .and_then(|s| s.split(',').next())
-                    .map(|s| match s.trim() {
-                        "aes-256-gcm" => "aes256gcm16".to_string(),
-                        "aes-128-gcm" => "aes128gcm16".to_string(),
-                        "aes-256-cbc" => "aes256-sha256".to_string(),
-                        "aes-128-cbc" => "aes128-sha256".to_string(),
-                        other => other.replace('-', ""),
-                    })
-                    .unwrap_or_else(|| "aes256gcm16".into());
-                let pfs = pr.get("pfs-group").map(String::as_str).unwrap_or("modp2048");
-                if pfs == "none" {
-                    enc
-                } else {
-                    format!("{enc}-{pfs}")
-                }
-            })
+
+        let children: Vec<openros_vpn::IpsecChild> = if active_pols.is_empty() {
+            Vec::new()
+        } else {
+            active_pols
+                .iter()
+                .enumerate()
+                .map(|(idx, pol)| openros_vpn::IpsecChild {
+                    name: if idx == 0 {
+                        name.clone()
+                    } else {
+                        format!("{name}-p{}", idx + 1)
+                    },
+                    local_ts: pol
+                        .get("src-address")
+                        .cloned()
+                        .unwrap_or_else(|| "0.0.0.0/0".into()),
+                    remote_ts: pol
+                        .get("dst-address")
+                        .cloned()
+                        .unwrap_or_else(|| "0.0.0.0/0".into()),
+                    esp_proposal: resolve_esp_prop(pol),
+                })
+                .collect()
+        };
+        let first_esp = children
+            .first()
+            .map(|c| c.esp_proposal.clone())
             .unwrap_or_else(|| "aes256gcm16-modp2048".into());
+        let first_local = children
+            .first()
+            .map(|c| c.local_ts.clone())
+            .unwrap_or_else(|| "0.0.0.0/0".into());
+        let first_remote = children
+            .first()
+            .map(|c| c.remote_ts.clone())
+            .unwrap_or_else(|| "0.0.0.0/0".into());
 
         peers.push(openros_vpn::IpsecPeer {
             name: name.clone(),
             remote_address: remote,
             local_address: local,
             ike_proposal: ike_prop,
-            esp_proposal: esp_prop,
+            esp_proposal: first_esp,
             psk,
-            local_ts: pol_row
-                .and_then(|p| p.get("src-address").cloned())
-                .unwrap_or_else(|| "0.0.0.0/0".into()),
-            remote_ts: pol_row
-                .and_then(|p| p.get("dst-address").cloned())
-                .unwrap_or_else(|| "0.0.0.0/0".into()),
-            disabled,
+            local_ts: first_local,
+            remote_ts: first_remote,
+            children,
+            disabled: false,
         });
     }
 
@@ -8900,6 +9342,15 @@ fn apply_swanctl_from_tables(
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
+        // [N-03] Terminate active SAs for peers whose peer/identity/policies were disabled
+        for dead in &inactive_peer_names {
+            let _ = std::process::Command::new("/usr/sbin/swanctl")
+                .args(["--terminate", "--ike", dead])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     }
     Ok(conf)
 }
@@ -10449,6 +10900,161 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
         out.push(cur);
     }
     Ok(out)
+}
+
+fn is_secret_param_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "password"
+            | "secret"
+            | "secrets"
+            | "shared-secret"
+            | "pre-shared-key"
+            | "preshared-key"
+            | "private-key"
+            | "passphrase"
+            | "wpa-pre-shared-key"
+            | "wpa2-pre-shared-key"
+            | "authentication-password"
+            | "encryption-password"
+            | "auth-password"
+            | "enc-password"
+            | "key"
+            | "token"
+            | "api-key"
+            | "psk"
+    ) || k.ends_with("-password")
+        || k.ends_with("-secret")
+        || k.ends_with("-key")
+}
+
+/// Redact sensitive parameter values (passwords, PSKs, secrets, private keys) before recording
+/// an executed CLI line in `/log` so read-only users and remote syslog cannot recover secrets.
+fn redact_command_secrets(line: &str) -> String {
+    let Ok(tokens) = tokenize(line) else {
+        // Fallback line-level scan if quotes are malformed
+        return line
+            .split_whitespace()
+            .map(|tok| {
+                if let Some((k, _)) = tok.split_once('=')
+                    && is_secret_param_key(k)
+                {
+                    format!("{k}=***")
+                } else {
+                    tok.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    };
+    tokens
+        .into_iter()
+        .map(|tok| {
+            if let Some((k, _)) = tok.split_once('=')
+                && is_secret_param_key(k)
+            {
+                format!("{k}=***")
+            } else if tok.contains(' ') {
+                format!("\"{tok}\"")
+            } else {
+                tok
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Check whether `peer` matches a single IP address or CIDR prefix (IPv4 or IPv6,
+/// automatically unwrapping IPv4-mapped IPv6 `::ffff:a.b.c.d` addresses).
+pub fn peer_ip_matches_cidr(peer: std::net::IpAddr, cidr: &str) -> bool {
+    let cidr = cidr.trim();
+    if cidr.is_empty() || cidr == "0.0.0.0/0" || cidr == "::/0" {
+        return true;
+    }
+    let peer = match peer {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        other => other,
+    };
+    let (net_str, prefix_opt) = match cidr.split_once('/') {
+        Some((n, p)) => (n.trim(), Some(p.trim())),
+        None => (cidr, None),
+    };
+    let Ok(net_ip) = net_str.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match (peer, net_ip) {
+        (std::net::IpAddr::V4(p4), std::net::IpAddr::V4(n4)) => {
+            let prefix: u32 = match prefix_opt {
+                Some(ps) => match ps.parse::<u32>() {
+                    Ok(v) if v <= 32 => v,
+                    _ => return false,
+                },
+                None => 32,
+            };
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                u32::MAX.checked_shl(32 - prefix).unwrap_or(0)
+            };
+            (u32::from(p4) & mask) == (u32::from(n4) & mask)
+        }
+        (std::net::IpAddr::V6(p6), std::net::IpAddr::V6(n6)) => {
+            let prefix: u32 = match prefix_opt {
+                Some(ps) => match ps.parse::<u32>() {
+                    Ok(v) if v <= 128 => v,
+                    _ => return false,
+                },
+                None => 128,
+            };
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                u128::MAX.checked_shl(128 - prefix).unwrap_or(0)
+            };
+            (u128::from(p6) & mask) == (u128::from(n6) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Shared `/ip service` access-control check for all management listeners (`winbox`, `api`,
+/// `api-ssl`, `www`, `www-ssl`, `ssh`).
+/// Returns `false` if the service is disabled or if `address=` is configured and `peer` is not
+/// in any of the allowed CIDRs/IPs. Loopback peers are always permitted.
+pub fn service_allows_peer(
+    services: &[BTreeMap<String, String>],
+    service_name: &str,
+    peer: std::net::IpAddr,
+) -> bool {
+    if peer.is_loopback() {
+        return true;
+    }
+    let Some(row) = services
+        .iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(service_name))
+    else {
+        return true;
+    };
+    if row.get("disabled").map(String::as_str) == Some("yes") {
+        return false;
+    }
+    let addr_raw = row.get("address").map(String::as_str).unwrap_or("").trim();
+    if addr_raw.is_empty() {
+        return true;
+    }
+    let cidrs: Vec<&str> = addr_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cidrs.is_empty() {
+        return true;
+    }
+    cidrs.iter().any(|c| peer_ip_matches_cidr(peer, c))
 }
 
 #[cfg(test)]
