@@ -4217,10 +4217,14 @@ pub(crate) fn handle_logging_rules<B: SystemBackend>(
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|id| {
-                            ROUTEROS_LOG_TOPICS
-                                .iter()
-                                .find(|(tid, _)| tid == id)
-                                .map(|(_, n)| *n)
+                            if *id == 0 {
+                                Some("all")
+                            } else {
+                                ROUTEROS_LOG_TOPICS
+                                    .iter()
+                                    .find(|(tid, _)| tid == id)
+                                    .map(|(_, n)| *n)
+                            }
                         })
                         .collect::<Vec<_>>()
                         .join(",")
