@@ -634,8 +634,13 @@ chmod +x "$ROOTFS_DIR/bin/openrosd-ssh-shell"
 
 # BusyBox udhcpc hook script for /ip/dhcp-client
 # Never flush the interface (preserves all manually configured static IPv4/IPv6 addresses & routes).
+# Note: BusyBox sh (FEATURE_SH_STANDALONE) invokes its built-in `ip` applet for unqualified `ip`,
+# which rejects named `proto dhcp` ("invalid argument 'dhcp' to 'protocol'"). Always use numeric
+# `proto 16` (RTPROT_DHCP) and prefer /sbin/ip (iproute2) when present.
 cat > "$ROOTFS_DIR/sbin/openros-dhcp-hook" <<'EOF'
 #!/bin/sh
+IP_BIN="/sbin/ip"
+[ -x "$IP_BIN" ] || IP_BIN="ip"
 CFG="/run/openros-dhcp-${interface}.cfg"
 STATE="/run/openros-dhcp-${interface}.state"
 ADD_DEFAULT_ROUTE=yes
@@ -661,31 +666,32 @@ case "$1" in
     deconfig)
         # Only remove the previous DHCP-acquired address & DHCP route — never flush static IPs!
         if [ -n "$OLD_ADDR" ] && ! is_static_addr "$OLD_ADDR"; then
-            ip addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
+            "$IP_BIN" addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
         fi
         if [ -n "$OLD_GW" ]; then
-            ip route del default via "$OLD_GW" dev "$interface" proto dhcp 2>/dev/null || \
-            ip route del default via "$OLD_GW" dev "$interface" metric 1 2>/dev/null || true
+            "$IP_BIN" route del default via "$OLD_GW" dev "$interface" proto 16 2>/dev/null || \
+            "$IP_BIN" route del default via "$OLD_GW" dev "$interface" metric 1 2>/dev/null || true
         fi
-        ip link set "$interface" up 2>/dev/null || true
+        "$IP_BIN" link set "$interface" up 2>/dev/null || true
         printf 'status=searching\naddress=\ngateway=\n' > "$STATE"
         ;;
     bound|renew)
         MASK="${mask:-${subnet:-24}}"
         NEW_ADDR="${ip}/${MASK}"
-        ip link set "$interface" up 2>/dev/null || true
+        "$IP_BIN" link set "$interface" up 2>/dev/null || true
         if [ -n "$OLD_ADDR" ] && [ "$OLD_ADDR" != "$NEW_ADDR" ] && ! is_static_addr "$OLD_ADDR"; then
-            ip addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
+            "$IP_BIN" addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
         fi
-        ip addr replace "$NEW_ADDR" dev "$interface" 2>/dev/null || true
+        "$IP_BIN" addr replace "$NEW_ADDR" dev "$interface" 2>/dev/null || true
         GW=""
         if [ -n "$router" ]; then
             GW="$(echo "$router" | awk '{print $1}')"
             if [ "$ADD_DEFAULT_ROUTE" = "yes" ]; then
                 if [ -n "$OLD_GW" ] && [ "$OLD_GW" != "$GW" ]; then
-                    ip route del default via "$OLD_GW" dev "$interface" proto dhcp 2>/dev/null || true
+                    "$IP_BIN" route del default via "$OLD_GW" dev "$interface" proto 16 2>/dev/null || true
                 fi
-                ip route replace default via "$GW" dev "$interface" proto dhcp metric 1 2>/dev/null || true
+                "$IP_BIN" route replace default via "$GW" dev "$interface" proto 16 metric 1 2>/dev/null || \
+                "$IP_BIN" route replace default via "$GW" dev "$interface" proto 16 metric 1 onlink 2>/dev/null || true
             fi
         fi
         if [ "$USE_PEER_DNS" = "yes" ] && [ -n "$dns" ]; then

@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.5.9-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.5.10-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -22,6 +22,8 @@
 
 ## What's New (v0.5.x Milestone)
 
+- **DHCP Client Default Route Fix (`v0.5.10` — fixes [#2](https://github.com/dionipe/OpenROS-Rust/issues/2))**:
+  - Fixed `/sbin/openros-dhcp-hook` (and `openros-sys` fallback hook + `stop_udhcpc`) failing silently under BusyBox `sh` (`FEATURE_SH_STANDALONE` built-in `ip` applet rejected named `proto dhcp`) so DHCP Client with `add-default-route=yes` (default) now reliably installs `0.0.0.0/0` (`proto 16` / `RTPROT_DHCP`, `D` dynamic) into `/ip route` and cleans it up cleanly on release/remove.
 - **REST Security Patch (`v0.5.9` — fixes [#1](https://github.com/dionipe/OpenROS-Rust/issues/1))**:
   - Unified all `/rest/*` and `POST /rest/exec/stream` security checks behind a single `authorize_rest_request` guard so brute-force lockout (`429 Too Many Requests`, shared across all REST endpoints) and `/ip service` CIDR whitelists can never be bypassed via streaming exec.
   - Enforced per-service CIDR whitelisting (`www` vs `www-ssl`) so restricting `/ip service set www address=...` is never bypassed by the default `0.0.0.0/0` on `www-ssl`.
@@ -103,7 +105,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.5.9)
+├── Cargo.toml                    # Cargo workspace (v0.5.10)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend

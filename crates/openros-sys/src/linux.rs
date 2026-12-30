@@ -3611,6 +3611,8 @@ pub mod native {
         }
         let fallback = "/run/openros-dhcp-hook.sh";
         let script = r#"#!/bin/sh
+IP_BIN="/sbin/ip"
+[ -x "$IP_BIN" ] || IP_BIN="ip"
 CFG="/run/openros-dhcp-${interface}.cfg"
 STATE="/run/openros-dhcp-${interface}.state"
 ADD_DEFAULT_ROUTE=yes
@@ -3635,31 +3637,32 @@ is_static_addr() {
 case "$1" in
   deconfig)
     if [ -n "$OLD_ADDR" ] && ! is_static_addr "$OLD_ADDR"; then
-      ip addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
+      "$IP_BIN" addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
     fi
     if [ -n "$OLD_GW" ]; then
-      ip route del default via "$OLD_GW" dev "$interface" proto dhcp 2>/dev/null || \
-      ip route del default via "$OLD_GW" dev "$interface" metric 1 2>/dev/null || true
+      "$IP_BIN" route del default via "$OLD_GW" dev "$interface" proto 16 2>/dev/null || \
+      "$IP_BIN" route del default via "$OLD_GW" dev "$interface" metric 1 2>/dev/null || true
     fi
-    ip link set "$interface" up 2>/dev/null || true
+    "$IP_BIN" link set "$interface" up 2>/dev/null || true
     printf 'status=searching\naddress=\ngateway=\n' > "$STATE"
     ;;
   bound|renew)
     MASK="${mask:-${subnet:-24}}"
     NEW_ADDR="${ip}/${MASK}"
-    ip link set "$interface" up 2>/dev/null || true
+    "$IP_BIN" link set "$interface" up 2>/dev/null || true
     if [ -n "$OLD_ADDR" ] && [ "$OLD_ADDR" != "$NEW_ADDR" ] && ! is_static_addr "$OLD_ADDR"; then
-      ip addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
+      "$IP_BIN" addr del "$OLD_ADDR" dev "$interface" 2>/dev/null || true
     fi
-    ip addr replace "$NEW_ADDR" dev "$interface" 2>/dev/null || true
+    "$IP_BIN" addr replace "$NEW_ADDR" dev "$interface" 2>/dev/null || true
     GW=""
     if [ -n "$router" ]; then
       GW="$(echo "$router" | awk '{print $1}')"
       if [ "$ADD_DEFAULT_ROUTE" = "yes" ]; then
         if [ -n "$OLD_GW" ] && [ "$OLD_GW" != "$GW" ]; then
-          ip route del default via "$OLD_GW" dev "$interface" proto dhcp 2>/dev/null || true
+          "$IP_BIN" route del default via "$OLD_GW" dev "$interface" proto 16 2>/dev/null || true
         fi
-        ip route replace default via "$GW" dev "$interface" proto dhcp metric 1 2>/dev/null || true
+        "$IP_BIN" route replace default via "$GW" dev "$interface" proto 16 metric 1 2>/dev/null || \
+        "$IP_BIN" route replace default via "$GW" dev "$interface" proto 16 metric 1 onlink 2>/dev/null || true
       fi
     fi
     if [ "$USE_PEER_DNS" = "yes" ] && [ -n "$dns" ]; then
@@ -3767,7 +3770,21 @@ exit 0
     }
 
     fn stop_udhcpc(iface: &str) {
-        let _ = signal_udhcpc(iface, "-TERM");
+        if signal_udhcpc(iface, "-TERM") {
+            // Wait briefly for udhcpc -R to finish its deconfig hook before cleanup/restart
+            if let Ok(pid_raw) = fs::read_to_string(dhcp_pid_path(iface)) {
+                let pid = pid_raw.trim();
+                if !pid.is_empty() {
+                    let proc_path = format!("/proc/{pid}");
+                    for _ in 0..10 {
+                        if !Path::new(&proc_path).exists() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+        }
         // Clean up only the DHCP-acquired address & DHCP route (preserving all static IPs)
         let static_addrs: Vec<String> = fs::read_to_string(dhcp_cfg_path(iface))
             .ok()
@@ -3804,7 +3821,7 @@ exit 0
             if !old_gw.is_empty() {
                 let _ = std::process::Command::new("ip")
                     .args([
-                        "route", "del", "default", "via", &old_gw, "dev", iface, "proto", "dhcp",
+                        "route", "del", "default", "via", &old_gw, "dev", iface, "proto", "16",
                     ])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
