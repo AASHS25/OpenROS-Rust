@@ -22,6 +22,9 @@
 
 ## What's New (v0.5.x Milestone)
 
+- **REST Security Patch (`v0.5.9` — fixes [#1](https://github.com/dionipe/OpenROS-Rust/issues/1))**:
+  - Unified all `/rest/*` and `POST /rest/exec/stream` security checks behind a single `authorize_rest_request` guard so brute-force lockout (`429 Too Many Requests`, shared across all REST endpoints) and `/ip service` CIDR whitelists can never be bypassed via streaming exec.
+  - Enforced per-service CIDR whitelisting (`www` vs `www-ssl`) so restricting `/ip service set www address=...` is never bypassed by the default `0.0.0.0/0` on `www-ssl`.
 - **Cloud Image (`.qcow2`), Native Cloud-Init & Deterministic CGNAT PBA (`v0.5.1`–`v0.5.8`)**:
   - **Hybrid BIOS + UEFI Cloud Image (`openros-rust-0.5.8-x86_64.qcow2`)** with bundled **QEMU Guest Agent (`qemu-ga`)** and automatic `/rw` disk expansion (`resize2fs`) for Proxmox VE, IDVE, KVM/QEMU, OpenStack, and CloudStack.
   - **Native Python-less Cloud-Init (NoCloud / ConfigDrive)**: applies hostname, users (`passwd` SHA-512 `$6$` & `plain_text_passwd`), SSH `authorized_keys` (including line-wrapped multi-line RSA/ED25519 keys), static IPv4 / gateway / DNS (v1 & v2 Netplan), and default DHCP Client ON on `ether1`.

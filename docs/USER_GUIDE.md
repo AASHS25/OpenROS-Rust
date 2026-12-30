@@ -40,9 +40,9 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 
 ### Instalasi Cloud Image (`.qcow2` + Cloud-Init — Proxmox VE / IDVE / KVM)
 
-OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.5.8-x86_64.qcow2`, Hybrid BIOS + UEFI, dilengkapi **QEMU Guest Agent** dan auto-resize partisi `/rw`):
+OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.5.9-x86_64.qcow2`, Hybrid BIOS + UEFI, dilengkapi **QEMU Guest Agent** dan auto-resize partisi `/rw`):
 
-1. Unduh `openros-rust-0.5.8-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
+1. Unduh `openros-rust-0.5.9-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
 2. Pasang drive **Cloud-Init (`cidata` / `config-2`)** dan atur hostname, user, password, SSH public key, serta konfigurasi IP statis / DHCP (mendukung Cloud-Init v1 maupun Netplan v2). Jika tidak ada konfigurasi IP, DHCP Client otomatis aktif di `ether1`.
 3. Boot VM — akses SSH (menggunakan password maupun SSH key) dan WebFig langsung aktif sesuai parameter Cloud-Init.
 4. **Catatan Login WinBox 4 pada Cloud-Init (`$6$` hash)**:
@@ -277,12 +277,13 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system
 
 ---
 
-## 11. Security Hardening, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.5.0)
+## 11. Security Hardening, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.5.9)
 
-- **Public-IP Hardening (v0.5.0)**:
+- **Public-IP Hardening (`v0.5.0`–`v0.5.9`)**:
   - Akun `root` SSH terkunci permanen (`/sbin/nologin` + Dropbear `-w`); blank password (`-B`) otomatis dimatikan begitu password `admin` diset.
   - Shell escape (`!cmd` / `sh`) dimatikan secara default (opt-in hanya via `/rw/etc/openros/allow-shell-escape`); gunakan perintah native live-stream PTY: `/ping`, `/traceroute`, `/tool iperf3 <host> [time=10] [parallel=4]`.
-  - Brute-force lockout (5× gagal login → ban 300 detik / HTTP 429), CIDR whitelist enforcement di `/ip service` (`www`/`www-ssl`) dan `/graphs/` (`allow-address`), serta kernel sysctl hardening (`tcp_syncookies=1`, `rp_filter=2`, no redirects/source-route).
+  - **Unified REST Security Guard (`v0.5.9`)**: brute-force lockout (5× gagal login → ban 300 detik / HTTP 429) dan CIDR whitelist enforcement `/ip service` diterapkan secara terpusat di seluruh endpoint `/rest/*` termasuk `POST /rest/exec/stream`, dengan pemisahan aturan per-service (`www` vs `www-ssl`) agar `0.0.0.0/0` pada `www-ssl` tidak meloloskan pembatasan `www` (serta `allow-address` pada `/graphs/`).
+  - Kernel sysctl hardening otomatis saat boot (`tcp_syncookies=1`, `rp_filter=2`, no redirects/source-route).
 - **Portal Web Terintegrasi (Top Bar & Sidebar WebFig)**:
   - **MRTG / Graphing**: `http://<router-ip>/graphs/` (alias `/graph`, `/mrtg`) & **Tools → Graphing (MRTG)** di WebFig / WinBox 4 (`[25, 1..=10]`).
   - **User Manager**: `http://<router-ip>/userman` (alias `/um`) untuk Admin Management & Customer Self-Service.

@@ -987,11 +987,11 @@
         <p>
           Mulai <strong>v0.4.11</strong>, setiap image OpenROS-Rust menanamkan <strong>CycloneDX 1.5 SBOM</strong> (<code>/etc/openros/sbom.json</code>) yang memetakan seluruh <strong>Rust crates</strong> (<code>Cargo.lock</code>), <strong>daemon &amp; shared library sistem</strong> (<code>openssl</code>, <code>curl</code>, <code>glibc</code>, <code>dropbear</code>, <code>bird3</code>, <code>frr</code>, <code>accel-ppp</code>, <code>strongswan</code>, <code>nftables</code>, dll.), serta <strong>Linux 7.3 LTS Kernel</strong>.
         </p>
-        <h3>Public-IP Security Hardening (v0.5.0)</h3>
+        <h3>Public-IP Security Hardening (v0.5.0–v0.5.9)</h3>
         <ul>
           <li><strong>SSH Root Lock &amp; Blank-Password Guard</strong>: Akun <code>root</code> terkunci permanen (<code>/sbin/nologin</code> + Dropbear <code>-w</code>); login SSH tanpa password (<code>-B</code>) otomatis dinonaktifkan segera setelah password <code>admin</code> diset.</li>
           <li><strong>Zero Default Shell Escape + Native <code>/tool iperf3</code></strong>: Perintah <code>!cmd</code> dan <code>sh</code> dimatikan secara default (opt-in hanya via <code>/rw/etc/openros/allow-shell-escape</code>). Gunakan perintah native live-stream PTY seperti <code>/ping</code>, <code>/traceroute</code>, dan <code>/tool iperf3 &lt;host&gt;</code>.</li>
-          <li><strong>Brute-Force Lockout &amp; CIDR Whitelist</strong>: 5× gagal login beruntun memblokir IP sumber selama 300 detik (<code>HTTP 429</code>); CIDR <code>address</code> pada <code>/ip service</code> (<code>www</code>/<code>www-ssl</code>) serta <code>allow-address</code> pada <code>/graphs/</code> di-enforce secara ketat.</li>
+          <li><strong>Unified REST Brute-Force Lockout &amp; Per-Service CIDR Whitelist (v0.5.9)</strong>: 5× gagal login beruntun memblokir IP sumber selama 300 detik (<code>HTTP 429</code>) secara terpusat di seluruh endpoint <code>/rest/*</code> termasuk <code>POST /rest/exec/stream</code>; CIDR <code>address</code> pada <code>/ip service</code> diterapkan secara terpisah per-service (<code>www</code> vs <code>www-ssl</code>) serta <code>allow-address</code> pada <code>/graphs/</code>.</li>
           <li><strong>Kernel Sysctl Hardening</strong>: <code>tcp_syncookies=1</code>, <code>accept_redirects=0</code>, <code>send_redirects=0</code>, <code>accept_source_route=0</code>, dan <code>rp_filter=2</code> (aman untuk BGP multi-homed) otomatis aktif saat boot.</li>
         </ul>
         <h3>Portal Web MRTG (<code>/graphs/</code>) &amp; User Manager (<code>/userman</code>)</h3>
