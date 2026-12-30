@@ -626,11 +626,26 @@ export TERM="${TERM:-xterm-256color}"
 export OPENROS_CONFIG=/rw/etc/openros/config.json
 export OPENROS_IPC_SOCKET=/run/openrosd.sock
 if [ "$1" = "-c" ] && [ -n "$2" ]; then
+    case "$2" in
+        /usr/libexec/sftp-server|/usr/lib/openssh/sftp-server|/usr/lib/sftp-server|internal-sftp)
+            exec /usr/lib/sftp-server -d /rw/files
+            ;;
+        "scp -t "*|"scp -f "*|"scp -r -t "*|"scp -r -f "*|"/usr/bin/scp -t "*|"/usr/bin/scp -f "*)
+            case "$2" in
+                *[\;\|\&\`\$\<\>\(\)\{\}\"\']* )
+                    echo "error: invalid characters in scp command" >&2
+                    exit 1
+                    ;;
+            esac
+            exec $2
+            ;;
+    esac
     exec /bin/openrosd exec "$2"
 fi
 exec /bin/openrosd cli
 EOF
 chmod +x "$ROOTFS_DIR/bin/openrosd-ssh-shell"
+ln -sf /rw/files "$ROOTFS_DIR/files"
 
 # BusyBox udhcpc hook script for /ip/dhcp-client
 # Never flush the interface (preserves all manually configured static IPv4/IPv6 addresses & routes).
