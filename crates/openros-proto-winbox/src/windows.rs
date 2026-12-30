@@ -7449,57 +7449,6 @@ pub(crate) fn handle_routing_tables<B: SystemBackend>(
 }
 
 
-pub(crate) fn handle_ipsec_peers<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    match cmd {
-        STD_LIST => {
-            let rows = {
-                let g = engine.lock().expect("engine mutex poisoned");
-                g.backend().list_generic("ip/ipsec/peer")
-            };
-            let mut objs = Vec::new();
-            for (idx, r) in rows.iter().enumerate() {
-                let mut o = M2Message::new();
-                let id = r
-                    .get(".id")
-                    .map(|s| stable_obj_id(s))
-                    .unwrap_or((idx + 1) as u32);
-                let name = r.get("name").map(String::as_str).unwrap_or("");
-                o.add_u32(STD_ID, id);
-                o.add_string(STD_NAME, name);
-                o.add_u32(0x02, 500);
-                o.add_u32(0x04, 2); // IKEv2
-                o.add_bool(
-                    STD_DISABLED,
-                    r.get("disabled").map(String::as_str) == Some("yes"),
-                );
-                objs.push(o);
-            }
-            list_reply(msg, objs)
-        }
-        STD_REMOVE => {
-            if let Some(id) = msg.get_u32(STD_ID) {
-                let mut g = engine.lock().expect("engine mutex poisoned");
-                let rows = g.backend().list_generic("ip/ipsec/peer");
-                if let Some(row) = rows
-                    .iter()
-                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
-                    && let Some(rid) = row.get(".id").cloned()
-                {
-                    let _ = g.execute(&format!("/ip ipsec peer remove {rid}"), &session.username);
-                }
-            }
-            base_reply(msg)
-        }
-        _ => base_reply(msg),
-    }
-}
-
-
 pub(crate) fn encode_torch_snapshot(
     snap: &openros_daemons::torch::TorchSnapshot,
 ) -> Vec<M2Message> {
@@ -7919,33 +7868,6 @@ pub(crate) fn handle_routing_rules<B: SystemBackend>(
     }
 }
 
-
-pub(crate) fn handle_ipsec_active_peers<B: SystemBackend>(
-    session: &SessionState,
-    msg: &M2Message,
-    cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
-) -> M2Message {
-    if cmd != STD_LIST {
-        return base_reply(msg);
-    }
-    let rows = {
-        let mut g = engine.lock().expect("engine mutex poisoned");
-        g.execute("/ip ipsec active-peers print", &session.username)
-            .map(|o| o.rows)
-            .unwrap_or_default()
-    };
-    let mut objs = Vec::new();
-    for (idx, r) in rows.iter().enumerate() {
-        let mut o = M2Message::new();
-        o.add_u32(STD_ID, (idx + 1) as u32);
-        if let Some(id_s) = r.get("id") {
-            o.add_string(STD_NAME, id_s);
-        }
-        objs.push(o);
-    }
-    list_reply(msg, objs)
-}
 
 // ---- Tier 6: Neighbors ([10,1]), Bridge VLANs ([16,13]), Bridge Hosts ([16,3]), IPv6 Neighbors ([20,38]), IPv6 Firewall ([20,42]/[20,48]) ----
 

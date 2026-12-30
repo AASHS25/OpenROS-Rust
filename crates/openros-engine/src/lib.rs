@@ -7785,6 +7785,98 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ppp/secret" => &["password", "profile", "service", "caller-id", "local-address", "remote-address", "routes", "limit-bytes-in", "limit-bytes-out"],
         "ppp/profile" => &["name", "local-address", "remote-address", "dns-server", "wins-server", "change-tcp-mss", "use-compression", "use-encryption", "use-mpls", "use-ipv6", "use-upnp", "only-one", "rate-limit", "session-timeout", "idle-timeout", "incoming-filter", "outgoing-filter", "address-list", "interface-list", "on-up", "on-down", "default"],
         "ppp/aaa" => &["use-radius", "accounting", "interim-update"],
+        "ip/ipsec/peer" => &[
+            "name",
+            "address",
+            "local-address",
+            "port",
+            "profile",
+            "exchange-mode",
+            "passive",
+            "send-initial-contact",
+            "secret",
+            "disabled",
+            "comment",
+        ],
+        "ip/ipsec/identity" => &[
+            "peer",
+            "auth-method",
+            "secret",
+            "username",
+            "password",
+            "certificate",
+            "remote-certificate",
+            "key",
+            "remote-key",
+            "policy-template-group",
+            "notrack-chain",
+            "my-id-type",
+            "my-id",
+            "remote-id-type",
+            "remote-id",
+            "match-by",
+            "mode-config",
+            "generate-policy",
+            "disabled",
+            "comment",
+        ],
+        "ip/ipsec/policy" => &[
+            "peer",
+            "tunnel",
+            "src-address",
+            "src-port",
+            "dst-address",
+            "dst-port",
+            "protocol",
+            "template",
+            "group",
+            "action",
+            "level",
+            "ipsec-protocols",
+            "proposal",
+            "sa-src-address",
+            "sa-dst-address",
+            "disabled",
+            "comment",
+        ],
+        "ip/ipsec/policy/group" => &["name"],
+        "ip/ipsec/profile" => &[
+            "name",
+            "hash-algorithm",
+            "prf-algorithm",
+            "enc-algorithm",
+            "dh-group",
+            "proposal-check",
+            "lifetime",
+            "lifebytes",
+            "nat-traversal",
+            "dpd-interval",
+            "dpd-maximum-failures",
+        ],
+        "ip/ipsec/proposal" => &[
+            "name",
+            "auth-algorithms",
+            "enc-algorithms",
+            "lifetime",
+            "pfs-group",
+            "disabled",
+        ],
+        "ip/ipsec/mode-config" => &[
+            "name",
+            "responder",
+            "address-pool",
+            "address",
+            "address-prefix-length",
+            "split-include",
+            "split-dns",
+            "system-dns",
+            "static-dns",
+            "connection-mark",
+            "src-address-list",
+            "use-responder-dns",
+        ],
+        "ip/ipsec/key" => &["name", "key-size"],
+        "ip/ipsec/settings" => &["xauth-use-radius", "accounting", "interim-update"],
         "user" => &["password"],
         "queue/simple" => &[
             "name",
@@ -8587,19 +8679,41 @@ fn apply_swanctl_from_tables(
     for r in &peer_rows {
         let name = r.get("name").cloned().unwrap_or_else(|| "peer1".into());
         let disabled = r.get("disabled").map(String::as_str) == Some("yes");
-        let remote = r.get("address").cloned().unwrap_or_default();
-        if remote.is_empty() {
+        let raw_remote = r.get("address").cloned().unwrap_or_default();
+        let remote = raw_remote
+            .split('/')
+            .next()
+            .unwrap_or(&raw_remote)
+            .trim()
+            .to_string();
+        if remote.is_empty() || remote.parse::<std::net::IpAddr>().is_err() {
             continue;
         }
-        let local = r.get("local-address").cloned().unwrap_or_default();
+        let local = r
+            .get("local-address")
+            .map(|s| s.split('/').next().unwrap_or(s).trim().to_string())
+            .unwrap_or_default();
         let prof_name = r.get("profile").map(String::as_str).unwrap_or("default");
         let ike_prop = prof_rows
             .iter()
             .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
             .map(|p| {
-                let enc = p.get("enc-algorithm").map(String::as_str).unwrap_or("aes256gcm16");
-                let hash = p.get("hash-algorithm").map(String::as_str).unwrap_or("sha256");
-                let dh = p.get("dh-group").map(String::as_str).unwrap_or("modp2048");
+                let enc = p
+                    .get("enc-algorithm")
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| s.trim().replace('-', ""))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "aes256".into());
+                let hash = p
+                    .get("hash-algorithm")
+                    .map(String::as_str)
+                    .unwrap_or("sha256");
+                let dh = p
+                    .get("dh-group")
+                    .and_then(|s| s.split(',').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("modp2048");
                 format!("{enc}-{hash}-{dh}")
             })
             .unwrap_or_else(|| "aes256gcm16-prfsha256-modp2048".into());
@@ -8609,6 +8723,7 @@ fn apply_swanctl_from_tables(
         let psk = id_row
             .and_then(|i| i.get("secret").cloned())
             .or_else(|| r.get("secret").cloned())
+            .filter(|s| s.len() >= 12)
             .unwrap_or_else(|| "openros-default-ikev2-psk".into());
         let pol_row = pol_rows
             .iter()
@@ -8621,9 +8736,23 @@ fn apply_swanctl_from_tables(
                     .find(|pr| pr.get("name").map(String::as_str) == Some(pname))
             })
             .map(|pr| {
-                let enc = pr.get("enc-algorithms").map(String::as_str).unwrap_or("aes256gcm16");
+                let enc = pr
+                    .get("enc-algorithms")
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| match s.trim() {
+                        "aes-256-gcm" => "aes256gcm16".to_string(),
+                        "aes-128-gcm" => "aes128gcm16".to_string(),
+                        "aes-256-cbc" => "aes256-sha256".to_string(),
+                        "aes-128-cbc" => "aes128-sha256".to_string(),
+                        other => other.replace('-', ""),
+                    })
+                    .unwrap_or_else(|| "aes256gcm16".into());
                 let pfs = pr.get("pfs-group").map(String::as_str).unwrap_or("modp2048");
-                format!("{enc}-{pfs}")
+                if pfs == "none" {
+                    enc
+                } else {
+                    format!("{enc}-{pfs}")
+                }
             })
             .unwrap_or_else(|| "aes256gcm16-modp2048".into());
 

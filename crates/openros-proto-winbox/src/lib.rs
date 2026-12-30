@@ -8,6 +8,7 @@ pub mod capsman;
 pub mod ecsrp5;
 pub mod extra_packages;
 pub mod hotspot;
+pub mod ipsec;
 pub mod m2;
 pub mod routing_mpls;
 pub mod transport;
@@ -797,6 +798,8 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [100, 13]
             | [146, 5]
             | [31, 4]
+            | [85, 8]
+            | [85, 12]
             | [88, 155]
             | [88, 162]
             | [138, 16]
@@ -820,6 +823,8 @@ fn handle_capabilities(msg: &M2Message, to: &[u32]) -> M2Message {
             | [52, 1]
             | [54, 2]
             | [84, 1]
+            | [85, 2]
+            | [85, 9]
             | [100, 12]
             | [146, 6]
             | [146, 9]
@@ -1466,8 +1471,7 @@ fn dispatch_message<B: SystemBackend>(
         ([44, 153], _) => vec![routing_mpls::handle_mpls_mappings(msg, cmd, engine, false)],
         ([44, 162], _) => vec![routing_mpls::handle_mpls_forwarding_table(msg, cmd, engine)],
         ([20, 127], _) => vec![routing_mpls::handle_mpls_mangle(msg, cmd, engine)],
-        ([85, 4], _) => vec![windows::handle_ipsec_peers(session, msg, cmd, engine)],
-        ([85, 9], _) => vec![windows::handle_ipsec_active_peers(session, msg, cmd, engine)],
+        ([85, 1..=16], _) => vec![ipsec::handle_ipsec(session, msg, cmd, to, engine)],
         ([20, 32] | [20, 59], _) => vec![windows::handle_firewall_connections(session, msg, cmd, engine)],
         ([45, 5], _) => vec![windows::handle_torch(session, msg, cmd, engine)],
         // Tier 6: Neighbors ([10,1]), Bridge VLANs ([16,13]), Bridge Hosts ([16,3]), IPv6 Neighbors ([20,38]), IPv6 Firewall ([20,42]/[20,111]/[20,44]/[20,89]/[20,48])
@@ -7816,5 +7820,98 @@ mod tests {
             ipip_rows[0].get("remote-address").map(String::as_str),
             Some("192.168.200.254")
         );
+    }
+
+    #[test]
+    fn winbox_ipsec_full_suite_crud_and_presets() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+
+        // 1. Default presets exist for Profiles [85,13], Proposals [85,7], Groups [85,10], Mode Configs [85,6], Policies [85,1]
+        for (path, expected_name) in [
+            (vec![85, 13], Some("default")),
+            (vec![85, 7], Some("default")),
+            (vec![85, 10], Some("default")),
+            (vec![85, 6], Some("request-only")),
+            (vec![85, 1], None),
+        ] {
+            let mut req = M2Message::new();
+            req.add_u32_array(SYS_TO, path.clone());
+            req.add_u32(SYS_CMD, STD_LIST);
+            let rep = dispatch_message(&mut session, &req, &engine).pop().unwrap();
+            let objs = rep
+                .fields
+                .iter()
+                .find_map(|(k, v)| match v {
+                    crate::m2::M2Value::MsgArray(a) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(a),
+                    _ => None,
+                })
+                .expect("STD_OBJECTS");
+            assert!(!objs.is_empty(), "expected default preset for {path:?}");
+            assert_eq!(objs[0].get_u32(STD_ID), Some(1));
+            if let Some(name) = expected_name {
+                assert_eq!(objs[0].get_text(STD_NAME).as_deref(), Some(name));
+            }
+        }
+
+        // 2. Add IPsec Peer [85, 4] (site-b -> 203.0.113.10/32, IKE2)
+        let mut peer_add = M2Message::new();
+        peer_add.add_u32_array(SYS_TO, vec![85, 4]);
+        peer_add.add_u32(SYS_CMD, STD_ADD);
+        peer_add.add_string(STD_NAME, "site-b");
+        peer_add.add_u32(0x01, ipv4_to_le_u32(Ipv4Addr::new(203, 0, 113, 10)));
+        peer_add.add_u32(0x0D, prefix_to_mask_le(32));
+        peer_add.add_u32(0x30, 1); // default profile
+        peer_add.add_u32(0x04, 8); // IKE2
+        let peer_rep = dispatch_message(&mut session, &peer_add, &engine).pop().unwrap();
+        assert!(peer_rep.get_u32(SYS_ERRNO).is_none());
+        let peer_id = peer_rep.get_u32(STD_ID).expect("peer id");
+
+        // 3. Add IPsec Identity [85, 14] referencing site-b with PSK
+        let mut id_add = M2Message::new();
+        id_add.add_u32_array(SYS_TO, vec![85, 14]);
+        id_add.add_u32(SYS_CMD, STD_ADD);
+        id_add.add_u32(0x02, peer_id);
+        id_add.add_u32(0x01, 1); // pre-shared-key
+        id_add.add_string(0x07, "SuperSecretIKEv2Key123!");
+        let id_rep = dispatch_message(&mut session, &id_add, &engine).pop().unwrap();
+        assert!(id_rep.get_u32(SYS_ERRNO).is_none());
+
+        // 4. Add IPsec Policy [85, 1] referencing site-b, tunnel=yes, 10.10.0.0/24 -> 10.20.0.0/24
+        let mut pol_add = M2Message::new();
+        pol_add.add_u32_array(SYS_TO, vec![85, 1]);
+        pol_add.add_u32(SYS_CMD, STD_ADD);
+        pol_add.add_u32_array(0x1F, vec![peer_id]);
+        pol_add.add_bool(0x0B, true);
+        pol_add.add_u32(0x01, ipv4_to_le_u32(Ipv4Addr::new(10, 10, 0, 0)));
+        pol_add.add_u32(0x02, prefix_to_mask_le(24));
+        pol_add.add_u32(0x04, ipv4_to_le_u32(Ipv4Addr::new(10, 20, 0, 0)));
+        pol_add.add_u32(0x05, prefix_to_mask_le(24));
+        pol_add.add_u32(0x0F, 1); // default proposal
+        let pol_rep = dispatch_message(&mut session, &pol_add, &engine).pop().unwrap();
+        assert!(
+            pol_rep.get_u32(SYS_ERRNO).is_none(),
+            "policy add failed: {:?}",
+            pol_rep.get_text(SYS_ERRSTR)
+        );
+
+        let pols = engine.lock().unwrap().backend().list_generic("ip/ipsec/policy");
+        assert_eq!(pols.len(), 1);
+        assert_eq!(pols[0].get("peer").map(String::as_str), Some("site-b"));
+        assert_eq!(pols[0].get("src-address").map(String::as_str), Some("10.10.0.0/24"));
+        assert_eq!(pols[0].get("dst-address").map(String::as_str), Some("10.20.0.0/24"));
+
+        // 5. Settings [85,12] & Statistics [85,8] singleton queries succeed
+        let mut st_req = M2Message::new();
+        st_req.add_u32_array(SYS_TO, vec![85, 8]);
+        st_req.add_u32(SYS_CMD, STD_ITEM_GET);
+        let st_rep = dispatch_message(&mut session, &st_req, &engine).pop().unwrap();
+        assert!(st_rep.get_u32(0x01).is_some());
+
+        let mut cfg_set = M2Message::new();
+        cfg_set.add_u32_array(SYS_TO, vec![85, 12]);
+        cfg_set.add_u32(SYS_CMD, STD_ITEM_SET);
+        cfg_set.add_bool(0x01, true);
+        assert!(dispatch_message(&mut session, &cfg_set, &engine)[0].get_u32(SYS_ERRNO).is_none());
     }
 }
