@@ -1846,6 +1846,19 @@ impl<B: SystemBackend> Engine<B> {
                 .or_else(|| kv.get("name"))
                 .ok_or_else(|| "missing item index or id".to_string())
         };
+        // [H-02] Multi-target selector helper for `[find]` comma-separated IDs & `__EMPTY_FIND__`
+        let sel_targets = || -> Result<Vec<String>, String> {
+            let raw = sel_arg()?;
+            if raw == "__EMPTY_FIND__" {
+                return Ok(Vec::new());
+            }
+            Ok(raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect())
+        };
 
         match (menu.path, verb) {
             // ---- system ----
@@ -4355,7 +4368,9 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(ret_output(id))
             }
             ("interface/list", "remove") => {
-                self.backend.remove_interface_list(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_interface_list(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("interface/list/member", "print") => {
@@ -4391,7 +4406,9 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(ret_output(id))
             }
             ("interface/list/member", "remove") => {
-                self.backend.remove_interface_list_member(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_interface_list_member(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
 
@@ -4767,15 +4784,21 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(ret_output(id))
             }
             ("ip/arp", "enable") => {
-                self.backend.set_arp_disabled(sel_arg()?, false)?;
+                for t in sel_targets()? {
+                    self.backend.set_arp_disabled(&t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/arp", "disable") => {
-                self.backend.set_arp_disabled(sel_arg()?, true)?;
+                for t in sel_targets()? {
+                    self.backend.set_arp_disabled(&t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/arp", "remove") => {
-                self.backend.remove_arp(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_arp(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/vrf", "print") => {
@@ -4823,7 +4846,9 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(ret_output(id))
             }
             ("ip/vrf", "remove") => {
-                self.backend.remove_vrf(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_vrf(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
 
@@ -4925,15 +4950,21 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ipv6/address", "remove") => {
-                self.backend.remove_ipv6_address(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_ipv6_address(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ipv6/address", "enable") => {
-                self.backend.set_ipv6_address_disabled(sel_arg()?, false)?;
+                for t in sel_targets()? {
+                    self.backend.set_ipv6_address_disabled(&t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ipv6/address", "disable") => {
-                self.backend.set_ipv6_address_disabled(sel_arg()?, true)?;
+                for t in sel_targets()? {
+                    self.backend.set_ipv6_address_disabled(&t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ipv6/route", "print") => {
@@ -4992,15 +5023,21 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(ret_output(id))
             }
             ("ipv6/route", "remove") => {
-                self.backend.remove_ipv6_route(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_ipv6_route(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ipv6/route", "enable") => {
-                self.backend.set_ipv6_route_disabled(sel_arg()?, false)?;
+                for t in sel_targets()? {
+                    self.backend.set_ipv6_route_disabled(&t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ipv6/route", "disable") => {
-                self.backend.set_ipv6_route_disabled(sel_arg()?, true)?;
+                for t in sel_targets()? {
+                    self.backend.set_ipv6_route_disabled(&t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
 
@@ -5284,15 +5321,21 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(ret_output(id))
             }
             ("ip/firewall/address-list", "remove") => {
-                self.backend.remove_address_list(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_address_list(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/firewall/address-list", "enable") => {
-                self.backend.set_address_list_disabled(sel_arg()?, false)?;
+                for t in sel_targets()? {
+                    self.backend.set_address_list_disabled(&t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/firewall/address-list", "disable") => {
-                self.backend.set_address_list_disabled(sel_arg()?, true)?;
+                for t in sel_targets()? {
+                    self.backend.set_address_list_disabled(&t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
 
@@ -5365,7 +5408,9 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ip/pool", "remove") => {
-                self.backend.remove_pool(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_pool(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/pool/used", "print") => {
@@ -5619,15 +5664,21 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server", "remove") => {
-                self.backend.remove_dhcp_server(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_dhcp_server(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server", "enable") => {
-                self.backend.set_dhcp_server_disabled(sel_arg()?, false)?;
+                for t in sel_targets()? {
+                    self.backend.set_dhcp_server_disabled(&t, false)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server", "disable") => {
-                self.backend.set_dhcp_server_disabled(sel_arg()?, true)?;
+                for t in sel_targets()? {
+                    self.backend.set_dhcp_server_disabled(&t, true)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server/network", "print") => {
@@ -5684,7 +5735,9 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server/network", "remove") => {
-                self.backend.remove_dhcp_network(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_dhcp_network(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server/lease", "print") => {
@@ -5775,17 +5828,23 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server/lease", "enable") => {
-                self.backend
-                    .set_dhcp_lease(sel_arg()?, None, None, None, Some(false), None)?;
+                for t in sel_targets()? {
+                    self.backend
+                        .set_dhcp_lease(&t, None, None, None, Some(false), None)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server/lease", "disable") => {
-                self.backend
-                    .set_dhcp_lease(sel_arg()?, None, None, None, Some(true), None)?;
+                for t in sel_targets()? {
+                    self.backend
+                        .set_dhcp_lease(&t, None, None, None, Some(true), None)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server/lease", "remove") => {
-                self.backend.remove_dhcp_lease(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_dhcp_lease(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dns", "print") => {
@@ -5885,17 +5944,23 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ip/dns/static", "enable") => {
-                self.backend
-                    .set_dns_static(sel_arg()?, None, None, Some(false), None)?;
+                for t in sel_targets()? {
+                    self.backend
+                        .set_dns_static(&t, None, None, Some(false), None)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dns/static", "disable") => {
-                self.backend
-                    .set_dns_static(sel_arg()?, None, None, Some(true), None)?;
+                for t in sel_targets()? {
+                    self.backend
+                        .set_dns_static(&t, None, None, Some(true), None)?;
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dns/static", "remove") => {
-                self.backend.remove_dns_static(sel_arg()?)?;
+                for t in sel_targets()? {
+                    self.backend.remove_dns_static(&t)?;
+                }
                 Ok(CommandOutput::empty())
             }
 

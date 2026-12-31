@@ -1186,7 +1186,7 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                     "    iifname \"{iface}\" ether saddr {mac} return\n"
                 ));
             }
-            // Allow walled-garden IP accept destinations without redirecting
+            // Allow walled-garden IP accept destinations without redirecting ([C-10] honors protocol & dst-port/src-port)
             if let Some(wg_rows) = state.generic_tables.get("ip/hotspot/walled-garden/ip") {
                 for r in wg_rows {
                     if r.get("disabled").map(String::as_str) == Some("yes")
@@ -1194,12 +1194,39 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                     {
                         continue;
                     }
+                    let mut terms = vec![format!("iifname \"{iface}\"")];
+                    if let Some(src) = r.get("src-address")
+                        && let Ok(clean) = validate_ipv4_or_cidr_or_range(src)
+                    {
+                        terms.push(format!("ip saddr {clean}"));
+                    }
                     if let Some(dst) = r.get("dst-address")
                         && let Ok(clean) = validate_ipv4_or_cidr_or_range(dst)
                     {
-                        out.push_str(&format!(
-                            "    iifname \"{iface}\" ip daddr {clean} return\n"
-                        ));
+                        terms.push(format!("ip daddr {clean}"));
+                    }
+                    let mut pp: Option<&'static str> = None;
+                    if let Some(proto_raw) = r.get("protocol").filter(|s| !s.trim().is_empty())
+                        && let Ok((neg, nft_p, port_p)) = resolve_protocol(proto_raw)
+                    {
+                        pp = if neg { None } else { port_p };
+                        terms.push(format!("meta l4proto {}{nft_p}", if neg { "!= " } else { "" }));
+                    }
+                    if let Some(dp) = r.get("dst-port").filter(|s| !s.trim().is_empty())
+                        && let Ok((neg, pe)) = format_ports(dp)
+                    {
+                        let p = pp.unwrap_or("th");
+                        terms.push(format!("{p} dport {}{pe}", if neg { "!= " } else { "" }));
+                    }
+                    if let Some(sp) = r.get("src-port").filter(|s| !s.trim().is_empty())
+                        && let Ok((neg, pe)) = format_ports(sp)
+                    {
+                        let p = pp.unwrap_or("th");
+                        terms.push(format!("{p} sport {}{pe}", if neg { "!= " } else { "" }));
+                    }
+                    if terms.len() > 1 {
+                        terms.push("return".into());
+                        out.push_str(&format!("    {}\n", terms.join(" ")));
                     }
                 }
             }
@@ -1251,6 +1278,26 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                         && let Ok(clean) = validate_ipv4_or_cidr_or_range(dst)
                     {
                         terms.push(format!("ip daddr {clean}"));
+                    }
+                    // [C-10] Honor protocol, dst-port, and src-port on Walled Garden IP rules
+                    let mut pp: Option<&'static str> = None;
+                    if let Some(proto_raw) = r.get("protocol").filter(|s| !s.trim().is_empty())
+                        && let Ok((neg, nft_p, port_p)) = resolve_protocol(proto_raw)
+                    {
+                        pp = if neg { None } else { port_p };
+                        terms.push(format!("meta l4proto {}{nft_p}", if neg { "!= " } else { "" }));
+                    }
+                    if let Some(dp) = r.get("dst-port").filter(|s| !s.trim().is_empty())
+                        && let Ok((neg, pe)) = format_ports(dp)
+                    {
+                        let p = pp.unwrap_or("th");
+                        terms.push(format!("{p} dport {}{pe}", if neg { "!= " } else { "" }));
+                    }
+                    if let Some(sp) = r.get("src-port").filter(|s| !s.trim().is_empty())
+                        && let Ok((neg, pe)) = format_ports(sp)
+                    {
+                        let p = pp.unwrap_or("th");
+                        terms.push(format!("{p} sport {}{pe}", if neg { "!= " } else { "" }));
                     }
                     if terms.len() > 1 {
                         terms.push(act.into());

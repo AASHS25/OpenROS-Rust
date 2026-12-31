@@ -2000,6 +2000,31 @@ pub(crate) fn handle_hotspot_walled_garden_ip<B: SystemBackend>(
             if let Some(h) = msg.get_text(0x7D2) {
                 row.insert("dst-host".into(), h);
             }
+            // [C-10] Forward protocol and dst-port/src-port from WinBox Walled Garden IP
+            if let Some(p) = msg.get_u32(0x0B) {
+                let pname = match p {
+                    6 => "tcp".to_string(),
+                    17 => "udp".to_string(),
+                    1 => "icmp".to_string(),
+                    other => other.to_string(),
+                };
+                row.insert("protocol".into(), pname);
+            } else if let Some(ps) = msg.get_text(0x0B).filter(|s| !s.is_empty()) {
+                row.insert("protocol".into(), ps);
+            }
+            if let Some(dp) = msg.get_text(0x63).or_else(|| msg.get_text(0x7D4)).filter(|s| !s.is_empty()) {
+                row.insert("dst-port".into(), dp);
+            } else if let Some(arr) = msg.get_u32_array(0x63)
+                && !arr.is_empty()
+            {
+                let ports: Vec<String> = arr.chunks(2).map(|c| {
+                    if c.len() == 2 && c[1] > c[0] { format!("{}-{}", c[0], c[1]) } else { c[0].to_string() }
+                }).collect();
+                row.insert("dst-port".into(), ports.join(","));
+            }
+            if let Some(sp) = msg.get_text(0x62).or_else(|| msg.get_text(0x7D3)).filter(|s| !s.is_empty()) {
+                row.insert("src-port".into(), sp);
+            }
             row.insert(
                 "disabled".into(),
                 if msg.get_bool(STD_DISABLED).unwrap_or(false) {
@@ -2042,6 +2067,23 @@ pub(crate) fn handle_hotspot_walled_garden_ip<B: SystemBackend>(
                     }
                     if let Some(h) = msg.get_text(0x7D2) {
                         p.insert("dst-host".into(), h);
+                    }
+                    if let Some(proto_n) = msg.get_u32(0x0B) {
+                        let pname = match proto_n {
+                            6 => "tcp".to_string(),
+                            17 => "udp".to_string(),
+                            1 => "icmp".to_string(),
+                            other => other.to_string(),
+                        };
+                        p.insert("protocol".into(), pname);
+                    } else if let Some(ps) = msg.get_text(0x0B) {
+                        p.insert("protocol".into(), ps);
+                    }
+                    if let Some(dp) = msg.get_text(0x63).or_else(|| msg.get_text(0x7D4)) {
+                        p.insert("dst-port".into(), dp);
+                    }
+                    if let Some(sp) = msg.get_text(0x62).or_else(|| msg.get_text(0x7D3)) {
+                        p.insert("src-port".into(), sp);
                     }
                     if let Some(v) = msg.get_bool(STD_DISABLED) {
                         p.insert("disabled".into(), if v { "yes" } else { "no" }.into());

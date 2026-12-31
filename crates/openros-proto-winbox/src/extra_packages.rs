@@ -101,8 +101,13 @@ fn decode_addr_submsg(sub: &M2Message) -> Option<String> {
     None
 }
 
+/// [L-12] Stop a background package daemon using BusyBox `killall` (falling back to `pkill -x`
+/// if `killall` is absent).
 fn pkill_exact(proc_name: &str) {
-    let _ = Command::new("pkill").args(["-x", proc_name]).status();
+    let ka = Command::new("killall").arg(proc_name).status();
+    if !matches!(ka, Ok(s) if s.success()) {
+        let _ = Command::new("pkill").args(["-x", proc_name]).status();
+    }
 }
 
 fn spawn_detached(bin: &str, args: &[&str]) {
@@ -1937,22 +1942,73 @@ pub(crate) fn handle_userman_users<B: SystemBackend>(
             }
         }
         1 => {
-            // Add Batch Users (u7d2=count, s7d5=prefix, u7d1=password-len)
+            // [F-36] Add Batch Users: generate cryptographically random credentials of requested length
+            // and attach selected profile if provided.
             let count = msg.get_u32(0x7D2).unwrap_or(1).clamp(1, 200);
             let prefix = msg
                 .get_text(0x7D5)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "user".into());
+            let pw_len = msg.get_u32(0x7D1).unwrap_or(8).clamp(4, 32) as usize;
+            let user_rand_len = msg.get_u32(0x7D3).unwrap_or(6).clamp(4, 16) as usize;
+            let prof_id = msg.get_u32(0x06).or_else(|| msg.get_u32(0x7D6));
+
+            let gen_rand = |len: usize, seed: u64| -> String {
+                const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+                let mut buf = vec![0u8; len];
+                let mut filled = false;
+                if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                    use std::io::Read;
+                    if f.read_exact(&mut buf).is_ok() {
+                        filled = true;
+                    }
+                }
+                if !filled {
+                    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+                    for b in &mut buf {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        *b = (x & 0xFF) as u8;
+                    }
+                }
+                buf.into_iter()
+                    .map(|b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+                    .collect()
+            };
+
             let mut guard = engine.lock().expect("engine mutex poisoned");
-            let base = guard.backend().list_generic(UM_USERS).len();
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let prof_name = prof_id.and_then(|pid| {
+                guard
+                    .backend()
+                    .list_generic(UM_PROFILES)
+                    .into_iter()
+                    .enumerate()
+                    .find(|(idx, r)| row_obj_id(r, *idx) == pid)
+                    .and_then(|(_, r)| r.get("name").cloned())
+            });
             for i in 1..=count {
+                let uname = format!("{prefix}{}", gen_rand(user_rand_len, now_ns.wrapping_add(i as u64 * 31)));
+                let passwd = gen_rand(pw_len, now_ns.wrapping_add(i as u64 * 997));
                 let mut row = BTreeMap::new();
-                row.insert("name".into(), format!("{prefix}{}", base + i as usize));
-                row.insert("password".into(), format!("{prefix}{:04}", base + i as usize));
+                row.insert("name".into(), uname.clone());
+                row.insert("password".into(), passwd);
                 row.insert("shared-users".into(), "1".into());
                 row.insert("group-id".into(), "1".into());
                 row.insert("disabled".into(), "no".into());
-                let _ = guard.add_generic_entry(UM_USERS, row);
+                if guard.add_generic_entry(UM_USERS, row).is_ok()
+                    && let Some(ref pname) = prof_name
+                {
+                    let mut up = BTreeMap::new();
+                    up.insert("user".into(), uname);
+                    up.insert("profile".into(), pname.clone());
+                    up.insert("state".into(), "running-active".into());
+                    let _ = guard.add_generic_entry(UM_USER_PROFILES, up);
+                }
             }
             sync_freeradius_live(&guard);
             base_reply(msg)
@@ -2283,10 +2339,17 @@ pub(crate) fn handle_userman_limitations<B: SystemBackend>(
         let mut o = M2Message::new();
         o.add_u32(STD_ID, row_obj_id(r, idx));
         o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("lim1"));
+        // [F-33] Map official WinBox User Manager Limitations IDs: q1=download, q2=upload, u50=rx, u51=tx
+        o.add_u64(0x01, parse_u64_field(r, "download-limit", 0));
+        o.add_u64(0x02, parse_u64_field(r, "upload-limit", 0));
         o.add_u64(0x03, parse_u64_field(r, "transfer-limit", 0));
         o.add_u32(0x05, parse_u32_field(r, "session-limit", 0));
-        o.add_u64(0x54, parse_u64_field(r, "rate-limit-rx", 0));
-        o.add_u64(0x55, parse_u64_field(r, "rate-limit-tx", 0));
+        let rx = parse_u64_field(r, "rate-limit-rx", 0);
+        let tx = parse_u64_field(r, "rate-limit-tx", 0);
+        o.add_u32(0x50, rx.min(u32::MAX as u64) as u32);
+        o.add_u32(0x51, tx.min(u32::MAX as u64) as u32);
+        o.add_u64(0x54, rx);
+        o.add_u64(0x55, tx);
         o.add_u32(0x5A, parse_u32_field(r, "rate-limit-priority", 8));
         o
     };
@@ -2311,6 +2374,14 @@ pub(crate) fn handle_userman_limitations<B: SystemBackend>(
                 msg.get_text(STD_NAME).unwrap_or_else(|| "lim1".into()),
             );
             row.insert(
+                "download-limit".into(),
+                msg.get_u64(0x01).unwrap_or(0).to_string(),
+            );
+            row.insert(
+                "upload-limit".into(),
+                msg.get_u64(0x02).unwrap_or(0).to_string(),
+            );
+            row.insert(
                 "transfer-limit".into(),
                 msg.get_u64(0x03).unwrap_or(0).to_string(),
             );
@@ -2318,14 +2389,20 @@ pub(crate) fn handle_userman_limitations<B: SystemBackend>(
                 "session-limit".into(),
                 msg.get_u32(0x05).unwrap_or(0).to_string(),
             );
-            row.insert(
-                "rate-limit-rx".into(),
-                msg.get_u64(0x54).unwrap_or(0).to_string(),
-            );
-            row.insert(
-                "rate-limit-tx".into(),
-                msg.get_u64(0x55).unwrap_or(0).to_string(),
-            );
+            let rx = msg
+                .get_u32(0x50)
+                .map(u64::from)
+                .or_else(|| msg.get_u64(0x50))
+                .or_else(|| msg.get_u64(0x54))
+                .unwrap_or(0);
+            let tx = msg
+                .get_u32(0x51)
+                .map(u64::from)
+                .or_else(|| msg.get_u64(0x51))
+                .or_else(|| msg.get_u64(0x55))
+                .unwrap_or(0);
+            row.insert("rate-limit-rx".into(), rx.to_string());
+            row.insert("rate-limit-tx".into(), tx.to_string());
             row.insert(
                 "rate-limit-priority".into(),
                 msg.get_u32(0x5A).unwrap_or(8).to_string(),
@@ -2352,16 +2429,32 @@ pub(crate) fn handle_userman_limitations<B: SystemBackend>(
                     if let Some(v) = msg.get_text(STD_NAME) {
                         p.insert("name".into(), v);
                     }
+                    if let Some(v) = msg.get_u64(0x01) {
+                        p.insert("download-limit".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u64(0x02) {
+                        p.insert("upload-limit".into(), v.to_string());
+                    }
                     if let Some(v) = msg.get_u64(0x03) {
                         p.insert("transfer-limit".into(), v.to_string());
                     }
                     if let Some(v) = msg.get_u32(0x05) {
                         p.insert("session-limit".into(), v.to_string());
                     }
-                    if let Some(v) = msg.get_u64(0x54) {
+                    if let Some(v) = msg
+                        .get_u32(0x50)
+                        .map(u64::from)
+                        .or_else(|| msg.get_u64(0x50))
+                        .or_else(|| msg.get_u64(0x54))
+                    {
                         p.insert("rate-limit-rx".into(), v.to_string());
                     }
-                    if let Some(v) = msg.get_u64(0x55) {
+                    if let Some(v) = msg
+                        .get_u32(0x51)
+                        .map(u64::from)
+                        .or_else(|| msg.get_u64(0x51))
+                        .or_else(|| msg.get_u64(0x55))
+                    {
                         p.insert("rate-limit-tx".into(), v.to_string());
                     }
                     if !p.is_empty() {

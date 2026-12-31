@@ -3549,6 +3549,12 @@ pub mod native {
                             && !after_names.contains(name.as_str())
                         {
                             Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                            // [E-12] Bring former slave ports back UP after removing the bond
+                            if let Some(slaves) = r.get("slaves") {
+                                for sl in slaves.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                    Self::run_cmd_best_effort(ip, &["link", "set", "dev", sl, "up"]);
+                                }
+                            }
                         }
                     }
                     for r in after {
@@ -3556,10 +3562,16 @@ pub mod native {
                             continue;
                         };
                         let mode = r.get("mode").map(String::as_str).unwrap_or("802.3ad");
+                        // [E-12] Enable MII link monitoring (miimon 100ms, RouterOS default) so failover works
+                        let miimon = r
+                            .get("mii-interval")
+                            .map(|s| s.trim_end_matches("ms").trim())
+                            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                            .unwrap_or("100");
                         if self.find_ifindex(name).is_err() {
                             Self::run_cmd_checked(
                                 ip,
-                                &["link", "add", name, "type", "bond", "mode", mode],
+                                &["link", "add", name, "type", "bond", "mode", mode, "miimon", miimon],
                             )?;
                         }
                         if let Some(slaves) = r.get("slaves").filter(|s| !s.is_empty()) {
