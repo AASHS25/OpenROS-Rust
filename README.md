@@ -322,8 +322,22 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>Uwais SuperApps</strong><br />
       <a href="https://portal.uwais.net.id">portal.uwais.net.id</a>
     </td>
-    <td width="25%"></td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://mikhmon.link" target="_blank">
+        <img src="sponsor/mikhmon.png" alt="Mikhmon Online" height="60" />
+      </a>
+      <br />
+      <strong>Mikhmon Online</strong><br />
+      <a href="https://mikhmon.link">mikhmon.link</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://gesitnet.id" target="_blank">
+        <img src="sponsor/gesitnet.png" alt="GeSITNET" height="60" />
+      </a>
+      <br />
+      <strong>GeSITNET</strong><br />
+      <a href="https://gesitnet.id">gesitnet.id</a>
+    </td>
     <td width="25%"></td>
   </tr>
 </table>
