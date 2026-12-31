@@ -1468,7 +1468,7 @@ pub fn run_unified_daemon(
                         g.revision()
                     };
                     // [F-22] Periodically expire Hotspot sessions exceeding session-timeout / limit-uptime
-                    if tick % 8 == 0 {
+                    if tick.is_multiple_of(8) {
                         let expired_snap = {
                             let mut g = shared_rec.engine.lock().expect("engine mutex poisoned");
                             if openros_engine::hotspot::expire_sessions(&mut g) {
@@ -1483,7 +1483,7 @@ pub fn run_unified_daemon(
                         }
                     }
                     // [G-08] Detect DHCP client `use-peer-dns` updates to /etc/resolv.conf
-                    let resolv_changed = if tick % 8 == 0 {
+                    let resolv_changed = if tick.is_multiple_of(8) {
                         let cur_resolv =
                             std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
                         if cur_resolv != last_resolv {
