@@ -13407,7 +13407,9 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn is_secret_param_key(key: &str) -> bool {
+/// Returns true if `key` names a credential-shaped field (password, PSK, private key, API
+/// token, etc.) that must never be echoed back in a read response -- only ever written.
+pub fn is_secret_param_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     matches!(
         k.as_str(),
