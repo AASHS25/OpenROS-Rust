@@ -456,6 +456,7 @@ const NAV = [
     { id:'system/identity', label:'Identity' },
     { id:'system/clock', label:'Clock' },
     { id:'system/packages', label:'Packages' },
+    { id:'system/license', label:'License' },
     { id:'system/security', label:'Security & CVE/KEV' },
     { id:'system/users', label:'Users' },
     { id:'system/ntp', label:'NTP Client' },
@@ -1221,6 +1222,11 @@ const VIEWS = {
     ],
     configs:[{ label:'Upload .orospkg in Files', fn:()=>navigate('files') }]
   },
+  'system/license': {
+    title:'License', icon:'system',
+    tabs:[{ id:'lic', label:'License Info', kind:'license' }],
+    actions:[{ label:'Security & SBOM', fn:()=>navigate('system/security') }]
+  },
   'system/security': {
     title:'Security — SBOM & CVE / CISA KEV', icon:'system',
     tabs:[
@@ -1781,6 +1787,8 @@ async function refreshCurrent(){
     }else if(tab.kind === 'resources'){
       await pollOverview();
       renderResourcesView();
+    }else if(tab.kind === 'license'){
+      await renderLicenseView();
     }else if(tab.kind === 'quickset'){
       await pollOverview();
       await renderQuickSetView();
@@ -2196,6 +2204,32 @@ function renderResourcesView(){
           <label>Kernel</label><input value="${esc(r.kernel||'')}" disabled>
           <label>Free Memory</label><input value="${fmtBytes((r.free_memory_kib||0)*1024)}" disabled>
           <label>Total Memory</label><input value="${fmtBytes((r.total_memory_kib||0)*1024)}" disabled>
+        </div>
+      </div>
+    </div>`;
+}
+
+async function renderLicenseView(){
+  const res = await api('/rest/system/license').catch(() => []);
+  const info = (Array.isArray(res) ? res[0] : res) || {};
+  document.getElementById('content-pane').innerHTML = `
+    <div class="pane-pad">
+      <div class="grid-4">
+        <div class="kpi"><div class="k-lbl">License</div><div class="k-val">${esc(info.license || 'MIT License')}</div><div class="k-sub">Open-source</div></div>
+        <div class="kpi"><div class="k-lbl">Software ID</div><div class="k-val" style="font-size:16px">${esc(info['software-id'] || 'OROS-0000-0000')}</div><div class="k-sub">Installation ID</div></div>
+        <div class="kpi"><div class="k-lbl">Product</div><div class="k-val">${esc(info.product || 'OpenROS-Rust')}</div><div class="k-sub">v${esc(info.version || '')}</div></div>
+        <div class="kpi"><div class="k-lbl">Key Required</div><div class="k-val">No</div><div class="k-sub">No expiration timer</div></div>
+      </div>
+      <div class="card">
+        <h3>License &amp; Attribution</h3>
+        <div class="form-grid">
+          <label>Software ID</label><input value="${esc(info['software-id'] || '')}" disabled>
+          <label>License</label><input value="${esc(info.license || 'MIT License')}" disabled>
+          <label>Copyright</label><input value="${esc(info.copyright || '')}" disabled>
+          <label>Upstream Reference</label><input value="${esc(info['upstream-reference'] || '')}" disabled>
+          <label>License File</label><input value="${esc(info['license-file'] || '/usr/share/doc/openros/LICENSE')}" disabled>
+          <label>Third-Party Notices</label><input value="${esc(info['third-party-notices'] || '/usr/share/doc/openros/THIRD_PARTY_NOTICES.md')}" disabled>
+          <label>Notice</label><input value="${esc(info.notice || 'Independent open-source software; not affiliated with MikroTik.')}" disabled>
         </div>
       </div>
     </div>`;

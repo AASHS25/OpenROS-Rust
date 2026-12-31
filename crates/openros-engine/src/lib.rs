@@ -2466,6 +2466,36 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 Ok(CommandOutput::empty())
             }
+            ("system/license", "print") => {
+                let software_id = system_software_id();
+                let license = "MIT License";
+                let product = "OpenROS-Rust";
+                let version = env!("CARGO_PKG_VERSION");
+                let copyright = "Copyright (c) 2026 OpenROS-Rust contributors";
+                let upstream_ref = "PawanOsman/OpenROS (MIT License)";
+                let license_file = "/usr/share/doc/openros/LICENSE";
+                let notices_file = "/usr/share/doc/openros/THIRD_PARTY_NOTICES.md";
+                let notice = "Independent open-source software; not affiliated with MikroTik.";
+                let mut row = BTreeMap::new();
+                row.insert("software-id".into(), software_id.clone());
+                row.insert("license".into(), license.into());
+                row.insert("product".into(), product.into());
+                row.insert("version".into(), version.into());
+                row.insert("copyright".into(), copyright.into());
+                row.insert("upstream-reference".into(), upstream_ref.into());
+                row.insert("license-file".into(), license_file.into());
+                row.insert("third-party-notices".into(), notices_file.into());
+                row.insert("notice".into(), notice.into());
+                Ok(CommandOutput {
+                    text: format!(
+                        "          software-id: {software_id}\n              license: {license}\n              product: {product}\n              version: {version}\n            copyright: {copyright}\n   upstream-reference: {upstream_ref}\n         license-file: {license_file}\n  third-party-notices: {notices_file}\n               notice: {notice}\n"
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("system/license", "export") => Ok(CommandOutput::message(
+                "# OpenROS-Rust is open-source software under the MIT License (no license key required).\n# See /usr/share/doc/openros/LICENSE and /usr/share/doc/openros/THIRD_PARTY_NOTICES.md.\n",
+            )),
             ("system/note", "print") => {
                 let saved = self
                     .backend
@@ -13470,6 +13500,23 @@ pub fn service_allows_peer(
     cidrs.iter().any(|c| peer_ip_matches_cidr(peer, c))
 }
 
+fn system_software_id() -> String {
+    let raw = std::fs::read_to_string("/etc/machine-id")
+        .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
+        .unwrap_or_default();
+    let hex: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if hex.len() == 8 {
+        format!("OROS-{}-{}", &hex[0..4], &hex[4..8])
+    } else {
+        "OROS-0000-0000".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13971,5 +14018,28 @@ mod tests {
         assert!(upd_out.text.contains("channel: testing"));
 
         let _ = std::fs::remove_dir_all(&tmp_files);
+    }
+
+    #[test]
+    fn system_license_print_reports_mit_license_and_software_id() {
+        let mut engine = Engine::new(MockBackend::new());
+        let out = engine.execute("/system license print", "admin").unwrap();
+        assert_eq!(out.rows.len(), 1);
+        let row = &out.rows[0];
+        let sid = row.get("software-id").expect("software-id present");
+        assert!(sid.starts_with("OROS-") && sid.len() == 14, "{sid}");
+        assert_eq!(row.get("license").map(String::as_str), Some("MIT License"));
+        assert_eq!(row.get("product").map(String::as_str), Some("OpenROS-Rust"));
+        assert_eq!(
+            row.get("upstream-reference").map(String::as_str),
+            Some("PawanOsman/OpenROS (MIT License)")
+        );
+        assert!(out.text.contains("/usr/share/doc/openros/LICENSE"));
+        assert!(
+            out.text
+                .contains("/usr/share/doc/openros/THIRD_PARTY_NOTICES.md")
+        );
+        let exp = engine.execute("/system license export", "admin").unwrap();
+        assert!(exp.text.contains("MIT License"));
     }
 }
