@@ -1386,6 +1386,27 @@ pub fn apply_cloud_init_and_default_dhcp(
                         }
                     }
                 } else if nic.dhcp4 {
+                    // [I-08] Remove stale cloud-init static addresses and default routes when switching to DHCP
+                    let old_ci_addrs: Vec<String> = engine
+                        .backend()
+                        .list_addresses()
+                        .into_iter()
+                        .filter(|a| a.interface == target_iface && a.comment == "cloud-init")
+                        .map(|a| a.id)
+                        .collect();
+                    for id in old_ci_addrs {
+                        let _ = engine.backend_mut().remove_address(&id);
+                    }
+                    let old_ci_routes: Vec<String> = engine
+                        .backend()
+                        .list_routes()
+                        .into_iter()
+                        .filter(|r| r.dst_address == "0.0.0.0/0" && r.comment == "cloud-init")
+                        .map(|r| r.id)
+                        .collect();
+                    for id in old_ci_routes {
+                        let _ = engine.backend_mut().remove_route(&id);
+                    }
                     let already = engine
                         .backend()
                         .list_dhcp_clients()

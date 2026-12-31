@@ -1104,6 +1104,8 @@ pub(crate) fn handle_containers<B: SystemBackend>(
                             existing.get("root-dir").map(String::as_str).unwrap_or(""),
                         );
                         openros_engine::container::stop_container(name, &root_dir);
+                        // [I-05] Remove container bundle (autostart, config.json, rootfs) on delete
+                        let _ = std::fs::remove_dir_all(&root_dir);
                     }
                     let _ = guard.remove_generic_entry(CONTAINER_TABLE, &raw_id);
                 }

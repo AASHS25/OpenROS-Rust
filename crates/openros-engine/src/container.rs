@@ -739,10 +739,9 @@ pub fn prepare_bundle(spec: &ContainerSpec, force_repull: bool) -> Result<(), St
         }
     }
 
-    if force_repull || !cfg_path.exists() {
-        let cfg_str = build_oci_config_json(spec, &img_ep, &img_cmd, &img_env, &img_wd);
-        fs::write(&cfg_path, cfg_str).map_err(|e| format!("write {}: {e}", cfg_path.display()))?;
-    }
+    // [I-04] Always regenerate config.json so edited hostname/cmd/entrypoint/env/mounts apply on restart
+    let cfg_str = build_oci_config_json(spec, &img_ep, &img_cmd, &img_env, &img_wd);
+    fs::write(&cfg_path, cfg_str).map_err(|e| format!("write {}: {e}", cfg_path.display()))?;
 
     let autostart_flag = spec.root_dir.join("autostart");
     if spec.start_on_boot {

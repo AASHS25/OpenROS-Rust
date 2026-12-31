@@ -2597,6 +2597,14 @@ impl<B: SystemBackend> Engine<B> {
                 })
             }
             ("snmp", "set") => {
+                // [G-19] Refuse unsupported SNMP trap-target instead of accepting silently
+                if let Some(tt) = kv.get("trap-target")
+                    && !tt.trim().is_empty()
+                {
+                    return Err(
+                        "refused: SNMP trap emission (trap-target) is not yet supported; use SNMPv2c GET/WALK polling".into(),
+                    );
+                }
                 let mut row = self
                     .backend
                     .list_generic("snmp")
@@ -2755,26 +2763,53 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::message("Certificate signed successfully.\n"))
             }
             ("certificate", "export-certificate") => {
+                // [J-13] Reject unsupported export options and fail if no .crt file was exported
+                if let Some(t) = kv.get("type")
+                    && !t.eq_ignore_ascii_case("pem")
+                    && !t.eq_ignore_ascii_case("crt")
+                {
+                    return Err(format!(
+                        "unsupported certificate export type '{t}'; only PEM (.crt) is supported"
+                    ));
+                }
+                if kv
+                    .get("export-passphrase")
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    return Err(
+                        "refused: encrypted export-passphrase is not yet supported for certificate export".into(),
+                    );
+                }
                 let rows = self.backend.list_generic("certificate");
                 let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
                 let certs_dir = self.files_dir.join("certs");
+                let mut exported = 0usize;
                 for t in targets {
                     let Some(row) = rows.iter().find(|r| {
                         r.get(".id").map(String::as_str) == Some(t.as_str())
                             || r.get("name").map(String::as_str) == Some(t.as_str())
                     }) else {
-                        continue;
+                        return Err(format!("certificate '{t}' not found"));
                     };
                     let name = row.get("name").cloned().unwrap_or_else(|| "cert".into());
                     let src = certs_dir.join(format!("{name}.crt"));
                     let dst = self.files_dir.join(format!("cert_export_{name}.crt"));
-                    if src.exists() {
-                        let _ = std::fs::copy(&src, &dst);
+                    if !src.exists() {
+                        return Err(format!(
+                            "certificate '{name}' has not been signed (missing {})",
+                            src.display()
+                        ));
                     }
+                    std::fs::copy(&src, &dst)
+                        .map_err(|e| format!("failed to export certificate '{name}': {e}"))?;
+                    exported += 1;
                 }
-                Ok(CommandOutput::message(
-                    "Certificate exported to /rw/files.\n",
-                ))
+                if exported == 0 {
+                    return Err("no matching certificate found to export".into());
+                }
+                Ok(CommandOutput::message(format!(
+                    "Exported {exported} certificate(s) to /rw/files.\n"
+                )))
             }
             ("user/active", "print") => {
                 let mut rows = Vec::new();
@@ -3018,7 +3053,13 @@ impl<B: SystemBackend> Engine<B> {
                     .into_iter()
                     .next()
                     .unwrap_or_default();
-                let running = std::path::Path::new("/run/openros-sniffer.pid").exists();
+                // [J-08] Verify PID liveness instead of trusting stale pidfiles
+                let running = std::fs::read_to_string("/run/openros-sniffer.pid")
+                    .ok()
+                    .is_some_and(|p| {
+                        let pid = p.trim();
+                        !pid.is_empty() && std::path::Path::new(&format!("/proc/{pid}")).exists()
+                    });
                 let iface = saved
                     .get("interface")
                     .cloned()
@@ -3062,6 +3103,16 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("tool/sniffer", "start") => {
+                // [J-08] Refuse a second capture while an existing sniffer PID is alive; reap stale pidfile
+                if let Ok(old_pid) = std::fs::read_to_string("/run/openros-sniffer.pid") {
+                    let p = old_pid.trim();
+                    if !p.is_empty() && std::path::Path::new(&format!("/proc/{p}")).exists() {
+                        return Err(format!(
+                            "packet sniffer is already running (pid={p}); run /tool sniffer stop first"
+                        ));
+                    }
+                    let _ = std::fs::remove_file("/run/openros-sniffer.pid");
+                }
                 let saved = self
                     .backend
                     .list_generic("tool/sniffer")
@@ -3073,6 +3124,12 @@ impl<B: SystemBackend> Engine<B> {
                     .or_else(|| saved.get("interface"))
                     .cloned()
                     .unwrap_or_else(|| "any".into());
+                if iface != "any"
+                    && self.backend.backend_name() != "mock"
+                    && !std::path::Path::new(&format!("/sys/class/net/{iface}")).exists()
+                {
+                    return Err(format!("interface '{iface}' does not exist"));
+                }
                 let fname = kv
                     .get("file-name")
                     .or_else(|| saved.get("file-name"))
@@ -3102,13 +3159,25 @@ impl<B: SystemBackend> Engine<B> {
                     dst.to_string_lossy().to_string(),
                 ];
                 let mut expr_parts = Vec::new();
-                if let Some(ip) = saved.get("filter-ip-address").filter(|s| !s.is_empty()) {
+                if let Some(ip) = kv
+                    .get("filter-ip-address")
+                    .or_else(|| saved.get("filter-ip-address"))
+                    .filter(|s| !s.is_empty())
+                {
                     expr_parts.push(format!("host {ip}"));
                 }
-                if let Some(p) = saved.get("filter-port").filter(|s| !s.is_empty()) {
+                if let Some(p) = kv
+                    .get("filter-port")
+                    .or_else(|| saved.get("filter-port"))
+                    .filter(|s| !s.is_empty())
+                {
                     expr_parts.push(format!("port {p}"));
                 }
-                if let Some(mp) = saved.get("filter-mac-protocol").filter(|s| !s.is_empty()) {
+                if let Some(mp) = kv
+                    .get("filter-mac-protocol")
+                    .or_else(|| saved.get("filter-mac-protocol"))
+                    .filter(|s| !s.is_empty())
+                {
                     expr_parts.push(format!("ether proto {mp}"));
                 }
                 if !expr_parts.is_empty() {

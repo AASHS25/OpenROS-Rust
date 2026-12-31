@@ -2914,6 +2914,14 @@ pub mod native {
                     let _ = self
                         .run_nl(async move { handle.link().add().bridge(name).execute().await });
                 }
+                // [O-01] Re-apply configured bridge MTU after creation/restore
+                if br.mtu > 0 {
+                    let mtu_s = br.mtu.to_string();
+                    Self::run_cmd_best_effort(
+                        Self::ip_bin(),
+                        &["link", "set", "dev", &br.name, "mtu", &mtu_s],
+                    );
+                }
                 let _ = self.set_interface_disabled(&br.name, br.disabled);
             }
             for port in &snapshot.bridge_ports {

@@ -415,6 +415,86 @@ impl ScriptVm {
         actor: &str,
     ) -> Result<ScriptVal, String> {
         let trimmed = inner.trim();
+        // [H-13] Built-in RouterOS script helper functions: :len, :typeof, :pick
+        if let Some(arg) = trimmed.strip_prefix(":len ") {
+            let v = self.eval_expr(arg.trim(), locals, engine, actor)?;
+            let n = match v {
+                ScriptVal::Array(a) => a.len(),
+                ScriptVal::Str(s) => s.chars().count(),
+                ScriptVal::Nothing => 0,
+                other => other.as_str().chars().count(),
+            };
+            return Ok(ScriptVal::Int(n as i64));
+        }
+        if let Some(arg) = trimmed.strip_prefix(":typeof ") {
+            let v = self.eval_expr(arg.trim(), locals, engine, actor)?;
+            let t = match v {
+                ScriptVal::Int(_) => "num",
+                ScriptVal::Bool(_) => "bool",
+                ScriptVal::Str(_) => "str",
+                ScriptVal::Array(_) => "array",
+                ScriptVal::Nothing => "nothing",
+            };
+            return Ok(ScriptVal::Str(t.to_string()));
+        }
+        if let Some(rest) = trimmed.strip_prefix(":pick ") {
+            let mut toks = Vec::new();
+            let mut cur = String::new();
+            let mut in_q = false;
+            for ch in rest.chars() {
+                if ch == '"' {
+                    in_q = !in_q;
+                    cur.push(ch);
+                } else if ch.is_whitespace() && !in_q {
+                    if !cur.is_empty() {
+                        toks.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            if !cur.is_empty() {
+                toks.push(cur);
+            }
+            if toks.len() < 2 {
+                return Err("usage: [:pick <str|array> <start> [end]]".into());
+            }
+            let target = self.eval_expr(&toks[0], locals, engine, actor)?;
+            let start = self
+                .eval_expr(&toks[1], locals, engine, actor)?
+                .as_i64()?
+                .max(0) as usize;
+            let end = if toks.len() >= 3 {
+                Some(
+                    self.eval_expr(&toks[2], locals, engine, actor)?
+                        .as_i64()?
+                        .max(0) as usize,
+                )
+            } else {
+                None
+            };
+            return match target {
+                ScriptVal::Array(arr) => {
+                    let e = end.unwrap_or(start + 1).min(arr.len());
+                    if toks.len() == 2 {
+                        Ok(arr.get(start).cloned().unwrap_or(ScriptVal::Nothing))
+                    } else if start <= e {
+                        Ok(ScriptVal::Array(arr[start..e].to_vec()))
+                    } else {
+                        Ok(ScriptVal::Array(vec![]))
+                    }
+                }
+                other => {
+                    let chars: Vec<char> = other.as_str().chars().collect();
+                    let e = end.unwrap_or(start + 1).min(chars.len());
+                    if start <= e {
+                        Ok(ScriptVal::Str(chars[start..e].iter().collect()))
+                    } else {
+                        Ok(ScriptVal::Str(String::new()))
+                    }
+                }
+            };
+        }
         // Support `[/system identity get name]`
         if let Some((menu_part, field)) = trimmed.split_once(" get ") {
             let out = engine.execute(&format!("{} print", menu_part.trim()), actor)?;
@@ -1151,5 +1231,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, vec!["3", "10", "3", "2", "1"]);
+    }
+
+    #[test]
+    fn script_builtins_len_typeof_pick() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        let mut vm = ScriptVm::new();
+        let out = vm
+            .eval(
+                ":put [:len \"hello\"]; :put [:typeof 42]; :put [:pick \"abcdef\" 1 4]",
+                &mut engine,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(out, vec!["5", "num", "bcd"]);
     }
 }

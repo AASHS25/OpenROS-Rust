@@ -327,15 +327,12 @@ fn handle_captive_portal_http<B: SystemBackend>(
             }
             // [F-30] & [F-31] Auto-authorize via valid Hotspot cookie or matching MAC user when enabled
             let client_mac = openros_engine::hotspot::lookup_arp_mac(&client_ip);
-            let req_cookie = req
-                .headers
-                .get("cookie")
-                .and_then(|hdr| {
-                    hdr.split(';').map(str::trim).find_map(|pair| {
-                        let (k, v) = pair.split_once('=')?;
-                        (k.trim() == "openros_hs").then(|| v.trim().to_string())
-                    })
-                });
+            let req_cookie = req.headers.get("cookie").and_then(|hdr| {
+                hdr.split(';').map(str::trim).find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    (k.trim() == "openros_hs").then(|| v.trim().to_string())
+                })
+            });
             let auto_user: Option<(String, String)> = {
                 let g = engine.lock().expect("engine mutex poisoned");
                 let snap = g.backend().snapshot();
@@ -582,9 +579,8 @@ fn handle_captive_portal_http<B: SystemBackend>(
                         ck.insert("mac-address".into(), client_mac.clone());
                         ck.insert("token".into(), tok.clone());
                         let _ = g.add_generic_entry(openros_engine::hotspot::HS_COOKIES, ck);
-                        set_cookie_hdr = Some(format!(
-                            "openros_hs={tok}; Path=/; HttpOnly; SameSite=Lax"
-                        ));
+                        set_cookie_hdr =
+                            Some(format!("openros_hs={tok}; Path=/; HttpOnly; SameSite=Lax"));
                     }
                     g.record_log(
                         "hotspot,info",
@@ -2560,6 +2556,23 @@ fn handle_generic_rest<B: SystemBackend>(
             };
             let id = percent_decode(raw_id);
             let mut guard = engine.lock().expect("engine mutex poisoned");
+            // [I-05] Stop running container and remove its bundle directory before deleting row
+            if table == "container/list"
+                && let Some(existing) = guard.backend().list_generic(table).into_iter().find(|r| {
+                    r.get(".id").map(String::as_str) == Some(id.as_str())
+                        || r.get("name").map(String::as_str) == Some(id.as_str())
+                })
+                && let Some(name) = existing.get("name")
+            {
+                let root_dir = openros_engine::container::resolve_root_dir(
+                    name,
+                    existing.get("root-dir").map(String::as_str).unwrap_or(""),
+                );
+                if guard.backend().backend_name() != "mock" {
+                    openros_engine::container::stop_container(name, &root_dir);
+                    let _ = std::fs::remove_dir_all(&root_dir);
+                }
+            }
             match guard.remove_generic_entry(table, &id) {
                 Ok(()) => {
                     sync_routing_if_generic(&guard, table);
