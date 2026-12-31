@@ -348,7 +348,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>GeSITNET</strong><br />
       <a href="https://gesitnet.id">gesitnet.id</a>
     </td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://zetset.id" target="_blank">
+        <img src="sponsor/zetset.png" alt="Zetset" height="60" />
+      </a>
+      <br />
+      <strong>Zetset</strong><br />
+      <a href="https://zetset.id">zetset.id</a>
+    </td>
   </tr>
 </table>
 
