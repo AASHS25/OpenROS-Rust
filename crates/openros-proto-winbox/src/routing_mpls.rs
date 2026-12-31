@@ -71,10 +71,10 @@ fn row_obj_id(row: &BTreeMap<String, String>, idx: usize) -> u32 {
         .unwrap_or((idx + 1) as u32)
 }
 
-fn find_row_by_obj_id<'a>(
-    rows: &'a [BTreeMap<String, String>],
+fn find_row_by_obj_id(
+    rows: &[BTreeMap<String, String>],
     id: u32,
-) -> Option<&'a BTreeMap<String, String>> {
+) -> Option<&BTreeMap<String, String>> {
     rows.iter()
         .enumerate()
         .find_map(|(i, r)| (row_obj_id(r, i) == id).then_some(r))

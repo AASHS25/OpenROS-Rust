@@ -904,7 +904,7 @@ pub mod native {
             let is_blackhole = gateway.eq_ignore_ascii_case("blackhole");
             let gw_ip = Ipv4Addr::from_str(gateway).ok();
             let handle = self.handle.clone();
-            let _ = self.run_nl(async move {
+            self.run_nl(async move {
                 let mut routes = handle.route().get(IpVersion::V4).execute();
                 while let Ok(Some(msg)) = routes.try_next().await {
                     if msg.header.table != 254 || msg.header.destination_prefix_length != prefix {
@@ -2064,7 +2064,7 @@ pub mod native {
                     let want_gw = Ipv6Addr::from_str(&rec.gateway).ok();
                     let want_metric = u32::from(rec.distance.max(1));
                     let handle = self.handle.clone();
-                    let _ = self.run_nl(async move {
+                    self.run_nl(async move {
                         let mut routes = handle.route().get(IpVersion::V6).execute();
                         while let Ok(Some(msg)) = routes.try_next().await {
                             let dst_ok = msg.header.destination_prefix_length == prefix
@@ -2102,7 +2102,7 @@ pub mod native {
                 let metric = u32::from(rec.distance.max(1));
                 let handle = self.handle.clone();
                 if disabled {
-                    let _ = self.run_nl(async move {
+                    self.run_nl(async move {
                         let mut routes = handle.route().get(IpVersion::V6).execute();
                         while let Ok(Some(msg)) = routes.try_next().await {
                             let dst_ok = msg.header.destination_prefix_length == prefix
@@ -2253,7 +2253,7 @@ pub mod native {
                 Ipv4Addr::from_str(&rec.address),
             ) {
                 let handle = self.handle.clone();
-                let _ = self.run_nl(async move {
+                self.run_nl(async move {
                     let mut neighs = handle
                         .neighbours()
                         .get()
@@ -2342,11 +2342,10 @@ pub mod native {
             if let Some(vrf) = existing
                 .iter()
                 .find(|v| v.id == id_or_name || v.name == id_or_name)
+                && let Ok(idx) = self.find_ifindex(&vrf.name)
             {
-                if let Ok(idx) = self.find_ifindex(&vrf.name) {
-                    let handle = self.handle.clone();
-                    let _ = self.run_nl(async move { handle.link().del(idx).execute().await });
-                }
+                let handle = self.handle.clone();
+                let _ = self.run_nl(async move { handle.link().del(idx).execute().await });
             }
             self.shadow.remove_vrf(id_or_name)
         }

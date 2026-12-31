@@ -433,7 +433,7 @@ fn verify_linux_crypt(password: &str, stored_hash: &str) -> bool {
             return false;
         };
         let computed = format_sha512_crypt(password, salt, rounds);
-        return computed.as_bytes().len() == stored_hash.as_bytes().len()
+        return computed.len() == stored_hash.len()
             && bool::from(computed.as_bytes().ct_eq(stored_hash.as_bytes()));
     }
     if let Some(rest) = stored_hash.strip_prefix("$5$") {
@@ -441,7 +441,7 @@ fn verify_linux_crypt(password: &str, stored_hash: &str) -> bool {
             return false;
         };
         let computed = format_sha256_crypt(password, salt, rounds);
-        return computed.as_bytes().len() == stored_hash.as_bytes().len()
+        return computed.len() == stored_hash.len()
             && bool::from(computed.as_bytes().ct_eq(stored_hash.as_bytes()));
     }
 
@@ -488,7 +488,7 @@ fn verify_linux_crypt(password: &str, stored_hash: &str) -> bool {
     let Some(computed) = computed else {
         return false;
     };
-    computed.as_bytes().len() == stored_hash.as_bytes().len()
+    computed.len() == stored_hash.len()
         && bool::from(computed.as_bytes().ct_eq(stored_hash.as_bytes()))
 }
 

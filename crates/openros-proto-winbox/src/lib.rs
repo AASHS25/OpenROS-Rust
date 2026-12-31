@@ -361,6 +361,7 @@ pub(crate) struct SessionState {
     terminals: BTreeMap<u32, TerminalChannel>,
     next_terminal: u32,
     /// Active table subscriptions: `(table_path, client_target) -> { obj_id -> encoded_hash }`.
+    #[allow(clippy::type_complexity)]
     subscriptions: BTreeMap<(Vec<u32>, Vec<u32>), BTreeMap<u32, Vec<u8>>>,
     /// Cached log fingerprint for `[3, 4]` so 1s subscription ticks skip work when no logs changed.
     last_log_fingerprint: Option<(u32, usize, u64, u64)>,
@@ -3889,13 +3890,13 @@ fn handle_interfaces<B: SystemBackend>(
                             if let Some(tid) = msg.get_u32(0x07D3) {
                                 patch.insert("tunnel-id".into(), tid.to_string());
                             }
-                        } else if iface.kind == "macvlan" {
-                            if let Some(m) = msg.get_u32(0x07D2) {
-                                patch.insert(
-                                    "mode".into(),
-                                    if m == 4 { "bridge" } else { "private" }.into(),
-                                );
-                            }
+                        } else if iface.kind == "macvlan"
+                            && let Some(m) = msg.get_u32(0x07D2)
+                        {
+                            patch.insert(
+                                "mode".into(),
+                                if m == 4 { "bridge" } else { "private" }.into(),
+                            );
                         }
                         if let Some(mtu) = msg.get_u32(0x10064).filter(|&m| m >= 64) {
                             patch.insert("mtu".into(), mtu.to_string());
@@ -5351,19 +5352,7 @@ fn handle_gui_transfer<B: SystemBackend>(
                 session.downloads.remove(&h);
                 if let Some(up) = session.uploads.remove(&h) {
                     let complete = up.expected_size == 0 || up.bytes_written >= up.expected_size;
-                    if cmd == 5 && complete && up.bytes_written > 0 {
-                        if let Ok((fname, sz)) = up.finalize()
-                            && let Ok(mut g) = engine.lock()
-                        {
-                            g.record_log(
-                                "winbox,info",
-                                format!(
-                                    "{} uploaded file '{}' ({} bytes)",
-                                    session.username, fname, sz
-                                ),
-                            );
-                        }
-                    } else if cmd == 6 && complete && up.bytes_written > 0 {
+                    if (cmd == 5 || cmd == 6) && complete && up.bytes_written > 0 {
                         if let Ok((fname, sz)) = up.finalize()
                             && let Ok(mut g) = engine.lock()
                         {
@@ -8003,9 +7992,7 @@ mod tests {
                     state.add_u32(0x01, 1); // ether1
                 }
                 2 => {
-                    state
-                        .fields
-                        .retain(|(k, _)| !matches!(*k, 0x0B | 0x0C | 0x0D));
+                    state.fields.retain(|(k, _)| !matches!(*k, 0x0B..=0x0D));
                     state.add_u32(0x0B, ipv4_to_le_u32(Ipv4Addr::new(10, 5, 50, 1)));
                     state.add_u32(0x0C, ipv4_to_le_u32(Ipv4Addr::new(255, 255, 255, 0)));
                     state.add_bool(0x0D, true);

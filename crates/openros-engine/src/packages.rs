@@ -702,12 +702,10 @@ pub fn check_installation(paths: &PackagePaths) -> String {
 }
 
 fn find_curl() -> Option<&'static str> {
-    for p in ["/usr/bin/curl", "/bin/curl", "curl"] {
-        if p == "curl" || Path::new(p).exists() {
-            return Some(p);
-        }
-    }
-    None
+    ["/usr/bin/curl", "/bin/curl", "curl"]
+        .into_iter()
+        .find(|&p| p == "curl" || Path::new(p).exists())
+        .map(|v| v as _)
 }
 
 fn build_curl_common_args(state: &PackageUpdateState) -> Vec<String> {

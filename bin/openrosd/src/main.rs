@@ -117,7 +117,7 @@ fn main() -> ExitCode {
             }
             // Replay saved configuration (hostname, bridges, VLANs, IPs, routes, firewall, QoS, BIRD 3 + FRR routing)
             // + apply Cloud-Init (NoCloud/ConfigDrive) & Default DHCP Client on first boot
-            if let Err(err) = make_engine(config_path).and_then(|mut e| {
+            if let Err(err) = make_engine(config_path).map(|mut e| {
                 match openros_engine::cloud_init::apply_cloud_init_and_default_dhcp(&mut e) {
                     Ok(actions) => {
                         for a in actions {
@@ -142,7 +142,6 @@ fn main() -> ExitCode {
                         &snap.generic_tables,
                     );
                 }
-                Ok(())
             }) {
                 eprintln!("warning: boot config replay skipped ({err})");
             }

@@ -595,12 +595,10 @@ pub fn render_tc_batch(
 }
 
 fn find_tc() -> Option<&'static str> {
-    for p in ["/sbin/tc", "/usr/sbin/tc", "/bin/tc", "tc"] {
-        if p == "tc" || std::path::Path::new(p).exists() {
-            return Some(p);
-        }
-    }
-    None
+    ["/sbin/tc", "/usr/sbin/tc", "/bin/tc", "tc"]
+        .into_iter()
+        .find(|&p| p == "tc" || std::path::Path::new(p).exists())
+        .map(|v| v as _)
 }
 
 /// Apply all Simple Queues, Queue Trees, and Queue Types to live Linux interfaces via `tc`.
@@ -741,12 +739,12 @@ pub fn read_tc_class_stats(ifaces: &[String]) -> BTreeMap<u16, TcClassStats> {
                     e.bytes = e.bytes.saturating_add(bytes);
                     e.packets = e.packets.saturating_add(pkts);
                     e.dropped = e.dropped.saturating_add(dropped);
-                } else if let Some(rest) = trimmed.strip_prefix("rate ") {
-                    if let Some(rate_tok) = rest.split_whitespace().next() {
-                        let bps = parse_tc_rate_token(rate_tok);
-                        let e = totals.entry(minor).or_default();
-                        e.rate_bps = e.rate_bps.saturating_add(bps);
-                    }
+                } else if let Some(rest) = trimmed.strip_prefix("rate ")
+                    && let Some(rate_tok) = rest.split_whitespace().next()
+                {
+                    let bps = parse_tc_rate_token(rate_tok);
+                    let e = totals.entry(minor).or_default();
+                    e.rate_bps = e.rate_bps.saturating_add(bps);
                 }
             }
         }

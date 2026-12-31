@@ -651,7 +651,7 @@ pub(crate) fn handle_bridge_settings<B: SystemBackend>(
                 .unwrap_or(60)
                 .clamp(5, 32767);
             rep.add_u32(0x31, disc_interval);
-            rep.add_bool(0x50, disc.get("lldp-med-net-policy-vlan").is_some());
+            rep.add_bool(0x50, disc.contains_key("lldp-med-net-policy-vlan"));
             rep.add_bool(
                 0x39,
                 disc.get("lldp-mac-phy-config").map(String::as_str) == Some("yes"),
@@ -2996,13 +2996,13 @@ pub(crate) fn handle_dhcp_leases<B: SystemBackend>(
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let leases = guard.backend().list_dhcp_leases();
             for id in ids {
-                if let Some(rec) = leases.iter().find(|l| stable_obj_id(&l.id) == id) {
-                    if let Err(e) = guard.execute(
+                if let Some(rec) = leases.iter().find(|l| stable_obj_id(&l.id) == id)
+                    && let Err(e) = guard.execute(
                         &format!("/ip dhcp-server lease remove {}", rec.id),
                         &session.username,
-                    ) {
-                        return error_reply(msg, ERR_FAILED, &e);
-                    }
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
                 }
             }
             base_reply(msg)
@@ -5673,14 +5673,15 @@ pub(crate) fn handle_files<B: SystemBackend>(
             }
             let target_ids = msg.get_target_ids();
             let mut guard = engine.lock().expect("engine mutex poisoned");
-            if targets.is_empty() && !target_ids.is_empty() {
-                if let Ok(out) = guard.execute("/file print", &session.username) {
-                    for r in &out.rows {
-                        if let Some(name) = r.get("name")
-                            && target_ids.contains(&stable_obj_id(name))
-                        {
-                            targets.push(name.clone());
-                        }
+            if targets.is_empty()
+                && !target_ids.is_empty()
+                && let Ok(out) = guard.execute("/file print", &session.username)
+            {
+                for r in &out.rows {
+                    if let Some(name) = r.get("name")
+                        && target_ids.contains(&stable_obj_id(name))
+                    {
+                        targets.push(name.clone());
                     }
                 }
             }
@@ -5739,14 +5740,14 @@ fn decode_wg_addr(sub: &M2Message) -> Option<String> {
         return Some(host.trim().to_string());
     }
     let fam = sub.get_u32(0xFEFF1F);
-    if fam == Some(2) || (fam.is_none() && sub.get_ip6(0xFEFF21).is_some()) {
-        if let Some(raw6) = sub.get_ip6(0xFEFF21) {
-            let ip = std::net::Ipv6Addr::from(raw6);
-            return Some(match sub.get_u32(0xFEFF25) {
-                Some(pfx) => format!("{ip}/{}", pfx.min(128)),
-                None => ip.to_string(),
-            });
-        }
+    if (fam == Some(2) || (fam.is_none() && sub.get_ip6(0xFEFF21).is_some()))
+        && let Some(raw6) = sub.get_ip6(0xFEFF21)
+    {
+        let ip = std::net::Ipv6Addr::from(raw6);
+        return Some(match sub.get_u32(0xFEFF25) {
+            Some(pfx) => format!("{ip}/{}", pfx.min(128)),
+            None => ip.to_string(),
+        });
     }
     if let Some(ip_u32) = sub.get_u32(0xFEFF20) {
         let ip = le_u32_to_ipv4(ip_u32);
@@ -5791,6 +5792,7 @@ fn decode_wg_addr_list(msg: &M2Message, field_id: u32) -> Option<String> {
     if found { Some(parts.join(",")) } else { None }
 }
 
+#[allow(clippy::type_complexity)]
 fn read_live_wg_peer_stats()
 -> std::collections::BTreeMap<(String, String), (String, u32, u64, u64, u32)> {
     let mut map = std::collections::BTreeMap::new();
@@ -5913,6 +5915,7 @@ fn render_wg_client_config(
     Some(format!("{}\n", lines.join("\n")))
 }
 
+#[allow(clippy::type_complexity)]
 fn encode_wg_peer_obj(
     r: &std::collections::BTreeMap<String, String>,
     idx: usize,
@@ -6948,12 +6951,10 @@ pub(crate) fn handle_simple_queues<B: SystemBackend>(
                     .iter()
                     .find(|r| r.get(".id").map(|s| stable_obj_id(s)) == Some(*id))
                     && let Some(raw_id) = row.get(".id")
-                {
-                    if let Err(e) =
+                    && let Err(e) =
                         guard.execute(&format!("/queue simple remove {raw_id}"), &session.username)
-                    {
-                        return error_reply(msg, ERR_FAILED, &e);
-                    }
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
                 }
             }
             let mut rep = base_reply(msg);
@@ -8220,8 +8221,8 @@ pub(crate) fn handle_resources_irq<B: SystemBackend>(
             let mut total = 0u64;
             let mut best_cpu = 0u32;
             let mut best_cnt = 0u64;
-            for c in 0..cpu_cols {
-                let v: u64 = toks[c].parse().unwrap_or(0);
+            for (c, tok) in toks.iter().enumerate().take(cpu_cols) {
+                let v: u64 = tok.parse().unwrap_or(0);
                 total = total.saturating_add(v);
                 if v > best_cnt {
                     best_cnt = v;
@@ -9120,7 +9121,7 @@ pub(crate) fn handle_neighbors<B: SystemBackend>(
                     })
                 })
             })
-            .or_else(|| if !ifaces.is_empty() { Some(0) } else { None });
+            .or(if !ifaces.is_empty() { Some(0) } else { None });
         if let Some(pos) = local_pos {
             o.add_u32(0x04, (pos + 1) as u32);
         }
@@ -12097,10 +12098,10 @@ fn extract_profile_updates(
     is_add: bool,
 ) -> Vec<String> {
     let mut parts = Vec::new();
-    if let Some(n) = msg.get_text(0x01).or_else(|| msg.get_text(STD_NAME)) {
-        if is_add || !n.is_empty() {
-            parts.push(format!("name=\"{}\"", escape_q(&n)));
-        }
+    if let Some(n) = msg.get_text(0x01).or_else(|| msg.get_text(STD_NAME))
+        && (is_add || !n.is_empty())
+    {
+        parts.push(format!("name=\"{}\"", escape_q(&n)));
     }
     // Local Address (b6b opt, u8 pool ID, u7 ipaddr)
     if let Some(pool_id) = msg.get_u32(0x08) {
@@ -13919,7 +13920,7 @@ pub(crate) fn handle_system_packages<B: SystemBackend>(
             }
         }
         STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
-        1 | 2 | 3 | 4 => {
+        1..=4 => {
             let action = match cmd {
                 1 => "unschedule",
                 2 => "uninstall",
@@ -16589,11 +16590,9 @@ pub(crate) fn handle_romon_settings_and_ping<B: SystemBackend>(
                 row.add_u32(0x64, 0);
                 row.add_string(0x65, "timeout");
             }
-            let loss = if task.seq > 0 {
-                ((task.seq - task.received) * 100) / task.seq
-            } else {
-                0
-            };
+            let loss = ((task.seq - task.received) * 100)
+                .checked_div(task.seq)
+                .unwrap_or(0);
             row.add_u32(0x6B, loss);
             if task.received > 0 {
                 row.add_u32(0x66, task.min_ms);

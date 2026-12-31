@@ -2686,12 +2686,11 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
             sync_runtime_services(&shared);
         }
 
-        if let Ok(encoded) = serde_json::to_string(&resp) {
-            if write_half.write_all(encoded.as_bytes()).await.is_err()
-                || write_half.write_all(b"\n").await.is_err()
-            {
-                break;
-            }
+        if let Ok(encoded) = serde_json::to_string(&resp)
+            && (write_half.write_all(encoded.as_bytes()).await.is_err()
+                || write_half.write_all(b"\n").await.is_err())
+        {
+            break;
         }
     }
 

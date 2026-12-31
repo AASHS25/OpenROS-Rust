@@ -138,7 +138,7 @@ pub fn generate_nonce(seed: u64) -> [u8; 32] {
         .unwrap_or(0);
     let mut state = nanos ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut out = [0u8; 32];
-    for chunk in out.chunks_exact_mut(8) {
+    for chunk in out.as_chunks_mut::<8>().0 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;

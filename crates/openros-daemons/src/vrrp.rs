@@ -28,11 +28,11 @@ pub struct VrrpPacket {
 
 fn ones_complement_checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for c in chunks {
         sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
     }
-    if let Some(&rem) = chunks.remainder().first() {
+    if let Some(&rem) = remainder.first() {
         sum += u32::from(u16::from_be_bytes([rem, 0]));
     }
     while (sum >> 16) != 0 {

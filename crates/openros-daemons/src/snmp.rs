@@ -621,8 +621,8 @@ pub fn refresh_linux_fast_metrics(state: &mut SnmpState, cpu_tracker: &mut CpuSa
                 } else {
                     (agg_u, agg_s, agg_i, total)
                 };
-                if dt > 0 {
-                    let up = ((du.saturating_mul(100)) / dt).min(100) as u32;
+                if let Some(up) = du.saturating_mul(100).checked_div(dt) {
+                    let up = up.min(100) as u32;
                     let sp = ((ds.saturating_mul(100)) / dt).min(100) as u32;
                     let ip = ((di.saturating_mul(100)) / dt).min(100) as u32;
                     state.cpu_user_pct = up;
@@ -641,15 +641,16 @@ pub fn refresh_linux_fast_metrics(state: &mut SnmpState, cpu_tracker: &mut CpuSa
                 let pct = if let Some(&(p_busy, p_total)) = cpu_tracker.prev_cores.get(idx) {
                     let dt = total.saturating_sub(p_total);
                     let db = busy.saturating_sub(p_busy);
-                    if dt > 0 {
-                        ((db.saturating_mul(100)) / dt).min(100) as u32
+                    if let Some(p) = db.saturating_mul(100).checked_div(dt) {
+                        p.min(100) as u32
                     } else {
                         state.cpu_loads.get(idx).copied().unwrap_or(0)
                     }
-                } else if total > 0 {
-                    ((busy.saturating_mul(100)) / total).min(100) as u32
                 } else {
-                    0
+                    busy.saturating_mul(100)
+                        .checked_div(total)
+                        .map(|p| p.min(100) as u32)
+                        .unwrap_or(0)
                 };
                 loads.push(pct);
             }
@@ -660,17 +661,17 @@ pub fn refresh_linux_fast_metrics(state: &mut SnmpState, cpu_tracker: &mut CpuSa
     }
 
     // 4. CPU model name (read once)
-    if state.cpu_model.is_empty() || state.cpu_model == "x86_64 CPU" {
-        if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
-            for line in cpuinfo.lines() {
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim() == "model name"
-                {
-                    let model = v.trim();
-                    if !model.is_empty() {
-                        state.cpu_model = model.to_string();
-                        break;
-                    }
+    if (state.cpu_model.is_empty() || state.cpu_model == "x86_64 CPU")
+        && let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo")
+    {
+        for line in cpuinfo.lines() {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim() == "model name"
+            {
+                let model = v.trim();
+                if !model.is_empty() {
+                    state.cpu_model = model.to_string();
+                    break;
                 }
             }
         }
@@ -1185,11 +1186,12 @@ fn build_mib(state: &SnmpState) -> BTreeMap<Vec<u32>, SnmpVal> {
 
     // UCD dskTable (.2021.9.1.*)
     let disk_avail_kib = state.disk_total_kib.saturating_sub(state.disk_used_kib);
-    let disk_pct = if state.disk_total_kib > 0 {
-        ((state.disk_used_kib.saturating_mul(100)) / state.disk_total_kib).min(100) as i32
-    } else {
-        0
-    };
+    let disk_pct = state
+        .disk_used_kib
+        .saturating_mul(100)
+        .checked_div(state.disk_total_kib)
+        .map(|p| p.min(100) as i32)
+        .unwrap_or(0);
     mib.insert(
         vec![1, 3, 6, 1, 4, 1, 2021, 9, 1, 1, 1],
         SnmpVal::Integer(1),
@@ -1868,14 +1870,16 @@ mod tests {
 
     #[test]
     fn snmp_get_and_if_mib_admin_oper_and_64bit_counters() {
-        let mut st = SnmpState::default();
-        st.enabled = true;
-        st.sys_name = "CoreRouter-ID".into();
-        st.mem_total_kib = 2_097_152;
-        st.mem_used_kib = 524_288;
-        st.disk_total_kib = 131_072;
-        st.disk_used_kib = 16_384;
-        st.cpu_loads = vec![14, 27];
+        let mut st = SnmpState {
+            enabled: true,
+            sys_name: "CoreRouter-ID".into(),
+            mem_total_kib: 2_097_152,
+            mem_used_kib: 524_288,
+            disk_total_kib: 131_072,
+            disk_used_kib: 16_384,
+            cpu_loads: vec![14, 27],
+            ..Default::default()
+        };
         st.ifaces.push(SnmpIfaceEntry {
             index: 2,
             name: "ether1".into(),
@@ -2038,9 +2042,11 @@ mod tests {
 
     #[test]
     fn snmp_getbulk_interleaves_rows_and_honors_non_repeaters() {
-        let mut st = SnmpState::default();
-        st.enabled = true;
-        st.sys_name = "BulkRouter".into();
+        let mut st = SnmpState {
+            enabled: true,
+            sys_name: "BulkRouter".into(),
+            ..Default::default()
+        };
         for idx in 1..=2u32 {
             st.ifaces.push(SnmpIfaceEntry {
                 index: idx,
@@ -2080,9 +2086,11 @@ mod tests {
 
     #[test]
     fn snmp_full_mib_walk_and_live_linux_metrics_succeed() {
-        let mut st = SnmpState::default();
-        st.enabled = true;
-        st.live_linux_metrics = true;
+        let mut st = SnmpState {
+            enabled: true,
+            live_linux_metrics: true,
+            ..Default::default()
+        };
         // Discover at least one real interface on Linux host if present
         if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
             for (idx, ent) in rd.flatten().enumerate() {

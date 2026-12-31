@@ -40,9 +40,9 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 
 ### Instalasi Cloud Image (`.qcow2` + Cloud-Init — Proxmox VE / IDVE / KVM)
 
-OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.7.12-x86_64.qcow2`, Hybrid BIOS + UEFI, dilengkapi **QEMU Guest Agent** dan auto-resize partisi `/rw`):
+OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.7.20-x86_64.qcow2`, Hybrid BIOS + UEFI, dilengkapi **QEMU Guest Agent** dan auto-resize partisi `/rw`):
 
-1. Unduh `openros-rust-0.7.12-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
+1. Unduh `openros-rust-0.7.20-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
 2. Pasang drive **Cloud-Init (`cidata` / `config-2`)** dan atur hostname, user, password, SSH public key, serta konfigurasi IP statis / DHCP (mendukung Cloud-Init v1 maupun Netplan v2). Jika tidak ada konfigurasi IP, DHCP Client otomatis aktif di `ether1`.
 3. Boot VM — akses SSH (menggunakan password maupun SSH key) dan WebFig langsung aktif sesuai parameter Cloud-Init.
 4. **Catatan Login WinBox 4 pada Cloud-Init (`$6$` hash)**:
@@ -231,7 +231,7 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 /system package update install
 
 # Upgrade offline: upload .orospkg via SCP/SFTP ke /files/ (atau WinBox/WebFig Files)
-# scp openros-rust-0.7.12-x86_64.orospkg admin@<IP-ROUTER>:/files/
+# scp openros-rust-0.7.20-x86_64.orospkg admin@<IP-ROUTER>:/files/
 /system package upgrade
 /system reboot
 
@@ -310,10 +310,11 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system
 
 ---
 
-## 11. Security Hardening, RoMON, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.7.12)
+## 11. Security Hardening, RoMON, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.7.20)
 
-- **Audit Security & Stability Hardening (`v0.7.0`–`v0.7.12`)**:
-  - **100% Critical (8/8) & High (127/127)** + **25 Medium** selesai (Batches 1–12 + Medium Batches 1–2), termasuk dukungan boot **128 MB RAM** (`zram` swap & initramfs LZMA2 `dict=1MiB`, PR #6).
+- **Audit Security & Stability Hardening (`v0.7.0`–`v0.7.20`)**:
+  - **100% Audit Tuntas (253 / 253)**: **8/8 Critical**, **127/127 High**, dan **118/118 Medium** selesai (Batches 1–12 + Medium Batches 1–10), termasuk dukungan boot **128 MB RAM** (`zram` swap & initramfs LZMA2 `dict=1MiB`, PR #6), Hotspot **`table inet openros_hotspot`** & `CONFIG_NFT_FIB_*` (PR #8), dan kompatibilitas **aplikasi MikroTik Android** (PR #11).
+  - **Medium Batches 3–10 (`v0.7.13`–`v0.7.20`)**: Persistensi lease DHCPv4, `DHCPDECLINE`, opsi kustom DHCP, durasi gabungan (`1h30m`, `1w`), DNS TCP:53 + TTL dinamis + `SERVFAIL` + lookup upstream async, DHCPv6 `IA_PD` unik + `REBIND`/`RELEASE`/`INFO`, BGP/OSPF live status & alias RouterOS v7, reload `vxlan`/`bonding`/`macvlan`, `radutmp` User Manager, isolasi env/mount container, rollback upgrade atomik + set `.bak` cocok, BIOS Live ISO (`liveiso=1`), validasi `< 180 MiB`, SCP `-O`/`-p`/read-only guard, perbaikan WebFig (`P-08`–`P-15`, `U-01`), IPFIX v10, MNDP per-interface, scheduler skrip/startup, `print where`, `:len`/`:typeof`/`:pick`, serta penolakan eksplisit fitur yang belum didukung.
   - **RBAC & Management Plane**: Penegakan `Policy::Write` dan `Policy::Policy` terpusat pada CLI/SSH/IPC, WinBox 4, WebFig/REST, dan RouterOS Binary API; penyamaran otomatis password/secret/PSK pada `/log`; hak akses `0600` untuk `config.json`; pengelolaan listener dinamis `/ip service` (`winbox`, `www`, `www-ssl`, `api`, `api-ssl`, `ssh`) beserta filter CIDR `address=` di semua layanan; verifikasi SHA-256 murni Rust untuk unduhan `.orospkg`; serta `scp -O` otomatis ke `/rw/files`.
   - **Firewall, Routing & VPN**: Allowlist ketat parameter firewall & dukungan `place-before=`, konsistensi `disabled=yes` pada seluruh tabel, rute blackhole & ECMP, policy routing `lookup-only-in-table`, perbaikan IPsec initiator/responder PSK + proposal + auto-load boot, validasi WireGuard `allowed-address`/`listen-port`, diff-based reload PPP/VPN tanpa memutus sesi aktif, OpenVPN `push "topology subnet"`, format pool `accel-ppp` (`A.B.C.D-H`) & `accel-cmd -H 127.0.0.1`, DHCPv6 multicast `ff02::1:2`, ACL `addresses=` per community SNMP, dan `/ping` non-blocking.
 - **L2 RoMON (`v0.6.x`)**:

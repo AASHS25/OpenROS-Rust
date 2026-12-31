@@ -1718,8 +1718,8 @@ pub fn handle_http_request<B: SystemBackend>(
         let csv = openros_firewall::cgnat::export_csv(&profiles, &pools);
         return HttpResponse {
             status: 200,
-            reason: "OK".into(),
-            content_type: "text/csv; charset=utf-8".into(),
+            reason: "OK",
+            content_type: "text/csv; charset=utf-8",
             body: csv.into_bytes(),
             extra_headers: vec![(
                 "Content-Disposition".into(),
@@ -3242,7 +3242,7 @@ fn run_live_cve_kev_scan() -> JsonValue {
                             .flatten()
                     })
                     .filter_map(|ev| ev.get("fixed").and_then(|f| f.as_str()))
-                    .last()
+                    .next_back()
             })
             .unwrap_or("")
             .to_string();

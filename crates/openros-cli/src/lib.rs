@@ -253,13 +253,12 @@ pub fn parse_streaming_command(line: &str, ctx: &[String]) -> Option<(String, Ve
                     "udp" => udp = v.eq_ignore_ascii_case("yes") || v == "true",
                     "reverse" => reverse = v.eq_ignore_ascii_case("yes") || v == "true",
                     "parallel" => parallel = v.parse::<u32>().ok().map(|n| n.clamp(1, 16)),
-                    "bandwidth" => {
+                    "bandwidth"
                         if !v.is_empty()
                             && v.len() <= 16
-                            && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
-                        {
-                            bandwidth = Some(v.to_string());
-                        }
+                            && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') =>
+                    {
+                        bandwidth = Some(v.to_string());
                     }
                     _ => {}
                 }
@@ -1458,12 +1457,10 @@ pub fn highlight_routeros_line(line: &str, context: &[String]) -> String {
             }
             if tok.contains('/') {
                 // Highlight each slash segment individually
-                let mut seg_i = 0;
-                for piece in tok.split('/') {
+                for (seg_i, piece) in tok.split('/').enumerate() {
                     if seg_i > 0 {
                         out.push('/');
                     }
-                    seg_i += 1;
                     if piece.is_empty() {
                         continue;
                     }

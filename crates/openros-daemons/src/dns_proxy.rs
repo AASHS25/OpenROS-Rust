@@ -743,7 +743,7 @@ async fn handle_tcp_conn(
         .is_some()
     {
         let qlen = u16::from_be_bytes(len_buf) as usize;
-        if qlen < 12 || qlen > 4096 {
+        if !(12..=4096).contains(&qlen) {
             break;
         }
         let mut query = vec![0u8; qlen];

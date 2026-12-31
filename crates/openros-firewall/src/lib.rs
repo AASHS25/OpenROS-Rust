@@ -1233,10 +1233,8 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                                 auth_ips.push(clean);
                             }
                         }
-                        "blocked" => {
-                            if !blocked_ips.contains(&clean) {
-                                blocked_ips.push(clean);
-                            }
+                        "blocked" if !blocked_ips.contains(&clean) => {
+                            blocked_ips.push(clean);
                         }
                         _ => {}
                     }
@@ -1248,10 +1246,8 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                                 auth_macs.push(mac);
                             }
                         }
-                        "blocked" => {
-                            if !blocked_macs.contains(&mac) {
-                                blocked_macs.push(mac);
-                            }
+                        "blocked" if !blocked_macs.contains(&mac) => {
+                            blocked_macs.push(mac);
                         }
                         _ => {}
                     }

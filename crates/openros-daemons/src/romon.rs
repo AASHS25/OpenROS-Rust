@@ -483,7 +483,7 @@ pub fn decode_romon_payload(eth_src: [u8; 6], payload: &[u8]) -> Option<RomonFra
                     let m1 = u16::from_be_bytes([val[10], val[11]]);
                     let m2 = u16::from_be_bytes([val[24], val[25]]);
                     let c = if c1 > 0 && c1 <= 10000 { c1 } else { c2 };
-                    let m = if m1 >= 512 && m1 <= 9600 { m1 } else { m2 };
+                    let m = if (512..=9600).contains(&m1) { m1 } else { m2 };
                     total_cost += if c == 0 { 100 } else { c as u32 };
                     if m >= 512 && (min_l2mtu == 0 || m < min_l2mtu) {
                         min_l2mtu = m;

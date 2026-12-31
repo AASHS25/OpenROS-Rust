@@ -512,11 +512,13 @@ mod tests {
 
     #[test]
     fn capwap_discovery_request_registers_remote_cap_and_builds_response() {
-        let mut st = CapsmanState::default();
-        st.config = CapsmanManagerConfig {
-            enabled: true,
-            identity: "OpenROS-Core".into(),
-            control_ip: "192.168.88.1".into(),
+        let mut st = CapsmanState {
+            config: CapsmanManagerConfig {
+                enabled: true,
+                identity: "OpenROS-Core".into(),
+                control_ip: "192.168.88.1".into(),
+                ..Default::default()
+            },
             ..Default::default()
         };
 

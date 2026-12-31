@@ -33,10 +33,10 @@ fn is_live_router<B: SystemBackend>(engine: &Engine<B>) -> bool {
     engine.files_dir() == Path::new("/rw/files")
 }
 
-fn find_row_by_obj_id<'a>(
-    rows: &'a [BTreeMap<String, String>],
+fn find_row_by_obj_id(
+    rows: &[BTreeMap<String, String>],
     id: u32,
-) -> Option<&'a BTreeMap<String, String>> {
+) -> Option<&BTreeMap<String, String>> {
     rows.iter().enumerate().find_map(|(i, r)| {
         let oid = r
             .get(".id")
@@ -1204,10 +1204,8 @@ pub(crate) fn handle_container_actions<B: SystemBackend>(
             }
             4 => {
                 // Repull
-                if live {
-                    if let Err(e) = openros_engine::container::repull_container(spec) {
-                        return error_reply(msg, ERR_FAILED, &e);
-                    }
+                if live && let Err(e) = openros_engine::container::repull_container(spec) {
+                    return error_reply(msg, ERR_FAILED, &e);
                 }
                 guard.record_log(
                     "container,info",

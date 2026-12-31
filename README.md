@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.7.12-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.7.20-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -20,8 +20,16 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.7.12`)
+## What's New (`v0.6.x`–`v0.7.20`)
 
+- **100% Audit Remediation Complete (`v0.7.0`–`v0.7.20` — 253 / 253 Findings Resolved) + Community PRs [#8](https://github.com/dionipe/OpenROS-Rust/pull/8) & [#11](https://github.com/dionipe/OpenROS-Rust/pull/11)**:
+  - **All 8 Critical (8/8), 127 High (127/127), and 118 Medium (118/118) audit findings resolved**, across Batches 1–12 and Medium Batches 1–10.
+  - **Hotspot `inet` Table & Kernel FIB Support (PR [#8](https://github.com/dionipe/OpenROS-Rust/pull/8), by @iluser)**: Moved Hotspot enforcement to `table inet openros_hotspot` (dropping legacy `ip` table), replaced `fib daddr type != local` with explicit `meta nfproto ipv4 ip daddr != <hotspot-address>`, pinned IPv4 guards so IPv6 forwarding is preserved, and enabled `CONFIG_NFT_FIB_INET/IPV4/IPV6=y` in `image/kernel.config`.
+  - **MikroTik Android App Compatibility (PR [#11](https://github.com/dionipe/OpenROS-Rust/pull/11), by @idpanyoet)**: Reported bare numeric RouterOS version `"7.3"` in `[24, 1]` (moved OpenROS version string to Model `[24, 2]`), implemented `STD_GET_COUNT` (`0xFE0015`) on `[63, 13]` for active Hotspot count, and returned RouterOS defaults (`INTERFACE_LIST_NONE`) for Detect Internet `[132, 1]`.
+  - **Medium Batches 3–10 (`v0.7.13`–`v0.7.20`)**:
+    - **Routing & VPN**: BGP export redistribute filtering (`RTS_STATIC`/`RTS_DEVICE`), RouterOS v7 BGP/OSPF aliases, live BGP session & OSPF neighbor status (`BIRD 3`/`FRR`), BGP `connection add` AS validation, `vxlan`/`bonding`/`macvlan` recreate on immutable changes + live Ethernet MAC set, SSTP disconnect cleanup, `accel-ppp` static profile IPv4 `chap-secrets`, OpenVPN `/ppp active` session reader, PPPoE `use-peer-dns` (`ip-up`/`ip-down`) & `rp_pppoe_service`, IPsec `active-peers` parsing, WinBox IPsec Keys `STD_ADD`, RADIUS live reload & strict non-empty secret for DAE/CoA (`UDP:3799`), and fail-closed refusals for unsupported IKEv1/custom port, `one-session-per-host` per-username clash, Traffic Flow `interfaces!=all`, `veth` netns, SNMP `trap-target`, PPPoE Scan, and BTest Server.
+    - **DHCP, DNS, Hotspot & User Manager**: Atomic DHCPv4 lease persistence (`/rw/etc/openros/dhcp-leases.tsv`), ignore foreign `server-id`, `DHCPDECLINE` 10m quarantine, custom DHCP options (`parse_dhcp_option_value`), compound duration parser (`1h30m`, `1w`), async DNS TCP:53 + min-RR TTL + `SERVFAIL` + non-blocking upstream tasks, DHCPv6 per-DUID `IA_PD` + `REBIND`/`RELEASE`/`INFORMATION-REQUEST`, Hotspot root redirect / `openros_hs` cookie / MAC login / boot active-session cleanup / `walled-garden` host refusal, and FreeRADIUS `radutmp` for User Manager live Sessions.
+    - **Tools, Scripting, Container, WebFig & Installer**: IPFIX `version=10`, per-interface MNDP respecting `discover-interface-list` & real MAC, scheduler script resolution / multi-statement `ScriptVm::eval` / `start-time=startup`, `/export` dynamic filter, `/system history print` + clear after backup load, left-associative script math / negative `:for step=` / `:len` / `:typeof` / `:pick`, `print where` filtering, strict unknown-property rejection on `/ip address` & `/ip route`, `certificate sign` persistence & `export-certificate` validation, interface-bound `/tool wol`, rule-filtered remote syslog, `/tool ip-scan` 256 cap warning, `/tool sniffer` PID liveness check, `/tool fetch` timeouts, container config regen / delete cleanup / env+mount isolation / unified CLI `container/list`, Cloud-Init static-to-DHCP cleanup, bridge MTU boot restore, WebFig DNS/OSPF/IPv6/comment/`data-id`/UTF-8/`401` stop-polling fixes, `CVE/KEV` `SCAN_FAILED` guard, SCP `-O`/`-p`/multi-file + read-only upload denial, atomic upgrade rollback & matched `.bak` set, BIOS Live ISO menu entry, and `< 180 MiB` install guard.
 - **Complete Critical & High Audit Remediation + Medium Batches 1–2 (`v0.7.6`–`v0.7.12`)**:
   - **100% of Critical (8/8) & High (127/127) audit findings resolved**, plus **25 Medium findings** resolved across Batches 1–2 (`A-08/09`, `B-04/05`, `C-07/11/12/13/14/16/17`, `D-04/05/07/08/09/10/14/15/18/19/20`, `E-04/06/09`).
   - **Low-Memory 128 MB Boot Fix (PR [#6](https://github.com/dionipe/OpenROS-Rust/pull/6), by @AgungBahtiarr)**: Reduced initramfs LZMA2 dictionary (`preset=9,dict=1MiB`, decompression RAM 65 MiB → ~2 MiB), enabled automatic `zram` swap below 256 MB RAM, and raised IPC socket wait to 30s.
@@ -128,7 +136,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.7.12)
+├── Cargo.toml                    # Cargo workspace (v0.7.20)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend

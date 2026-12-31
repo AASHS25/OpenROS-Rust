@@ -68,21 +68,17 @@ pub fn get_runtime_state(name: &str) -> Option<RuntimeOverlayState> {
 }
 
 pub fn crun_bin() -> Option<&'static str> {
-    for p in ["/usr/bin/crun", "/bin/crun", "/usr/sbin/crun"] {
-        if Path::new(p).exists() {
-            return Some(p);
-        }
-    }
-    None
+    ["/usr/bin/crun", "/bin/crun", "/usr/sbin/crun"]
+        .into_iter()
+        .find(|&p| Path::new(p).exists())
+        .map(|v| v as _)
 }
 
 fn curl_bin() -> Option<&'static str> {
-    for p in ["/usr/bin/curl", "/bin/curl"] {
-        if Path::new(p).exists() {
-            return Some(p);
-        }
-    }
-    None
+    ["/usr/bin/curl", "/bin/curl"]
+        .into_iter()
+        .find(|&p| Path::new(p).exists())
+        .map(|v| v as _)
 }
 
 /// Sanitize a container name for filesystem and crun usage.
@@ -544,6 +540,7 @@ fn extract_tar_into(tar_path: &Path, rootfs: &Path) -> Result<(), String> {
 }
 
 /// Pull an OCI / Docker image into `spec.root_dir/rootfs` and return `(entrypoint, cmd, env, workdir)`.
+#[allow(clippy::type_complexity)]
 fn pull_remote_image(
     spec: &ContainerSpec,
 ) -> Result<(Vec<String>, Vec<String>, Vec<String>, String), String> {

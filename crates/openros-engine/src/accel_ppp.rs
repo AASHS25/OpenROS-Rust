@@ -40,7 +40,7 @@ pub struct AccelPppStatus {
 /// into Accel-PPP `down/up` kbps format (`"20480/10240"` — note RouterOS is `rx/tx` from router's
 /// perspective i.e. upload/download, whereas Accel-PPP `chap-secrets` / `shaper` uses `down/up` kbps).
 pub fn convert_ros_rate_to_accel_kbps(raw: &str) -> Option<String> {
-    let first_part = raw.trim().split_whitespace().next()?.trim();
+    let first_part = raw.split_whitespace().next()?.trim();
     if first_part.is_empty() {
         return None;
     }

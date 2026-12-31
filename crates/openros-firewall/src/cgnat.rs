@@ -504,8 +504,13 @@ mod tests {
         assert_eq!((allocs[1].port_start, allocs[1].port_end), (2048, 3071));
 
         // Instant reverse lookup
-        let hit = reverse_lookup(&[prof.clone()], &pools, Ipv4Addr::new(203, 0, 113, 1), 2500)
-            .expect("reverse lookup hit");
+        let hit = reverse_lookup(
+            std::slice::from_ref(&prof),
+            &pools,
+            Ipv4Addr::new(203, 0, 113, 1),
+            2500,
+        )
+        .expect("reverse lookup hit");
         assert_eq!(hit.private_ip, "100.64.0.2");
 
         // nftables hierarchical ruleset

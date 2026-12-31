@@ -69,10 +69,7 @@ fn row_id(r: &BTreeMap<String, String>, idx: usize) -> u32 {
         .unwrap_or((idx + 1) as u32)
 }
 
-fn find_row<'a>(
-    rows: &'a [BTreeMap<String, String>],
-    id: u32,
-) -> Option<&'a BTreeMap<String, String>> {
+fn find_row(rows: &[BTreeMap<String, String>], id: u32) -> Option<&BTreeMap<String, String>> {
     rows.iter()
         .enumerate()
         .find(|(i, r)| row_id(r, *i) == id)

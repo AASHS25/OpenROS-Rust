@@ -83,10 +83,11 @@ fn strip_inline_comment(line: &str) -> &str {
         match ch {
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => {
-                if i == 0 || line.as_bytes()[i - 1].is_ascii_whitespace() {
-                    return &line[..i];
-                }
+            '#' if !in_single
+                && !in_double
+                && (i == 0 || line.as_bytes()[i - 1].is_ascii_whitespace()) =>
+            {
+                return &line[..i];
             }
             _ => {}
         }
@@ -284,10 +285,8 @@ pub fn parse_meta_data(text: &str, out: &mut CloudInitConfig) {
             }
             match key {
                 "instance-id" | "instance_id" => out.instance_id = Some(val),
-                "local-hostname" | "hostname" => {
-                    if out.hostname.is_none() {
-                        out.hostname = Some(val);
-                    }
+                "local-hostname" | "hostname" if out.hostname.is_none() => {
+                    out.hostname = Some(val);
                 }
                 _ => {}
             }
@@ -829,14 +828,12 @@ fn parse_network_config_v2(text: &str, out: &mut CloudInitConfig) {
                         nic.addresses.push(cidr);
                     }
                 }
-                "nameservers.addresses" => {
-                    if item.parse::<Ipv4Addr>().is_ok() {
-                        if !nic.dns_servers.contains(&item) {
-                            nic.dns_servers.push(item.clone());
-                        }
-                        if !out.dns_servers.contains(&item) {
-                            out.dns_servers.push(item);
-                        }
+                "nameservers.addresses" if item.parse::<Ipv4Addr>().is_ok() => {
+                    if !nic.dns_servers.contains(&item) {
+                        nic.dns_servers.push(item.clone());
+                    }
+                    if !out.dns_servers.contains(&item) {
+                        out.dns_servers.push(item);
                     }
                 }
                 _ => {}
@@ -990,12 +987,12 @@ fn find_cloud_init_devices() -> Vec<String> {
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
             let upper = line.to_uppercase();
-            if upper.contains("LABEL=\"CIDATA\"") || upper.contains("LABEL=\"CONFIG-2\"") {
-                if let Some((dev, _)) = line.split_once(':') {
-                    let d = dev.trim().to_string();
-                    if !devs.contains(&d) {
-                        devs.push(d);
-                    }
+            if (upper.contains("LABEL=\"CIDATA\"") || upper.contains("LABEL=\"CONFIG-2\""))
+                && let Some((dev, _)) = line.split_once(':')
+            {
+                let d = dev.trim().to_string();
+                if !devs.contains(&d) {
+                    devs.push(d);
                 }
             }
         }

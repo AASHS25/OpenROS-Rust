@@ -600,7 +600,7 @@ impl TorchAggregator {
             });
         }
         // Sort busiest flows first (cap at 256 rows to keep WinBox responsive)
-        rows.sort_by(|a, b| (b.tx_bps + b.rx_bps).cmp(&(a.tx_bps + a.rx_bps)));
+        rows.sort_by_key(|a| std::cmp::Reverse(a.tx_bps + a.rx_bps));
         rows.truncate(256);
 
         TorchSnapshot {

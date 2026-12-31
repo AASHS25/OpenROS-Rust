@@ -105,14 +105,13 @@ pub fn recommended_conntrack_max_from_mem_kib(mem_kib: u64) -> u32 {
 pub fn host_mem_total_kib() -> u64 {
     if let Ok(text) = fs::read_to_string("/proc/meminfo") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(n) = rest
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(n) = rest
                     .split_whitespace()
                     .next()
                     .and_then(|s| s.parse::<u64>().ok())
-                {
-                    return n;
-                }
+            {
+                return n;
             }
         }
     }

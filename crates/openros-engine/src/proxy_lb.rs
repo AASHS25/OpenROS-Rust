@@ -20,12 +20,10 @@ pub fn config_path_for(files_dir: &Path) -> PathBuf {
 }
 
 pub fn haproxy_bin() -> Option<&'static str> {
-    for p in ["/usr/sbin/haproxy", "/sbin/haproxy", "/usr/bin/haproxy"] {
-        if Path::new(p).exists() {
-            return Some(p);
-        }
-    }
-    None
+    ["/usr/sbin/haproxy", "/sbin/haproxy", "/usr/bin/haproxy"]
+        .into_iter()
+        .find(|&p| Path::new(p).exists())
+        .map(|v| v as _)
 }
 
 pub fn is_haproxy_running() -> bool {
@@ -202,11 +200,13 @@ pub fn write_and_reload(cfg_path: &Path, cfg_text: &str, enabled: bool) -> Resul
     });
 
     // [F-27] Only validate with `haproxy -c` when enabled AND at least one listener exists
-    if enabled && has_listener && haproxy_bin().is_some() {
-        if let Err(e) = validate_cfg_file(&tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+    if enabled
+        && has_listener
+        && haproxy_bin().is_some()
+        && let Err(e) = validate_cfg_file(&tmp)
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     fs::rename(&tmp, cfg_path).map_err(|e| format!("install {}: {e}", cfg_path.display()))?;
 
@@ -248,11 +248,11 @@ pub fn write_and_reload(cfg_path: &Path, cfg_text: &str, enabled: bool) -> Resul
         .ok();
     let mut cmd = Command::new(bin);
     cmd.args(["-D", "-f"]).arg(cfg_path);
-    if let Some(f) = log_file {
-        if let Ok(f2) = f.try_clone() {
-            cmd.stdout(Stdio::from(f));
-            cmd.stderr(Stdio::from(f2));
-        }
+    if let Some(f) = log_file
+        && let Ok(f2) = f.try_clone()
+    {
+        cmd.stdout(Stdio::from(f));
+        cmd.stderr(Stdio::from(f2));
     }
     let out = cmd
         .output()

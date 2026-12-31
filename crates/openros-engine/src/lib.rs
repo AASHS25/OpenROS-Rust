@@ -379,8 +379,6 @@ impl<B: SystemBackend> Engine<B> {
                     "ospf,info"
                 } else if msg.contains("charon") || msg.contains("ipsec") {
                     "ipsec,info"
-                } else if msg.contains("kernel") {
-                    "system,info"
                 } else {
                     "system,info"
                 };
@@ -2187,10 +2185,10 @@ impl<B: SystemBackend> Engine<B> {
                     if start > end || end >= rows.len() {
                         return Err(format!("item range '{part}' out of range"));
                     }
-                    for i in start..=end {
-                        let id = rows[i]
+                    for (i, row) in rows.iter().enumerate().take(end + 1).skip(start) {
+                        let id = row
                             .get(".id")
-                            .or_else(|| rows[i].get("name"))
+                            .or_else(|| row.get("name"))
                             .cloned()
                             .unwrap_or_else(|| i.to_string());
                         if !resolved.contains(&id) {
@@ -10364,7 +10362,7 @@ fn read_proc_profile_rows() -> Vec<BTreeMap<String, String>> {
             entries.push((utime + stime, pid, name));
         }
     }
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0));
     entries.truncate(15);
     entries
         .into_iter()
@@ -10974,6 +10972,7 @@ fn validate_ip_or_pool(
 
 /// Resolve a PPP profile's `(local_ip, remote_ranges, remote_pool_name, dns_servers, use_encryption)`
 /// from a `StateSnapshot`, expanding IP Pool names into concrete IPv4 ranges!
+#[allow(clippy::type_complexity)]
 pub fn resolve_ppp_profile_network(
     snap: &openros_sys::StateSnapshot,
     profile_name: &str,
@@ -12011,10 +12010,9 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
     if let Some(sstp) = tables
         .get("interface/sstp-server/server")
         .and_then(|v| v.first())
+        && let Ok(json) = serde_json::to_string_pretty(sstp)
     {
-        if let Ok(json) = serde_json::to_string_pretty(sstp) {
-            let _ = std::fs::write(SSTP_CONFIG_STATE_PATH, json);
-        }
+        let _ = std::fs::write(SSTP_CONFIG_STATE_PATH, json);
     }
 
     Ok(())

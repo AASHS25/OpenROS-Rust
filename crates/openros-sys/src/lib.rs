@@ -1179,6 +1179,7 @@ pub trait SystemBackend: Send {
         params: BTreeMap<String, String>,
         comment: String,
     ) -> Result<String, String>;
+    #[allow(clippy::too_many_arguments)]
     fn set_firewall_rule(
         &mut self,
         table: &str,
@@ -1647,6 +1648,7 @@ impl SystemBackend for Box<dyn SystemBackend> {
     ) -> Result<String, String> {
         (**self).add_firewall_rule(table, chain, action, params, comment)
     }
+    #[allow(clippy::too_many_arguments)]
     fn set_firewall_rule(
         &mut self,
         table: &str,
@@ -3700,6 +3702,7 @@ impl SystemBackend for MockBackend {
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_firewall_rule(
         &mut self,
         table: &str,
@@ -4449,7 +4452,7 @@ impl SystemBackend for MockBackend {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        if new_cidrs.iter().any(|nc| *nc == ec) {
+                        if new_cidrs.contains(&ec) {
                             return Err(format!(
                                 "wireguard allowed-address '{ec}' is already assigned to another peer on '{iface}'"
                             ));
@@ -4551,7 +4554,7 @@ impl SystemBackend for MockBackend {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        if new_cidrs.iter().any(|nc| *nc == ec) {
+                        if new_cidrs.contains(&ec) {
                             return Err(format!(
                                 "wireguard allowed-address '{ec}' is already assigned to another peer on '{iface}'"
                             ));
