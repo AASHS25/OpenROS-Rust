@@ -62,6 +62,7 @@ pub const STD_CANCEL: u32 = 0x00FE_0011;
 pub const STD_SUBSCRIBE: u32 = 0x00FE_0012;
 pub const STD_UNSUBSCRIBE: u32 = 0x00FE_0013;
 pub const STD_DEAD: u32 = 0x00FE_0013;
+pub const STD_GET_COUNT: u32 = 0x00FE_0015;
 pub const STD_COUNT: u32 = 0x00FE_0019;
 pub const STD_FRESH: u32 = 0x00FE_001D;
 

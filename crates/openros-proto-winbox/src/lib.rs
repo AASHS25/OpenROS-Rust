@@ -32,9 +32,9 @@ use crate::ecsrp5::{SrpServer, StreamKeys, fill_random, make_validator};
 use crate::m2::{
     ERR_FAILED, ERR_NO_ITEM, ERR_UNSUPPORTED, M2Message, MEPTY_DATA, MEPTY_LOGIN, MEPTY_LOGOUT,
     MEPTY_RESIZE, STD_ADD, STD_CANCEL, STD_CAPABILITIES, STD_COMMENT, STD_COUNT, STD_DEAD,
-    STD_DISABLED, STD_DYNAMIC, STD_FINISHED, STD_FLAGS, STD_FRESH, STD_GET, STD_ID, STD_ITEM_GET,
-    STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_OBJECTS, STD_POLL, STD_REMOVE, STD_SET,
-    STD_SETUP, STD_START, STD_SUBSCRIBE, STD_UNSUBSCRIBE, SYS_BANNER, SYS_CMD, SYS_ERRNO,
+    STD_DISABLED, STD_DYNAMIC, STD_FINISHED, STD_FLAGS, STD_FRESH, STD_GET, STD_GET_COUNT, STD_ID,
+    STD_ITEM_GET, STD_ITEM_SET, STD_LIST, STD_MOVE, STD_NAME, STD_OBJECTS, STD_POLL, STD_REMOVE,
+    STD_SET, STD_SETUP, STD_START, STD_SUBSCRIBE, STD_UNSUBSCRIBE, SYS_BANNER, SYS_CMD, SYS_ERRNO,
     SYS_ERRSTR, SYS_FROM, SYS_REQID, SYS_STATUS, SYS_TO, SYS_TYPE,
 };
 use crate::transport::{decrypt_frame, encrypt_wire};
@@ -42,6 +42,11 @@ use crate::transport::{decrypt_frame, encrypt_wire};
 pub const WINBOX_PORT: u16 = 8291;
 pub const VERSION_BANNER: &str = "msg-proxy-7.3";
 const CLIENT_VERSION: &str = "3.42rc1";
+/// RouterOS version reported in `[24, 1]`. RouterOS sends a bare number here and the MikroTik
+/// Android app rejects anything else ("Unknown version").
+const ROS_VERSION: &str = "7.3";
+/// Interface list "none", the RouterOS default for Detect Internet.
+const INTERFACE_LIST_NONE: u32 = 0x0200_0001;
 
 /// Pre-computed WinBox EC-SRP5 account store (username -> (salt, 33-byte x_gamma)).
 #[derive(Debug, Clone)]
@@ -1350,6 +1355,7 @@ fn dispatch_message<B: SystemBackend>(
             | STD_GET
             | STD_ITEM_GET
             | STD_COUNT
+            | STD_GET_COUNT
             | STD_CAPABILITIES
             | STD_SUBSCRIBE
             | STD_UNSUBSCRIBE
@@ -1469,10 +1475,7 @@ fn dispatch_message<B: SystemBackend>(
             let mut rep = base_reply(msg);
             let guard = engine.lock().expect("engine mutex poisoned");
             rep.add_string(0x0C, guard.identity());
-            rep.add_string(
-                0x0D,
-                format!("7.3 (OpenROS-Rust {})", env!("CARGO_PKG_VERSION")),
-            );
+            rep.add_string(0x0D, ROS_VERSION);
             vec![rep]
         }
         ([24, 1], STD_ITEM_SET) => {
@@ -1708,7 +1711,25 @@ fn dispatch_message<B: SystemBackend>(
         ([63, 14], _) => vec![hotspot::handle_hotspot_server_profiles(msg, cmd, engine)],
         ([63, 1], _) => vec![hotspot::handle_hotspot_users(msg, cmd, engine)],
         ([63, 3], _) => vec![hotspot::handle_hotspot_user_profiles(msg, cmd, engine)],
+        ([63, 13], STD_GET_COUNT) => {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            let mut rep = base_reply(msg);
+            rep.add_u32(
+                STD_COUNT,
+                guard.backend().list_generic("ip/hotspot/active").len() as u32,
+            );
+            vec![rep]
+        }
         ([63, 13], _) => vec![hotspot::handle_hotspot_active(msg, cmd, engine)],
+        // Detect Internet ([132, 1]) is not implemented: answer the RouterOS defaults (disabled)
+        ([132, 1], STD_ITEM_GET) => {
+            let mut rep = base_reply(msg);
+            for key in 1..=4 {
+                rep.add_u32(key, INTERFACE_LIST_NONE);
+            }
+            rep.add_u32(5, 120);
+            vec![rep]
+        }
         ([63, 8], _) => vec![hotspot::handle_hotspot_hosts(msg, cmd, engine)],
         ([63, 5], _) => vec![hotspot::handle_hotspot_cookies(msg, cmd, engine)],
         ([63, 10], _) => vec![hotspot::handle_hotspot_ip_bindings(msg, cmd, engine)],
@@ -2483,7 +2504,7 @@ fn handle_resources<B: SystemBackend>(
     rep.add_u64(0x2B, free_disk);
     rep.add_u32_array(0x22, vec![1; res.cpu_count.max(1)]);
     rep.add_u32(0x2E, ((res.uptime_secs * 100) & 0xFFFF_FFFF) as u32);
-    rep.add_string(0x2C, "x86 OpenROS-Rust");
+    rep.add_string(0x2C, format!("x86 {}", res.version));
     rep.add_u64(0x13, 0);
     rep.add_u64(0x14, 0);
     rep.add_string(0x27, "2026-12-26 00:00:00");
@@ -8508,5 +8529,29 @@ mod tests {
                 .get_u32(SYS_ERRNO)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn android_dashboard_queries_are_answered() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+        let mut ask = |to: Vec<u32>, cmd: u32| {
+            let mut m = M2Message::new();
+            m.add_u32_array(SYS_TO, to);
+            m.add_u32(SYS_CMD, cmd);
+            dispatch_message(&mut session, &m, &engine).remove(0)
+        };
+        let version = ask(vec![24, 1], STD_ITEM_GET).get_text(0x0D).unwrap();
+        assert!(
+            version.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
+            "{version}"
+        );
+        assert_eq!(ask(vec![63, 13], STD_GET_COUNT).get_u32(STD_COUNT), Some(0));
+        assert_eq!(
+            ask(vec![132, 1], STD_ITEM_GET).get_u32(1),
+            Some(INTERFACE_LIST_NONE)
+        );
+        let model = ask(vec![24, 2], STD_ITEM_GET).get_text(0x2C).unwrap();
+        assert!(model.contains(env!("CARGO_PKG_VERSION")), "{model}");
     }
 }
