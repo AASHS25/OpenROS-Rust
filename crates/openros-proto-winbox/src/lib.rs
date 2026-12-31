@@ -1792,15 +1792,28 @@ fn dispatch_message<B: SystemBackend>(
         )],
         ([127, 4], _) => vec![windows::handle_romon_discovery(session, msg, cmd, engine)],
         // Graceful empty responses for subscriptions, gets & auxiliary item/list windows
-        (_, STD_SUBSCRIBE | STD_UNSUBSCRIBE | STD_ITEM_GET | STD_GET) => {
+        (p, STD_SUBSCRIBE | STD_UNSUBSCRIBE | STD_ITEM_GET | STD_GET) => {
+            if cmd != STD_UNSUBSCRIBE && !p.is_empty() {
+                eprintln!("winbox: unhandled to={p:?} cmd=0x{cmd:x}");
+            }
             vec![base_reply(msg)]
         }
-        (_, STD_LIST) => vec![list_reply(msg, Vec::new())],
-        _ => vec![error_reply(
-            msg,
-            ERR_UNSUPPORTED,
-            "Unsupported management command",
-        )],
+        (p, STD_LIST) => {
+            if !p.is_empty() {
+                eprintln!("winbox: unhandled list to={p:?}");
+            }
+            vec![list_reply(msg, Vec::new())]
+        }
+        (p, c) => {
+            if !p.is_empty() {
+                eprintln!("winbox: unsupported to={p:?} cmd=0x{c:x}");
+            }
+            vec![error_reply(
+                msg,
+                ERR_UNSUPPORTED,
+                "Unsupported management command",
+            )]
+        }
     }
 }
 

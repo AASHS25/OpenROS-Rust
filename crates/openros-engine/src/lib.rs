@@ -13500,7 +13500,14 @@ pub fn service_allows_peer(
     cidrs.iter().any(|c| peer_ip_matches_cidr(peer, c))
 }
 
-fn system_software_id() -> String {
+pub fn system_software_id() -> String {
+    const PERSIST_PATH: &str = "/rw/etc/openros/software-id";
+    if let Ok(saved) = std::fs::read_to_string(PERSIST_PATH) {
+        let trimmed = saved.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     let raw = std::fs::read_to_string("/etc/machine-id")
         .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
         .unwrap_or_default();
@@ -13510,11 +13517,52 @@ fn system_software_id() -> String {
         .take(8)
         .map(|c| c.to_ascii_uppercase())
         .collect();
-    if hex.len() == 8 {
+    let id = if hex.len() == 8 {
         format!("OROS-{}-{}", &hex[0..4], &hex[4..8])
     } else {
-        "OROS-0000-0000".to_string()
+        // Fallback: derive a deterministic ID from the first non-loopback NIC MAC, else /dev/urandom
+        let mut seed: Vec<u8> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n != "lo")
+                .collect();
+            names.sort();
+            for n in names {
+                if let Ok(mac) = std::fs::read_to_string(format!("/sys/class/net/{n}/address")) {
+                    let m = mac.trim();
+                    if !m.is_empty() && m != "00:00:00:00:00:00" {
+                        seed.extend_from_slice(m.as_bytes());
+                        break;
+                    }
+                }
+            }
+        }
+        if seed.is_empty() {
+            use std::io::Read;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                let mut buf = [0u8; 8];
+                if f.read_exact(&mut buf).is_ok() {
+                    seed.extend_from_slice(&buf);
+                }
+            }
+        }
+        if seed.is_empty() {
+            "OROS-0000-0000".to_string()
+        } else {
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(&seed);
+            format!(
+                "OROS-{:02X}{:02X}-{:02X}{:02X}",
+                digest[0], digest[1], digest[2], digest[3]
+            )
+        }
+    };
+    if id != "OROS-0000-0000" && std::path::Path::new("/rw/etc/openros").is_dir() {
+        let _ = std::fs::write(PERSIST_PATH, format!("{id}\n"));
     }
+    id
 }
 
 #[cfg(test)]
