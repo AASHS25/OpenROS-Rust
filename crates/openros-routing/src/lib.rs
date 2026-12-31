@@ -73,6 +73,8 @@ pub struct OspfArea {
     pub area_id: String,
     pub networks: Vec<String>,
     #[serde(default)]
+    pub interfaces: Vec<String>,
+    #[serde(default)]
     pub passive_interfaces: Vec<String>,
     #[serde(default)]
     pub redistribute_static: bool,
@@ -325,35 +327,50 @@ pub fn render_bird_config(
 
     // Collect all filter chains (both defined and referenced by BGP)
     let mut chains: BTreeSet<String> = BTreeSet::new();
+    let mut chain_default_as: BTreeMap<String, u32> = BTreeMap::new();
+    let mut extra_chain_as: BTreeSet<(String, u32)> = BTreeSet::new();
     for f in &cfg.filters {
         if !f.disabled && !f.chain.is_empty() {
             validate_label(&f.chain, "routing filter chain")?;
             chains.insert(f.chain.clone());
         }
     }
+    let default_local_as: u32 = cfg
+        .bgp
+        .iter()
+        .find(|b| !b.disabled && b.local_as > 0)
+        .or_else(|| cfg.bgp.iter().find(|b| b.local_as > 0))
+        .map(|b| b.local_as)
+        .unwrap_or(0);
     for b in &cfg.bgp {
         if b.disabled {
             continue;
         }
-        if !b.input_filter.is_empty() {
-            validate_label(&b.input_filter, "BGP input-filter")?;
-            chains.insert(b.input_filter.clone());
-        }
-        if !b.output_filter.is_empty() {
-            validate_label(&b.output_filter, "BGP output-filter")?;
-            chains.insert(b.output_filter.clone());
+        for flt in [&b.input_filter, &b.output_filter] {
+            if !flt.is_empty() {
+                validate_label(flt, "BGP filter")?;
+                chains.insert(flt.clone());
+                if b.local_as > 0 {
+                    let prev = *chain_default_as.entry(flt.clone()).or_insert(b.local_as);
+                    if prev != b.local_as {
+                        extra_chain_as.insert((flt.clone(), b.local_as));
+                    }
+                }
+            }
         }
     }
 
-    // Emit BIRD 3 filter blocks (non-existent referenced chain => explicit reject;)
-    for chain in &chains {
-        let fname = bird_ident("oros_chain_", chain);
+    let emit_filter = |out: &mut String,
+                       fname: &str,
+                       chain: &str,
+                       local_as: u32|
+     -> Result<(), String> {
         out.push_str(&format!("filter {fname} {{\n"));
         let mut has_rules = false;
         for r in cfg
             .filters
             .iter()
-            .filter(|r| !r.disabled && r.chain == *chain)
+            .filter(|r| !r.disabled && r.chain == chain)
         {
             has_rules = true;
             let (ip, plen) = validate_cidr(&r.prefix)?;
@@ -373,9 +390,13 @@ pub fn render_bird_config(
             if let Some(med) = r.med {
                 out.push_str(&format!("        bgp_med = {med};\n"));
             }
-            if let Some(prep) = r.as_path_prepend {
+            // [S-02] Always prepend the router's own local AS (never bgp_path.first,
+            // which is AS 0 for locally originated routes or a peer's AS for transit routes).
+            if let Some(prep) = r.as_path_prepend
+                && local_as > 0
+            {
                 for _ in 0..prep.min(10) {
-                    out.push_str("        bgp_path.prepend(bgp_path.first);\n");
+                    out.push_str(&format!("        bgp_path.prepend({local_as});\n"));
                 }
             }
             if let Some(comm) = &r.community
@@ -384,7 +405,14 @@ pub fn render_bird_config(
             {
                 out.push_str(&format!("        bgp_community.add(({ca}, {cb}));\n"));
             }
-            out.push_str(&format!("        {act};\n    }}\n"));
+            // [E-14] Preserve explicit `else { accept|reject }` branch from RouterOS rule syntax
+            if let Some(else_act) = extract_rule_else_action(&r.rule) {
+                out.push_str(&format!(
+                    "        {act};\n    }} else {{\n        {else_act};\n    }}\n"
+                ));
+            } else {
+                out.push_str(&format!("        {act};\n    }}\n"));
+            }
         }
         if !has_rules {
             out.push_str("    # Referenced chain has no rules — explicit deny-all\n");
@@ -393,6 +421,21 @@ pub fn render_bird_config(
             out.push_str("    reject;\n");
         }
         out.push_str("}\n\n");
+        Ok(())
+    };
+
+    // Emit BIRD 3 filter blocks (non-existent referenced chain => explicit reject;)
+    for chain in &chains {
+        let fname = bird_ident("oros_chain_", chain);
+        let las = chain_default_as
+            .get(chain)
+            .copied()
+            .unwrap_or(default_local_as);
+        emit_filter(&mut out, &fname, chain, las)?;
+    }
+    for (chain, las) in &extra_chain_as {
+        let fname = format!("{}_as{las}", bird_ident("oros_chain_", chain));
+        emit_filter(&mut out, &fname, chain, *las)?;
     }
 
     // Emit BIRD 3 BGP protocols
@@ -461,13 +504,23 @@ pub fn render_bird_config(
             out.push_str("        next hop self;\n");
         }
         if !b.input_filter.is_empty() {
-            let fname = bird_ident("oros_chain_", &b.input_filter);
+            let base = bird_ident("oros_chain_", &b.input_filter);
+            let fname = if extra_chain_as.contains(&(b.input_filter.clone(), b.local_as)) {
+                format!("{base}_as{}", b.local_as)
+            } else {
+                base
+            };
             out.push_str(&format!("        import filter {fname};\n"));
         } else {
             out.push_str("        import all;\n");
         }
         if !b.output_filter.is_empty() {
-            let fname = bird_ident("oros_chain_", &b.output_filter);
+            let base = bird_ident("oros_chain_", &b.output_filter);
+            let fname = if extra_chain_as.contains(&(b.output_filter.clone(), b.local_as)) {
+                format!("{base}_as{}", b.local_as)
+            } else {
+                base
+            };
             out.push_str(&format!("        export filter {fname};\n"));
         } else if b.redistribute_static || b.redistribute_connected {
             out.push_str("        export where source ~ [ RTS_STATIC, RTS_DEVICE, RTS_INHERIT, RTS_BGP ];\n");
@@ -510,6 +563,13 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
     for o in cfg.ospf.iter().filter(|o| !o.disabled) {
         Ipv4Addr::from_str(&o.area_id)
             .map_err(|_| format!("invalid OSPF area-id '{}'", o.area_id))?;
+        // [E-18] Render per-interface `ip ospf area` bindings from interface-template `interfaces=`
+        for iface in &o.interfaces {
+            out.push_str(&format!(
+                "interface {iface}\n ip ospf area {}\nexit\n",
+                o.area_id
+            ));
+        }
         out.push_str("router ospf\n");
         if !o.router_id.is_empty() {
             Ipv4Addr::from_str(&o.router_id)
@@ -579,6 +639,20 @@ pub fn merge_managed_frr_block(existing: &str, managed_block: &str) -> String {
     out
 }
 
+/// Extract the optional `else { accept | reject }` action from a RouterOS v7 filter rule.
+fn extract_rule_else_action(rule_txt: &str) -> Option<&'static str> {
+    let lower = rule_txt.to_ascii_lowercase();
+    let else_pos = lower.find("else")?;
+    let after = &lower[else_pos + 4..];
+    if after.contains("accept") {
+        Some("accept")
+    } else if after.contains("reject") || after.contains("drop") {
+        Some("reject")
+    } else {
+        None
+    }
+}
+
 /// Extract optional prefix / action / local-pref from a RouterOS v7 `rule` string when structured
 /// fields are not explicitly set (e.g. `if (dst in 10.0.0.0/8) { set bgp-local-pref 200; accept }`).
 fn parse_ros_filter_rule_fallback(
@@ -601,7 +675,16 @@ fn parse_ros_filter_rule_fallback(
     if !rule_txt.is_empty() {
         let lower = rule_txt.to_ascii_lowercase();
         if action.is_empty() {
-            if lower.contains("reject") || lower.contains("drop") {
+            // [E-14] Inspect ONLY the `then` branch (before `else`), so
+            // `if (dst in X) { accept } else { reject }` sets `then` action to `accept`.
+            let then_part = lower.split("else").next().unwrap_or(&lower);
+            let branch = if let Some(open) = then_part.find('{') {
+                let inner = &then_part[open + 1..];
+                inner.split('}').next().unwrap_or(inner)
+            } else {
+                then_part
+            };
+            if branch.contains("reject") || branch.contains("drop") {
                 action = "reject".into();
             } else {
                 action = "accept".into();
@@ -792,6 +875,7 @@ pub fn routing_config_from_tables(
                 })
                 .or_else(|| ospf_insts.first());
             let mut networks = Vec::new();
+            let mut interfaces = Vec::new();
             let mut passive_interfaces = Vec::new();
             for t in &ospf_tmpls {
                 if is_yes(t, "disabled") {
@@ -808,11 +892,14 @@ pub fn routing_config_from_tables(
                         networks.push(n.to_string());
                     }
                 }
-                if is_yes(t, "passive")
-                    && let Some(ifs) = t.get("interfaces")
-                {
+                if let Some(ifs) = t.get("interfaces") {
                     for iface in ifs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        passive_interfaces.push(iface.to_string());
+                        if !interfaces.iter().any(|x| x == iface) {
+                            interfaces.push(iface.to_string());
+                        }
+                        if is_yes(t, "passive") && !passive_interfaces.iter().any(|x| x == iface) {
+                            passive_interfaces.push(iface.to_string());
+                        }
                     }
                 }
             }
@@ -828,6 +915,7 @@ pub fn routing_config_from_tables(
                     .cloned()
                     .unwrap_or_else(|| "0.0.0.0".into()),
                 networks,
+                interfaces,
                 passive_interfaces,
                 redistribute_static: inst
                     .map(|i| is_yes(i, "redistribute-static"))
@@ -1094,6 +1182,24 @@ pub fn apply_routing_from_tables(
         });
         let merged = merge_managed_frr_block(&existing, &frr_block);
         let _ = std::fs::write(frr_path, &merged);
+        // [E-15] `vtysh -b` only merges additive config and leaves deleted/disabled
+        // `router ospf` / `mpls ldp` blocks running. Explicitly tear down old managed
+        // OSPF/LDP sections before re-applying `/etc/frr/frr.conf`.
+        let _ = Command::new("/usr/bin/vtysh")
+            .args([
+                "-c",
+                "configure terminal",
+                "-c",
+                "no router ospf",
+                "-c",
+                "no mpls ldp",
+                "-c",
+                "end",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
         let _ = Command::new("/usr/bin/vtysh")
             .arg("-b")
             .stdin(std::process::Stdio::null())
@@ -1555,6 +1661,7 @@ mod tests {
                 name: "backbone".into(),
                 area_id: "0.0.0.0".into(),
                 networks: vec!["10.0.0.0/24".into()],
+                interfaces: Vec::new(),
                 passive_interfaces: vec!["ether2".into()],
                 redistribute_static: false,
                 router_id: "10.255.0.1".into(),

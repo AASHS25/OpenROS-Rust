@@ -943,9 +943,18 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
             o.add_bool(0x7D3, out_l.starts_with('!'));
             o.add_u32(0x44F, stable_obj_id(&l.id));
         }
+        let parse_v4_or_cidr = |raw: &str| -> Option<(Ipv4Addr, u8)> {
+            let s = raw.trim_start_matches('!').trim();
+            if let Some((std::net::IpAddr::V4(ip), pfx)) = openros_model::Value::parse_cidr(s) {
+                Some((ip, pfx))
+            } else if let Ok(ip) = Ipv4Addr::from_str(s) {
+                Some((ip, 32))
+            } else {
+                None
+            }
+        };
         if let Some(src) = r.params.get("src-address")
-            && let Some((std::net::IpAddr::V4(ip), pfx)) =
-                openros_model::Value::parse_cidr(src.trim_start_matches('!'))
+            && let Some((ip, pfx)) = parse_v4_or_cidr(src)
         {
             o.add_bool(0x1A2, true);
             o.add_bool(0xC8, src.starts_with('!'));
@@ -953,8 +962,7 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
             o.add_u32(0x33, prefix_to_mask_le(pfx));
         }
         if let Some(dst) = r.params.get("dst-address")
-            && let Some((std::net::IpAddr::V4(ip), pfx)) =
-                openros_model::Value::parse_cidr(dst.trim_start_matches('!'))
+            && let Some((ip, pfx)) = parse_v4_or_cidr(dst)
         {
             o.add_bool(0x1A3, true);
             o.add_bool(0xCA, dst.starts_with('!'));
@@ -998,12 +1006,17 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         if let Some(jt) = r.params.get("jump-target") {
             o.add_string(0x29, jt);
         }
-        if let Some(to_a) = r.params.get("to-addresses")
-            && let Ok(ip) = Ipv4Addr::from_str(to_a.split('/').next().unwrap_or(to_a))
-        {
-            o.add_bool(0x3EE, true);
-            o.add_u32(0x3E8, ipv4_to_le_u32(ip));
-            o.add_u32(0x3E9, ipv4_to_le_u32(ip));
+        if let Some(to_a) = r.params.get("to-addresses") {
+            let (lo_s, hi_s) = to_a
+                .split_once('-')
+                .unwrap_or((to_a.as_str(), to_a.as_str()));
+            if let Ok(lo_ip) = Ipv4Addr::from_str(lo_s.split('/').next().unwrap_or(lo_s).trim()) {
+                let hi_ip = Ipv4Addr::from_str(hi_s.split('/').next().unwrap_or(hi_s).trim())
+                    .unwrap_or(lo_ip);
+                o.add_bool(0x3EE, true);
+                o.add_u32(0x3E8, ipv4_to_le_u32(lo_ip));
+                o.add_u32(0x3E9, ipv4_to_le_u32(hi_ip));
+            }
         }
         if let Some(to_p) = r.params.get("to-ports")
             && let Ok(p) = to_p.split('-').next().unwrap_or(to_p).parse::<u32>()
@@ -1095,6 +1108,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         {
             let neg = if msg.get_bool(0x16) == Some(true) { "!" } else { "" };
             parts.push(format!("protocol={neg}{}", num_to_proto(p)));
+        } else if msg.get_bool(0x194) == Some(false) {
+            parts.push("protocol=".into());
         }
         if msg.get_bool(0x190) == Some(true)
             && let Some(id) = msg.get_u32(0x01)
@@ -1102,6 +1117,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         {
             let neg = if msg.get_bool(0x19) == Some(true) { "!" } else { "" };
             parts.push(format!("in-interface={neg}{}", iface.name));
+        } else if msg.get_bool(0x190) == Some(false) {
+            parts.push("in-interface=".into());
         }
         if msg.get_bool(0x191) == Some(true)
             && let Some(id) = msg.get_u32(0x02)
@@ -1109,6 +1126,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         {
             let neg = if msg.get_bool(0x1A) == Some(true) { "!" } else { "" };
             parts.push(format!("out-interface={neg}{}", iface.name));
+        } else if msg.get_bool(0x191) == Some(false) {
+            parts.push("out-interface=".into());
         }
         if msg.get_bool(0xBBA) == Some(true)
             && let Some(id) = msg.get_u32(0x44E)
@@ -1116,6 +1135,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         {
             let neg = if msg.get_bool(0x7D2) == Some(true) { "!" } else { "" };
             parts.push(format!("in-interface-list={neg}{}", l.name));
+        } else if msg.get_bool(0xBBA) == Some(false) {
+            parts.push("in-interface-list=".into());
         }
         if msg.get_bool(0xBBB) == Some(true)
             && let Some(id) = msg.get_u32(0x44F)
@@ -1123,6 +1144,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         {
             let neg = if msg.get_bool(0x7D3) == Some(true) { "!" } else { "" };
             parts.push(format!("out-interface-list={neg}{}", l.name));
+        } else if msg.get_bool(0xBBB) == Some(false) {
+            parts.push("out-interface-list=".into());
         }
         if msg.get_bool(0x1A2) == Some(true)
             && let Some(ip_u32) = msg.get_u32(0x32)
@@ -1131,6 +1154,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
             let pfx = u32::from(le_u32_to_ipv4(mask_u32)).leading_ones();
             let neg = if msg.get_bool(0xC8) == Some(true) { "!" } else { "" };
             parts.push(format!("src-address={neg}{}/{pfx}", le_u32_to_ipv4(ip_u32)));
+        } else if msg.get_bool(0x1A2) == Some(false) {
+            parts.push("src-address=".into());
         }
         if msg.get_bool(0x1A3) == Some(true)
             && let Some(ip_u32) = msg.get_u32(0x34)
@@ -1139,18 +1164,24 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
             let pfx = u32::from(le_u32_to_ipv4(mask_u32)).leading_ones();
             let neg = if msg.get_bool(0xCA) == Some(true) { "!" } else { "" };
             parts.push(format!("dst-address={neg}{}/{pfx}", le_u32_to_ipv4(ip_u32)));
+        } else if msg.get_bool(0x1A3) == Some(false) {
+            parts.push("dst-address=".into());
         }
         if msg.get_bool(0x1B3) == Some(true)
             && let Some(sal) = msg.get_text(0x59)
         {
             let neg = if msg.get_bool(0xD5) == Some(true) { "!" } else { "" };
             parts.push(format!("src-address-list={neg}{sal}"));
+        } else if msg.get_bool(0x1B3) == Some(false) {
+            parts.push("src-address-list=".into());
         }
         if msg.get_bool(0x1B4) == Some(true)
             && let Some(dal) = msg.get_text(0x5A)
         {
             let neg = if msg.get_bool(0xD6) == Some(true) { "!" } else { "" };
             parts.push(format!("dst-address-list={neg}{dal}"));
+        } else if msg.get_bool(0x1B4) == Some(false) {
+            parts.push("dst-address-list=".into());
         }
         if msg.get_bool(0x1B7) == Some(true)
             && let Some(arr) = msg.get_u32_array(0x62)
@@ -1160,6 +1191,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                 let neg = if msg.get_bool(0xD7) == Some(true) { "!" } else { "" };
                 parts.push(format!("src-port={neg}{p}"));
             }
+        } else if msg.get_bool(0x1B7) == Some(false) {
+            parts.push("src-port=".into());
         }
         if msg.get_bool(0x1B8) == Some(true)
             && let Some(arr) = msg.get_u32_array(0x63)
@@ -1169,6 +1202,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                 let neg = if msg.get_bool(0xD8) == Some(true) { "!" } else { "" };
                 parts.push(format!("dst-port={neg}{p}"));
             }
+        } else if msg.get_bool(0x1B8) == Some(false) {
+            parts.push("dst-port=".into());
         }
         if msg.get_bool(0x1A1) == Some(true)
             && let Some(mask) = msg.get_u32(0x81)
@@ -1178,6 +1213,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                 let neg = if msg.get_bool(0xE2) == Some(true) { "!" } else { "" };
                 parts.push(format!("connection-state={neg}{cs}"));
             }
+        } else if msg.get_bool(0x1A1) == Some(false) {
+            parts.push("connection-state=".into());
         }
         if let Some(jt) = msg.get_text(0x29).filter(|s| !s.is_empty()) {
             parts.push(format!("jump-target={jt}"));
@@ -1185,7 +1222,15 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         if msg.get_bool(0x3EE) == Some(true)
             && let Some(ip_u32) = msg.get_u32(0x3E8)
         {
-            parts.push(format!("to-addresses={}", le_u32_to_ipv4(ip_u32)));
+            let lo = le_u32_to_ipv4(ip_u32);
+            let hi = msg.get_u32(0x3E9).map(le_u32_to_ipv4).unwrap_or(lo);
+            if hi != lo {
+                parts.push(format!("to-addresses={lo}-{hi}"));
+            } else {
+                parts.push(format!("to-addresses={lo}"));
+            }
+        } else if msg.get_bool(0x3EE) == Some(false) {
+            parts.push("to-addresses=".into());
         }
         if msg.get_bool(0x3EF) == Some(true)
             && let Some(p_lo) = msg.get_u32(0x3EA)
@@ -1196,6 +1241,8 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
             } else {
                 parts.push(format!("to-ports={p_lo}"));
             }
+        } else if msg.get_bool(0x3EF) == Some(false) {
+            parts.push("to-ports=".into());
         }
         if let Some(log_b) = msg.get_bool(0x80) {
             parts.push(format!("log={}", if log_b { "yes" } else { "no" }));

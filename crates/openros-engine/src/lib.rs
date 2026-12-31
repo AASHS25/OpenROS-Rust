@@ -4580,10 +4580,22 @@ impl<B: SystemBackend> Engine<B> {
                     .get("dst-address")
                     .cloned()
                     .unwrap_or_else(|| "0.0.0.0/0".into());
-                let gateway = kv
-                    .get("gateway")
-                    .ok_or("missing parameter 'gateway'")?
-                    .clone();
+                // [E-01] Support blackhole=yes / type=blackhole without requiring gateway
+                let is_blackhole = kv
+                    .get("blackhole")
+                    .and_then(|v| Value::parse_bool(v))
+                    .unwrap_or(false)
+                    || kv
+                        .get("type")
+                        .map(|s| s.eq_ignore_ascii_case("blackhole"))
+                        .unwrap_or(false);
+                let gateway = if is_blackhole {
+                    "blackhole".to_string()
+                } else {
+                    kv.get("gateway")
+                        .ok_or("missing parameter 'gateway'")?
+                        .clone()
+                };
                 let distance: u8 = kv
                     .get("distance")
                     .map(|d| d.parse().map_err(|_| format!("invalid distance '{d}'")))
@@ -10750,58 +10762,114 @@ fn apply_policy_routing_from_tables(
     } else {
         return Ok(());
     };
-    // Clear previous OpenROS policy rules (pref 1000..1199) and re-apply cleanly
-    for pref in 1000..1050 {
-        let status = std::process::Command::new(ip)
-            .args(["rule", "del", "pref", &pref.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if !status.is_ok_and(|s| s.success()) {
-            break;
+    // [E-07] Clear ALL previous OpenROS policy rules in priority range 1000..=1999
+    // without stopping at the first gap.
+    if let Ok(out) = std::process::Command::new(ip)
+        .args(["rule", "show"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut prefs_to_del: Vec<u32> = Vec::new();
+        for line in text.lines() {
+            if let Some((p_str, _)) = line.split_once(':')
+                && let Ok(p) = p_str.trim().parse::<u32>()
+                && (1000..=1999).contains(&p)
+            {
+                prefs_to_del.push(p);
+            }
+        }
+        for pref in prefs_to_del {
+            let _ = std::process::Command::new(ip)
+                .args(["rule", "del", "pref", &pref.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
-    for (idx, r) in rule_rows.iter().enumerate() {
-        if r.get("disabled").map(String::as_str) == Some("yes") {
+
+    let mut next_pref: u32 = 1000;
+    for r in &rule_rows {
+        if matches!(r.get("disabled").map(String::as_str), Some("yes" | "true")) {
             continue;
         }
-        let pref = (1000 + idx).to_string();
-        let mut args: Vec<String> = vec!["rule".into(), "add".into(), "pref".into(), pref];
+        if next_pref >= 1998 {
+            break;
+        }
+        let mut selectors: Vec<String> = Vec::new();
         if let Some(src) = r.get("src-address").filter(|s| !s.is_empty()) {
-            args.push("from".into());
-            args.push(src.clone());
+            selectors.push("from".into());
+            selectors.push(src.clone());
         }
         if let Some(dst) = r.get("dst-address").filter(|s| !s.is_empty()) {
-            args.push("to".into());
-            args.push(dst.clone());
+            selectors.push("to".into());
+            selectors.push(dst.clone());
         }
         if let Some(iface) = r.get("interface").filter(|s| !s.is_empty()) {
-            args.push("iif".into());
-            args.push(iface.clone());
+            selectors.push("iif".into());
+            selectors.push(iface.clone());
         }
+        let run_rule_add = |pref: u32, extra: &[&str]| -> Result<(), String> {
+            let mut args: Vec<String> = vec![
+                "rule".into(),
+                "add".into(),
+                "pref".into(),
+                pref.to_string(),
+            ];
+            args.extend(selectors.iter().cloned());
+            args.extend(extra.iter().map(|s| (*s).to_string()));
+            let out = std::process::Command::new(ip)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("failed to run ip rule add: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "ip rule add failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(())
+        };
+
         let action = r.get("action").map(String::as_str).unwrap_or("lookup");
         match action {
-            "drop" => args.push("blackhole".into()),
-            "unreachable" => args.push("unreachable".into()),
+            "drop" => {
+                run_rule_add(next_pref, &["blackhole"])?;
+                next_pref += 1;
+            }
+            "unreachable" => {
+                run_rule_add(next_pref, &["unreachable"])?;
+                next_pref += 1;
+            }
+            "lookup-only-in-table" => {
+                // [E-20] Lookup target table, then immediately block fallthrough to `main`
+                // with an `unreachable` rule at pref+1 using the exact same selectors.
+                let tbl = r.get("table").map(String::as_str).unwrap_or("main");
+                let tid = table_ids
+                    .get(tbl)
+                    .copied()
+                    .or_else(|| tbl.parse::<u32>().ok())
+                    .unwrap_or(254)
+                    .to_string();
+                run_rule_add(next_pref, &["lookup", &tid])?;
+                next_pref += 1;
+                run_rule_add(next_pref, &["unreachable"])?;
+                next_pref += 1;
+            }
             _ => {
                 let tbl = r.get("table").map(String::as_str).unwrap_or("main");
                 let tid = table_ids
                     .get(tbl)
                     .copied()
                     .or_else(|| tbl.parse::<u32>().ok())
-                    .unwrap_or(254);
-                args.push("lookup".into());
-                args.push(tid.to_string());
+                    .unwrap_or(254)
+                    .to_string();
+                run_rule_add(next_pref, &["lookup", &tid])?;
+                next_pref += 1;
             }
         }
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let _ = std::process::Command::new(ip)
-            .args(&refs)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
     Ok(())
 }

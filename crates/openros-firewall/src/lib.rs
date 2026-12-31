@@ -596,6 +596,19 @@ fn compile_rule_expr(
             ));
         }
     };
+    if rule.action != "log"
+        && matches!(
+            rule.params.get("log").map(String::as_str),
+            Some("yes" | "true")
+        )
+    {
+        let prefix = rule
+            .params
+            .get("log-prefix")
+            .map(|s| s.replace('"', ""))
+            .unwrap_or_else(|| "openros".into());
+        terms.push(format!("log prefix \"{prefix}: \""));
+    }
     if !action_expr.is_empty() {
         terms.push(action_expr);
     }

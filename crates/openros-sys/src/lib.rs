@@ -3435,6 +3435,7 @@ impl SystemBackend for MockBackend {
         if openros_model::Value::parse_cidr(&dst).is_none() {
             return Err(format!("invalid dst-address '{dst}'"));
         }
+        let is_blackhole = gateway.eq_ignore_ascii_case("blackhole");
         let id = self.alloc_id();
         self.routes.push(RouteRecord {
             id: id.clone(),
@@ -3442,7 +3443,7 @@ impl SystemBackend for MockBackend {
             gateway,
             interface: String::new(),
             distance,
-            blackhole: false,
+            blackhole: is_blackhole,
             dynamic: false,
             disabled: false,
             comment,
@@ -3765,18 +3766,25 @@ impl SystemBackend for MockBackend {
                 .position(|&i| self.firewall_rules[i].id == id_or_index)
                 .ok_or_else(|| format!("no such firewall rule '{id_or_index}'"))?
         };
-        let clamped_dest = destination.min(table_indices.len().saturating_sub(1));
-        if src_table_pos == clamped_dest {
-            return Ok(());
-        }
         let src_global = table_indices[src_table_pos];
-        let dest_global = table_indices[clamped_dest];
-        let item = self.firewall_rules.remove(src_global);
-        let insert_at = if src_global < dest_global {
-            dest_global
+        let insert_at = if destination >= table_indices.len() {
+            // Move after the last rule in this table
+            let last_global = *table_indices.last().unwrap_or(&0);
+            let item = self.firewall_rules.remove(src_global);
+            let pos = last_global.min(self.firewall_rules.len());
+            self.firewall_rules.insert(pos, item);
+            return Ok(());
         } else {
-            dest_global
+            let dest_global = table_indices[destination];
+            // [C-05] Place strictly BEFORE destination; when moving down, removing src_global
+            // shifts dest_global left by 1.
+            if src_global < dest_global {
+                dest_global - 1
+            } else {
+                dest_global
+            }
         };
+        let item = self.firewall_rules.remove(src_global);
         let insert_at = insert_at.min(self.firewall_rules.len());
         self.firewall_rules.insert(insert_at, item);
         Ok(())

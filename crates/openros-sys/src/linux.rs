@@ -829,6 +829,26 @@ pub mod native {
                 return Err(format!("expected IPv4 dst-address, got '{dst}'"));
             };
             let handle = self.handle.clone();
+            // [E-01] Install RTN_BLACKHOLE route natively via Netlink
+            if gateway.eq_ignore_ascii_case("blackhole") {
+                return self.run_nl(async move {
+                    let mut req = handle
+                        .route()
+                        .add()
+                        .v4()
+                        .destination_prefix(dst_ip, prefix)
+                        .replace();
+                    req.message_mut().header.kind = netlink_packet_route::route::RouteType::BlackHole;
+                    if distance > 0 {
+                        req.message_mut()
+                            .attributes
+                            .push(RouteAttribute::Priority(distance as u32));
+                    }
+                    req.execute()
+                        .await
+                        .map_err(|e| format!("netlink blackhole route add failed: {e}"))
+                });
+            }
             if let Ok(gw_ip) = Ipv4Addr::from_str(gateway) {
                 self.run_nl(async move {
                     let mut req = handle
@@ -874,6 +894,7 @@ pub mod native {
             let Some((IpAddr::V4(dst_ip), prefix)) = openros_model::Value::parse_cidr(dst) else {
                 return;
             };
+            let is_blackhole = gateway.eq_ignore_ascii_case("blackhole");
             let gw_ip = Ipv4Addr::from_str(gateway).ok();
             let handle = self.handle.clone();
             let _ = self.run_nl(async move {
@@ -886,11 +907,15 @@ pub mod native {
                         || msg.attributes.iter().any(|a| {
                             matches!(a, RouteAttribute::Destination(RouteAddress::Inet(ip)) if *ip == dst_ip)
                         });
-                    let gw_match = match gw_ip {
-                        Some(gw) => msg.attributes.iter().any(|a| {
-                            matches!(a, RouteAttribute::Gateway(RouteAddress::Inet(g)) if *g == gw)
-                        }),
-                        None => true,
+                    let gw_match = if is_blackhole {
+                        msg.header.kind == netlink_packet_route::route::RouteType::BlackHole
+                    } else {
+                        match gw_ip {
+                            Some(gw) => msg.attributes.iter().any(|a| {
+                                matches!(a, RouteAttribute::Gateway(RouteAddress::Inet(g)) if *g == gw)
+                            }),
+                            None => true,
+                        }
                     };
                     if dst_match && gw_match {
                         let _ = handle.route().del(msg).execute().await;
@@ -1804,6 +1829,18 @@ pub mod native {
             distance: u8,
             comment: String,
         ) -> Result<String, String> {
+            // [E-05] Reject duplicate active (dst-address, distance) so routes never silently
+            // overwrite each other in the Linux FIB.
+            if self
+                .shadow
+                .list_routes()
+                .iter()
+                .any(|r| !r.disabled && r.dst_address == dst && r.distance == distance)
+            {
+                return Err(format!(
+                    "route for '{dst}' with distance {distance} already exists; use a different distance for failover"
+                ));
+            }
             self.add_kernel_route_v4(&dst, &gateway, distance)?;
             self.shadow.add_route(dst, gateway, distance, comment)
         }
@@ -1855,6 +1892,12 @@ pub mod native {
                 self.del_kernel_route_v4(&rec.dst_address, &rec.gateway);
             }
             let _ = self.shadow.remove_route(&rec.id);
+            // [E-05] Re-install any remaining active shadow routes for the same destination
+            for rem in self.shadow.list_routes() {
+                if !rem.disabled && rem.dst_address == rec.dst_address {
+                    let _ = self.add_kernel_route_v4(&rem.dst_address, &rem.gateway, rem.distance);
+                }
+            }
             Ok(())
         }
 
@@ -3381,10 +3424,19 @@ pub mod native {
                             Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
                         }
                     }
+                    let before_names: BTreeSet<&str> = before
+                        .iter()
+                        .filter_map(|r| r.get("name").map(String::as_str))
+                        .collect();
                     for r in after {
                         let Some(name) = r.get("name") else {
                             continue;
                         };
+                        // [E-19] Reject newly added VXLAN whose name collides with an existing link
+                        if !before_names.contains(name.as_str()) && self.find_ifindex(name).is_ok()
+                        {
+                            return Err(format!("interface '{name}' already exists"));
+                        }
                         if self.find_ifindex(name).is_err() {
                             let vni = r.get("vni").map(String::as_str).unwrap_or("1");
                             let port = r.get("port").map(String::as_str).unwrap_or("8472");
@@ -3521,10 +3573,19 @@ pub mod native {
                             Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
                         }
                     }
+                    let before_names: BTreeSet<&str> = before
+                        .iter()
+                        .filter_map(|r| r.get("name").map(String::as_str))
+                        .collect();
                     for r in after {
                         let Some(name) = r.get("name") else {
                             continue;
                         };
+                        // [E-19] Reject newly added veth whose name collides with an existing link
+                        if !before_names.contains(name.as_str()) && self.find_ifindex(name).is_ok()
+                        {
+                            return Err(format!("interface '{name}' already exists"));
+                        }
                         if self.find_ifindex(name).is_err() {
                             let peer = format!("{name}-peer");
                             Self::run_cmd_checked(
