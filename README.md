@@ -361,6 +361,19 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <a href="https://zetset.id">zetset.id</a>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="25%">
+      <a href="https://boxphone.io" target="_blank">
+        <img src="sponsor/boxphone.png" alt="BoxPhone" height="60" />
+      </a>
+      <br />
+      <strong>BoxPhone</strong><br />
+      <a href="https://boxphone.io">boxphone.io</a>
+    </td>
+    <td width="25%"></td>
+    <td width="25%"></td>
+    <td width="25%"></td>
+  </tr>
 </table>
 
 ## Contributors
