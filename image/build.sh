@@ -134,7 +134,7 @@ done
 cp -r "$FW_CACHE/rtl_nic" "$INITRD_DIR/lib/firmware/" 2>/dev/null || true
 cp "$HERE/initramfs-init" "$INITRD_DIR/init"
 chmod +x "$INITRD_DIR/init"
-(cd "$INITRD_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz -9 --check=crc32 > "$OUT/initramfs.cpio.xz")
+(cd "$INITRD_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz --check=crc32 --lzma2=preset=9,dict=1MiB > "$OUT/initramfs.cpio.xz")
 
 log "Building minimal musl SquashFS rootfs..."
 mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,etc/modprobe.d,proc,sys,dev,run,rw,tmp,root,mnt/iso,lib/firmware,lib/modules}
