@@ -134,7 +134,7 @@ done
 cp -r "$FW_CACHE/rtl_nic" "$INITRD_DIR/lib/firmware/" 2>/dev/null || true
 cp "$HERE/initramfs-init" "$INITRD_DIR/init"
 chmod +x "$INITRD_DIR/init"
-(cd "$INITRD_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz -9 --check=crc32 > "$OUT/initramfs.cpio.xz")
+(cd "$INITRD_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz --check=crc32 --lzma2=preset=9,dict=1MiB > "$OUT/initramfs.cpio.xz")
 
 log "Building minimal musl SquashFS rootfs..."
 mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,etc/modprobe.d,proc,sys,dev,run,rw,tmp,root,mnt/iso,lib/firmware,lib/modules}
@@ -982,6 +982,15 @@ for kv in \
     [ -w "/proc/sys/$k" ] && echo "$v" > "/proc/sys/$k" 2>/dev/null || true
 done
 
+# Compressed swap in RAM for low-memory routers (< 256 MB): without it the routing daemons
+# and openrosd keep evicting each other's code pages, which stalls boot.
+MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+if [ -b /dev/zram0 ] && [ "${MEM_KB:-0}" -lt 262144 ]; then
+    echo "$((MEM_KB / 2))K" > /sys/block/zram0/disksize 2>/dev/null \
+        && /bin/busybox mkswap /dev/zram0 >/dev/null 2>&1 \
+        && /bin/busybox swapon /dev/zram0 2>/dev/null || true
+fi
+
 # Start BIRD 3 (BGP, Routing Filters, RPKI, BFD)
 if [ -x /usr/sbin/bird ]; then
     /usr/sbin/bird -c /etc/bird/bird.conf -s /run/bird/bird.ctl -P /run/bird/bird.pid >/dev/null 2>&1 || true
@@ -1050,7 +1059,7 @@ fi
 
 # Wait briefly for unified daemon IPC socket before launching interactive consoles
 i=0
-while [ ! -S /run/openrosd.sock ] && [ "$i" -lt 8 ]; do
+while [ ! -S /run/openrosd.sock ] && [ "$i" -lt 30 ]; do
     sleep 1 2>/dev/null || true
     i=$((i + 1))
     [ -S /run/openrosd.sock ] && break
