@@ -10,7 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 pub const QTYPE_A: u16 = 1;
 pub const QTYPE_AAAA: u16 = 28;
@@ -133,10 +134,19 @@ pub fn build_ip_response(query_pkt: &[u8], q: &DnsQuestion, ip: IpAddr, ttl: u32
 
 /// Build an NXDOMAIN response.
 pub fn build_nxdomain(query_pkt: &[u8], q: &DnsQuestion) -> Vec<u8> {
+    build_error_response(query_pkt, q, 3)
+}
+
+/// [G-11] Build a SERVFAIL response (RCODE=2) when upstream servers fail or time out.
+pub fn build_servfail(query_pkt: &[u8], q: &DnsQuestion) -> Vec<u8> {
+    build_error_response(query_pkt, q, 2)
+}
+
+fn build_error_response(query_pkt: &[u8], q: &DnsQuestion, rcode: u16) -> Vec<u8> {
     let mut resp = Vec::with_capacity(q.question_end);
     resp.extend_from_slice(&q.id.to_be_bytes());
     let rd = q.flags & 0x0100;
-    let resp_flags: u16 = 0x8083 | rd; // QR=1, RA=1, RCODE=3 (NXDOMAIN)
+    let resp_flags: u16 = 0x8080 | rd | (rcode & 0x0F); // QR=1, RA=1
     resp.extend_from_slice(&resp_flags.to_be_bytes());
     resp.extend_from_slice(&1u16.to_be_bytes());
     resp.extend_from_slice(&0u16.to_be_bytes());
@@ -144,6 +154,62 @@ pub fn build_nxdomain(query_pkt: &[u8], q: &DnsQuestion) -> Vec<u8> {
     resp.extend_from_slice(&0u16.to_be_bytes());
     resp.extend_from_slice(&query_pkt[12..q.question_end]);
     resp
+}
+
+/// [G-10] Extract the minimum TTL (seconds) across answer/authority RRs of a DNS response.
+pub fn extract_min_ttl(raw: &[u8]) -> Option<u32> {
+    if raw.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([raw[4], raw[5]]);
+    let ancount = u16::from_be_bytes([raw[6], raw[7]]);
+    let nscount = u16::from_be_bytes([raw[8], raw[9]]);
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        while pos < raw.len() {
+            let l = raw[pos] as usize;
+            if l == 0 {
+                pos += 1;
+                break;
+            }
+            if l & 0xC0 == 0xC0 {
+                pos += 2;
+                break;
+            }
+            pos += 1 + l;
+        }
+        pos += 4;
+    }
+    let mut min_ttl: Option<u32> = None;
+    for _ in 0..(ancount.saturating_add(nscount)) {
+        if pos >= raw.len() {
+            break;
+        }
+        if raw[pos] & 0xC0 == 0xC0 {
+            pos += 2;
+        } else {
+            while pos < raw.len() {
+                let l = raw[pos] as usize;
+                pos += 1;
+                if l == 0 {
+                    break;
+                }
+                pos += l;
+            }
+        }
+        if pos + 10 > raw.len() {
+            break;
+        }
+        let ttl = u32::from_be_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]);
+        let rdlen = u16::from_be_bytes([raw[pos + 8], raw[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > raw.len() {
+            break;
+        }
+        min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+        pos += rdlen;
+    }
+    min_ttl
 }
 
 #[derive(Debug, Clone)]
@@ -540,17 +606,63 @@ pub async fn serve_udp(
     Ok(local_addr)
 }
 
+async fn resolve_with_upstream(
+    query: Vec<u8>,
+    resolver: Arc<Mutex<DnsResolver>>,
+) -> Option<Vec<u8>> {
+    let local_reply = {
+        let mut guard = resolver.lock().expect("dns resolver mutex poisoned");
+        guard.resolve_local(&query, Instant::now())
+    };
+    if let Some(resp) = local_reply {
+        return Some(resp);
+    }
+    let upstreams = {
+        let guard = resolver.lock().expect("dns resolver mutex poisoned");
+        guard.upstreams.clone()
+    };
+    for upstream in upstreams {
+        if let Ok(up_sock) = UdpSocket::bind("0.0.0.0:0").await
+            && up_sock.send_to(&query, upstream).await.is_ok()
+        {
+            let mut up_buf = [0u8; 4096];
+            if let Ok(Ok((un, _))) =
+                tokio::time::timeout(Duration::from_secs(2), up_sock.recv_from(&mut up_buf)).await
+            {
+                let resp_vec = up_buf[..un].to_vec();
+                // [G-10] Cache using the response's minimum RR TTL (skip caching when TTL is 0)
+                let ttl_secs = extract_min_ttl(&resp_vec).unwrap_or(60).min(86_400);
+                if ttl_secs > 0
+                    && let Some(q) = parse_query(&query)
+                {
+                    let mut guard = resolver.lock().expect("dns resolver mutex poisoned");
+                    guard.insert_cache(
+                        q.qname,
+                        q.qtype,
+                        resp_vec.clone(),
+                        Duration::from_secs(u64::from(ttl_secs)),
+                    );
+                }
+                return Some(resp_vec);
+            }
+        }
+    }
+    // [G-11] Return SERVFAIL (RCODE 2) instead of NXDOMAIN when upstreams are unreachable
+    parse_query(&query).map(|q| build_servfail(&query, &q))
+}
+
 pub async fn serve_udp_on_socket(
     sock: UdpSocket,
     resolver: Arc<Mutex<DnsResolver>>,
     max_queries: Option<u32>,
 ) -> std::io::Result<()> {
+    let sock = Arc::new(sock);
     let mut buf = [0u8; 1232];
     let mut handled = 0u32;
 
     loop {
         let (n, peer) = sock.recv_from(&mut buf).await?;
-        let query = &buf[..n];
+        let query = buf[..n].to_vec();
 
         let allowed = {
             let guard = resolver.lock().expect("dns resolver mutex poisoned");
@@ -560,61 +672,89 @@ pub async fn serve_udp_on_socket(
             continue;
         }
 
-        let local_reply = {
+        // [G-12] Fast-path local hits immediately; spawn async task for upstream lookups
+        // so slow/dead upstreams never block static, adlist, or cached DNS queries.
+        let fast_local = {
             let mut guard = resolver.lock().expect("dns resolver mutex poisoned");
-            guard.resolve_local(query, Instant::now())
+            guard.resolve_local(&query, Instant::now())
         };
-
-        let response = if let Some(resp) = local_reply {
-            resp
+        if let Some(resp) = fast_local {
+            let _ = sock.send_to(&resp, peer).await;
         } else {
-            let upstreams = {
-                let guard = resolver.lock().expect("dns resolver mutex poisoned");
-                guard.upstreams.clone()
-            };
-            let mut upstream_resp = None;
-            for upstream in upstreams {
-                if let Ok(up_sock) = UdpSocket::bind("0.0.0.0:0").await
-                    && up_sock.send_to(query, upstream).await.is_ok()
-                {
-                    let mut up_buf = [0u8; 1232];
-                    if let Ok(Ok((un, _))) =
-                        tokio::time::timeout(Duration::from_secs(2), up_sock.recv_from(&mut up_buf))
-                            .await
-                    {
-                        let resp_vec = up_buf[..un].to_vec();
-                        if let Some(q) = parse_query(query) {
-                            let mut guard = resolver.lock().expect("dns resolver mutex poisoned");
-                            guard.insert_cache(
-                                q.qname,
-                                q.qtype,
-                                resp_vec.clone(),
-                                Duration::from_secs(60),
-                            );
-                        }
-                        upstream_resp = Some(resp_vec);
-                        break;
-                    }
+            let sock_tx = Arc::clone(&sock);
+            let res_tx = Arc::clone(&resolver);
+            tokio::spawn(async move {
+                if let Some(resp) = resolve_with_upstream(query, res_tx).await {
+                    let _ = sock_tx.send_to(&resp, peer).await;
                 }
-            }
-            match upstream_resp {
-                Some(r) => r,
-                None => {
-                    if let Some(q) = parse_query(query) {
-                        build_nxdomain(query, &q)
-                    } else {
-                        continue;
-                    }
-                }
-            }
-        };
-
-        let _ = sock.send_to(&response, peer).await;
+            });
+        }
         handled += 1;
         if let Some(limit) = max_queries
             && handled >= limit
         {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// [G-09] Run an async TCP DNS proxy server (RFC 1035 2-byte length-prefixed framing).
+pub async fn serve_tcp(
+    bind_addr: SocketAddr,
+    resolver: Arc<Mutex<DnsResolver>>,
+    max_queries: Option<u32>,
+) -> std::io::Result<SocketAddr> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let mut handled = 0u32;
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let allowed = {
+            let guard = resolver.lock().expect("dns resolver mutex poisoned");
+            guard.allow_remote_requests || peer.ip().is_loopback()
+        };
+        if !allowed {
+            continue;
+        }
+        let res = Arc::clone(&resolver);
+        tokio::spawn(async move {
+            let _ = handle_tcp_conn(stream, res).await;
+        });
+        handled += 1;
+        if let Some(limit) = max_queries
+            && handled >= limit
+        {
+            break;
+        }
+    }
+    Ok(local_addr)
+}
+
+async fn handle_tcp_conn(
+    mut stream: TcpStream,
+    resolver: Arc<Mutex<DnsResolver>>,
+) -> std::io::Result<()> {
+    let mut len_buf = [0u8; 2];
+    while tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len_buf))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some()
+    {
+        let qlen = u16::from_be_bytes(len_buf) as usize;
+        if qlen < 12 || qlen > 4096 {
+            break;
+        }
+        let mut query = vec![0u8; qlen];
+        if stream.read_exact(&mut query).await.is_err() {
+            break;
+        }
+        if let Some(resp) = resolve_with_upstream(query, Arc::clone(&resolver)).await {
+            let rlen = (resp.len() as u16).to_be_bytes();
+            if stream.write_all(&rlen).await.is_err() || stream.write_all(&resp).await.is_err() {
+                break;
+            }
         }
     }
     Ok(())
@@ -666,6 +806,45 @@ mod tests {
 
             assert_eq!(&buf[0..2], &[0xAB, 0xCD]);
             assert_eq!(&buf[n - 4..n], &[10, 0, 0, 1]);
+        });
+    }
+
+    #[test]
+    fn dns_ttl_servfail_and_tcp_work() {
+        let q = build_query(0x2222, "short.test", QTYPE_A);
+        let pq = parse_query(&q).unwrap();
+        let resp = build_ip_response(&q, &pq, IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 5);
+        assert_eq!(extract_min_ttl(&resp), Some(5));
+
+        let sf = build_servfail(&q, &pq);
+        assert_eq!(sf[3] & 0x0F, 2); // RCODE=2 (SERVFAIL)
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut res = DnsResolver::default();
+            res.add_static("tcp.home", IpAddr::V4(Ipv4Addr::new(10, 2, 3, 4)));
+            let shared = Arc::new(Mutex::new(res));
+            let srv = tokio::spawn(async move {
+                let (st, _) = listener.accept().await.unwrap();
+                handle_tcp_conn(st, shared).await
+            });
+            let mut cli = TcpStream::connect(addr).await.unwrap();
+            let q = build_query(0x4321, "tcp.home", QTYPE_A);
+            cli.write_all(&(q.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            cli.write_all(&q).await.unwrap();
+            let mut rlen_b = [0u8; 2];
+            cli.read_exact(&mut rlen_b).await.unwrap();
+            let rlen = u16::from_be_bytes(rlen_b) as usize;
+            let mut rbuf = vec![0u8; rlen];
+            cli.read_exact(&mut rbuf).await.unwrap();
+            assert_eq!(&rbuf[0..2], &[0x43, 0x21]);
+            assert_eq!(&rbuf[rlen - 4..rlen], &[10, 2, 3, 4]);
+            drop(cli);
+            srv.await.unwrap().unwrap();
         });
     }
 }

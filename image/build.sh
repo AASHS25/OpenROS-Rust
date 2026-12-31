@@ -439,6 +439,18 @@ IFACE=${REAL_IFACE}
 CALLER=${CALLER}
 STARTED=${NOW}
 EOV
+if [ -f "/run/openros-ppp-peerdns/${REAL_IFACE}" ] && [ -s /etc/ppp/resolv.conf ]; then
+    TAG="# openros-pppoe:${REAL_IFACE}"
+    TMP_RES="/etc/resolv.conf.openros-tmp"
+    touch /etc/resolv.conf
+    grep -v "${TAG}$" /etc/resolv.conf > "${TMP_RES}" 2>/dev/null || true
+    while read -r kw addr _; do
+        if [ "$kw" = "nameserver" ] && [ -n "$addr" ]; then
+            echo "nameserver ${addr} ${TAG}" >> "${TMP_RES}"
+        fi
+    done < /etc/ppp/resolv.conf
+    mv "${TMP_RES}" /etc/resolv.conf
+fi
 EOF
     cat > "$ROOTFS_DIR/etc/ppp/ip-down" <<'EOF'
 #!/bin/sh
@@ -449,7 +461,13 @@ if [ -f "/run/openros-ppp-names/${ORIG_IFACE}" ]; then
     REAL_IFACE="$(cat "/run/openros-ppp-names/${ORIG_IFACE}")"
     rm -f "/run/openros-ppp-names/${ORIG_IFACE}"
 fi
-rm -f "/run/openros-ppp-sessions/${REAL_IFACE}.env" "/run/openros-ppp-sessions/${ORIG_IFACE}.env"
+TAG="# openros-pppoe:${REAL_IFACE}"
+if [ -f /etc/resolv.conf ]; then
+    TMP_RES="/etc/resolv.conf.openros-tmp"
+    grep -v "${TAG}$" /etc/resolv.conf > "${TMP_RES}" 2>/dev/null || true
+    mv "${TMP_RES}" /etc/resolv.conf
+fi
+rm -f "/run/openros-ppp-sessions/${REAL_IFACE}.env" "/run/openros-ppp-sessions/${ORIG_IFACE}.env" "/run/openros-ppp-peerdns/${REAL_IFACE}"
 EOF
     chmod +x "$ROOTFS_DIR/etc/ppp/ip-pre-up" "$ROOTFS_DIR/etc/ppp/ip-up" "$ROOTFS_DIR/etc/ppp/ip-down"
 fi

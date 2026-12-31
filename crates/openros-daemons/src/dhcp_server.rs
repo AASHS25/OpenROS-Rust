@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::net::UdpSocket;
 
@@ -68,6 +68,8 @@ pub struct DhcpServerConfig {
     pub lease_secs: u32,
     pub ranges: Vec<(Ipv4Addr, Ipv4Addr)>,
     pub static_leases: BTreeMap<[u8; 6], Ipv4Addr>,
+    /// [G-06] Custom DHCPv4 options `(code, raw_bytes)` from `/ip dhcp-server option`.
+    pub custom_options: Vec<(u8, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,39 +85,116 @@ pub struct ActiveLease {
 pub struct DhcpServerState {
     pub configs: Vec<DhcpServerConfig>,
     pub leases: BTreeMap<[u8; 6], ActiveLease>,
+    /// [G-05] Temporarily quarantined IPs after `DHCPDECLINE`.
+    pub declined: BTreeMap<Ipv4Addr, Instant>,
     pub relays: Vec<DhcpRelayConfig>,
     pub relay_counters: BTreeMap<String, DhcpRelayCounters>,
 }
 
-/// Parse RouterOS duration strings like `"10m"`, `"1h"`, `"1d"`, `"00:10:00"`, or seconds `"600"`.
-pub fn parse_lease_time_secs(raw: &str) -> u32 {
+/// [G-07] Parse RouterOS duration strings strictly, supporting compound forms like
+/// `"1w2d3h4m5s"`, `"1h30m"`, `"1w"`, `"00:10:00"`, or plain seconds `"600"`.
+pub fn parse_lease_time_strict(raw: &str) -> Result<u32, String> {
     let s = raw.trim();
+    if s.is_empty() {
+        return Err("lease-time cannot be empty".into());
+    }
     if let Ok(n) = s.parse::<u32>() {
-        return n.max(60);
+        return Ok(n.max(60));
     }
-    if let Some(d) = s.strip_suffix('d').and_then(|v| v.parse::<u32>().ok()) {
-        return d.saturating_mul(86_400).max(60);
+    if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').collect();
+        if parts.len() == 3
+            && let (Ok(h), Ok(m), Ok(sec)) = (
+                parts[0].parse::<u32>(),
+                parts[1].parse::<u32>(),
+                parts[2].parse::<u32>(),
+            )
+            && m < 60
+            && sec < 60
+        {
+            return Ok(h
+                .saturating_mul(3600)
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(sec)
+                .max(60));
+        }
+        return Err(format!("invalid lease-time '{raw}'"));
     }
-    if let Some(h) = s.strip_suffix('h').and_then(|v| v.parse::<u32>().ok()) {
-        return h.saturating_mul(3600).max(60);
+    let mut total: u32 = 0;
+    let mut num = String::new();
+    let mut saw_unit = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+            continue;
+        }
+        let mult: u32 = match ch {
+            'w' | 'W' => 604_800,
+            'd' | 'D' => 86_400,
+            'h' | 'H' => 3_600,
+            'm' | 'M' => 60,
+            's' | 'S' => 1,
+            _ => return Err(format!("invalid lease-time '{raw}'")),
+        };
+        if num.is_empty() {
+            return Err(format!("invalid lease-time '{raw}'"));
+        }
+        let v: u32 = num
+            .parse()
+            .map_err(|_| format!("invalid lease-time '{raw}'"))?;
+        num.clear();
+        total = total.saturating_add(v.saturating_mul(mult));
+        saw_unit = true;
     }
-    if let Some(m) = s.strip_suffix('m').and_then(|v| v.parse::<u32>().ok()) {
-        return m.saturating_mul(60).max(60);
+    if !num.is_empty() || !saw_unit {
+        return Err(format!("invalid lease-time '{raw}'"));
     }
-    if let Some(sec) = s.strip_suffix('s').and_then(|v| v.parse::<u32>().ok()) {
-        return sec.max(60);
+    Ok(total.max(60))
+}
+
+/// Parse RouterOS duration strings like `"10m"`, `"1h30m"`, `"1w"`, `"00:10:00"`, or seconds `"600"`.
+pub fn parse_lease_time_secs(raw: &str) -> u32 {
+    parse_lease_time_strict(raw).unwrap_or(600)
+}
+
+/// [G-06] Parse a RouterOS `/ip dhcp-server option` value into raw wire bytes.
+/// Supports single-quoted strings (`'boot.efi'`), hex (`0x05dc`), IPv4 (`1.2.3.4`),
+/// or decimal integer (auto-sized 1/2/4 bytes).
+pub fn parse_dhcp_option_value(raw: &str) -> Option<Vec<u8>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
     }
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() == 3
-        && let (Ok(h), Ok(m), Ok(sec)) = (
-            parts[0].parse::<u32>(),
-            parts[1].parse::<u32>(),
-            parts[2].parse::<u32>(),
-        )
-    {
-        return (h * 3600 + m * 60 + sec).max(60);
+    if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return Some(inner.as_bytes().to_vec());
     }
-    600
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        let clean: String = hex
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != ':')
+            .collect();
+        if clean.is_empty() || !clean.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(clean.len() / 2);
+        for i in (0..clean.len()).step_by(2) {
+            out.push(u8::from_str_radix(&clean[i..i + 2], 16).ok()?);
+        }
+        return Some(out);
+    }
+    if let Ok(ip) = s.parse::<Ipv4Addr>() {
+        return Some(ip.octets().to_vec());
+    }
+    if let Ok(n) = s.parse::<u32>() {
+        if n <= u8::MAX as u32 {
+            return Some(vec![n as u8]);
+        } else if n <= u16::MAX as u32 {
+            return Some((n as u16).to_be_bytes().to_vec());
+        } else {
+            return Some(n.to_be_bytes().to_vec());
+        }
+    }
+    Some(s.as_bytes().to_vec())
 }
 
 pub fn parse_mac(raw: &str) -> Option<[u8; 6]> {
@@ -288,6 +367,15 @@ fn build_reply(
             out.push(OPT_DOMAIN);
             out.push(domain.len() as u8);
             out.extend_from_slice(domain.as_bytes());
+        }
+        // [G-06] Append configured custom DHCP options (e.g. MTU=26, domain-search=119, etc.)
+        for (code, val) in &cfg.custom_options {
+            if matches!(*code, 0 | OPT_MSG_TYPE | OPT_SERVER_ID | OPT_END) || val.len() > 255 {
+                continue;
+            }
+            out.push(*code);
+            out.push(val.len() as u8);
+            out.extend_from_slice(val);
         }
     }
     out.push(OPT_END);
@@ -462,6 +550,7 @@ impl DhcpServerState {
 
     fn prune_expired(&mut self, now: Instant) {
         self.leases.retain(|_, l| l.expires_at > now);
+        self.declined.retain(|_, exp| *exp > now);
     }
 
     fn ip_in_config(cfg: &DhcpServerConfig, ip: Ipv4Addr) -> bool {
@@ -521,9 +610,10 @@ impl DhcpServerState {
         {
             return Some(existing.ip);
         }
-        // Collect IPs already held by other MACs or reserved statically for other MACs
+        // Collect IPs already held by other MACs, reserved statically, or quarantined via DHCPDECLINE
         let is_taken = |cand: Ipv4Addr| -> bool {
-            self.leases.iter().any(|(m, l)| *m != mac && l.ip == cand)
+            self.declined.contains_key(&cand)
+                || self.leases.iter().any(|(m, l)| *m != mac && l.ip == cand)
                 || cfg
                     .static_leases
                     .iter()
@@ -567,6 +657,17 @@ impl DhcpServerState {
             return None;
         }
         let req = parse_packet(raw)?;
+        // [G-04] Ignore DHCPREQUEST targeting a different DHCP server identifier (Option 54)
+        if req.msg_type == DHCPREQUEST
+            && let Some(sid) = req.server_id
+            && !self
+                .configs
+                .iter()
+                .filter(|c| iface.is_none_or(|i| c.interface == i))
+                .any(|c| c.server_id == sid)
+        {
+            return None;
+        }
         let cfg = self.select_config(&req, iface)?.clone();
 
         match req.msg_type {
@@ -581,10 +682,11 @@ impl DhcpServerState {
                 let assigned = match desired {
                     Some(ip) => {
                         let static_ok = cfg.static_leases.get(&req.chaddr) == Some(&ip);
-                        let taken_by_other = self
-                            .leases
-                            .iter()
-                            .any(|(m, l)| *m != req.chaddr && l.ip == ip);
+                        let taken_by_other = self.declined.contains_key(&ip)
+                            || self
+                                .leases
+                                .iter()
+                                .any(|(m, l)| *m != req.chaddr && l.ip == ip);
                         if (static_ok || Self::ip_in_config(&cfg, ip)) && !taken_by_other {
                             Some(ip)
                         } else {
@@ -609,12 +711,90 @@ impl DhcpServerState {
                     Some(build_reply(&req, DHCPNAK, Ipv4Addr::UNSPECIFIED, &cfg))
                 }
             }
+            DHCPDECLINE => {
+                // [G-05] Remove lease and quarantine the conflicted IP for 10 minutes
+                let removed = self.leases.remove(&req.chaddr).map(|l| l.ip);
+                if let Some(bad_ip) = req.requested_ip.or(removed) {
+                    self.declined.insert(bad_ip, now + Duration::from_secs(600));
+                }
+                None
+            }
             DHCPRELEASE => {
                 self.leases.remove(&req.chaddr);
                 None
             }
             DHCPINFORM => Some(build_reply(&req, DHCPACK, req.ciaddr, &cfg)),
             _ => None,
+        }
+    }
+
+    /// [G-03] Persist active leases atomically with absolute Unix expiry timestamps.
+    pub fn persist_leases(&self, path: &std::path::Path, now: Instant) {
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if !parent.is_dir() {
+            return;
+        }
+        let epoch_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut out = String::new();
+        for lease in self.active_leases(now) {
+            let rem = lease.expires_at.saturating_duration_since(now).as_secs();
+            let exp_epoch = epoch_now.saturating_add(rem);
+            let host = lease.hostname.replace(['\t', '\n', '\r'], " ");
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                lease.ip,
+                format_mac(&lease.mac),
+                lease.server,
+                host,
+                exp_epoch
+            ));
+        }
+        let tmp = path.with_extension("tsv.tmp");
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    /// [G-03] Reload persisted leases whose absolute Unix expiry timestamp is still in the future.
+    pub fn load_leases(&mut self, path: &std::path::Path, now: Instant) {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let epoch_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        for line in raw.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 5 {
+                continue;
+            }
+            let (Ok(ip), Some(mac), Ok(exp_epoch)) = (
+                cols[0].parse::<Ipv4Addr>(),
+                parse_mac(cols[1]),
+                cols[4].parse::<u64>(),
+            ) else {
+                continue;
+            };
+            if exp_epoch <= epoch_now {
+                continue;
+            }
+            let rem = exp_epoch - epoch_now;
+            self.leases.insert(
+                mac,
+                ActiveLease {
+                    ip,
+                    mac,
+                    server: cols[2].to_string(),
+                    hostname: cols[3].to_string(),
+                    expires_at: now + Duration::from_secs(rem),
+                },
+            );
         }
     }
 
@@ -873,6 +1053,14 @@ async fn serve_udp_on_iface_socket(
                     "/run/openros-dhcp-relay-counters.tsv",
                 ));
             }
+            if rep.is_some()
+                || matches!(
+                    parse_packet(pkt).map(|p| p.msg_type),
+                    Some(DHCPRELEASE | DHCPDECLINE)
+                )
+            {
+                guard.persist_leases(std::path::Path::new("/rw/etc/openros/dhcp-leases.tsv"), now);
+            }
             (rep, rel)
         };
         if let Some(resp) = reply {
@@ -974,6 +1162,7 @@ mod tests {
                 Ipv4Addr::new(192, 168, 88, 110),
             )],
             static_leases,
+            custom_options: vec![],
         }]);
 
         let now = Instant::now();
@@ -1029,6 +1218,7 @@ mod tests {
                 lease_secs: 300,
                 ranges: vec![(Ipv4Addr::new(10, 0, 0, 50), Ipv4Addr::new(10, 0, 0, 60))],
                 static_leases: BTreeMap::new(),
+                custom_options: vec![],
             }]);
             let shared = Arc::new(Mutex::new(st));
             let server = tokio::spawn(serve_udp_on_socket(sock, shared, Some(1)));
@@ -1101,5 +1291,96 @@ mod tests {
         st.reset_relay_counters(Some("relay1"));
         assert_eq!(st.relay_counters["relay1"].requests, 0);
         assert_eq!(st.relay_counters["relay1"].responses, 0);
+    }
+
+    #[test]
+    fn dhcp_batch4_server_id_decline_options_duration_and_persist() {
+        assert_eq!(parse_lease_time_strict("1h30m").unwrap(), 5400);
+        assert_eq!(parse_lease_time_strict("1w").unwrap(), 604_800);
+        assert_eq!(parse_lease_time_strict("00:10:00").unwrap(), 600);
+        assert!(parse_lease_time_strict("bogus").is_err());
+        assert_eq!(parse_dhcp_option_value("1500").unwrap(), vec![0x05, 0xDC]);
+        assert_eq!(parse_dhcp_option_value("'lan'").unwrap(), b"lan".to_vec());
+        assert_eq!(parse_dhcp_option_value("0x0102").unwrap(), vec![0x01, 0x02]);
+
+        let mut st = DhcpServerState::default();
+        st.reconfigure(vec![DhcpServerConfig {
+            name: "lan".into(),
+            interface: "ether2".into(),
+            server_id: Ipv4Addr::new(192, 168, 88, 1),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            router: Some(Ipv4Addr::new(192, 168, 88, 1)),
+            dns_servers: vec![Ipv4Addr::new(192, 168, 88, 1)],
+            domain: None,
+            lease_secs: 5400,
+            ranges: vec![(
+                Ipv4Addr::new(192, 168, 88, 100),
+                Ipv4Addr::new(192, 168, 88, 102),
+            )],
+            static_leases: BTreeMap::new(),
+            custom_options: vec![(26, vec![0x05, 0xDC])],
+        }]);
+        let now = Instant::now();
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x10];
+
+        // [G-04] Request targeting another server ID must be silently ignored
+        let mut other =
+            make_client_packet(DHCPREQUEST, mac, Some(Ipv4Addr::new(192, 168, 88, 100)));
+        other.pop();
+        other.extend_from_slice(&[OPT_SERVER_ID, 4, 10, 9, 9, 9, OPT_END]);
+        assert!(st.handle_packet(&other, now).is_none());
+
+        // [G-06] Offer includes custom option 26 (MTU=1500)
+        let offer = st
+            .handle_packet(&make_client_packet(DHCPDISCOVER, mac, None), now)
+            .unwrap();
+        assert!(offer[240..].windows(4).any(|w| w == [26, 2, 0x05, 0xDC]));
+
+        // [G-05] DHCPDECLINE quarantines .100 so next DISCOVER offers .101
+        let _ = st
+            .handle_packet(
+                &make_client_packet(DHCPREQUEST, mac, Some(Ipv4Addr::new(192, 168, 88, 100))),
+                now,
+            )
+            .unwrap();
+        assert!(
+            st.handle_packet(
+                &make_client_packet(DHCPDECLINE, mac, Some(Ipv4Addr::new(192, 168, 88, 100))),
+                now
+            )
+            .is_none()
+        );
+        let offer2 = st
+            .handle_packet(
+                &make_client_packet(DHCPDISCOVER, [0x02, 0, 0, 0, 0, 0x11], None),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            extract_reply_type_and_ip(&offer2),
+            (DHCPOFFER, Ipv4Addr::new(192, 168, 88, 101))
+        );
+
+        // [G-03] Persist and reload leases
+        let tmp = std::env::temp_dir().join("openros-dhcp-persist-test.tsv");
+        let _ = st
+            .handle_packet(
+                &make_client_packet(
+                    DHCPREQUEST,
+                    [0x02, 0, 0, 0, 0, 0x11],
+                    Some(Ipv4Addr::new(192, 168, 88, 101)),
+                ),
+                now,
+            )
+            .unwrap();
+        st.persist_leases(&tmp, now);
+        let mut st2 = DhcpServerState::default();
+        st2.load_leases(&tmp, now);
+        assert_eq!(st2.active_leases(now).len(), 1);
+        assert_eq!(
+            st2.active_leases(now)[0].ip,
+            Ipv4Addr::new(192, 168, 88, 101)
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }

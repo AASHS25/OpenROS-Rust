@@ -5988,22 +5988,37 @@ impl<B: SystemBackend> Engine<B> {
             }
             ("ip/dhcp-server", "print") => {
                 let servers = self.backend.list_dhcp_servers();
+                let opt_binds = self.backend.list_generic("ip/dhcp-server/option-bind");
                 let mut rows = Vec::new();
                 let mut lines = vec![
                     "Flags: X - DISABLED".to_string(),
-                    " #   NAME       INTERFACE  ADDRESS-POOL  LEASE-TIME".to_string(),
+                    " #   NAME       INTERFACE  ADDRESS-POOL  LEASE-TIME  DHCP-OPTION".to_string(),
                 ];
                 for (i, s) in servers.iter().enumerate() {
                     let flag = if s.disabled { "X" } else { " " };
+                    let opt = opt_binds
+                        .iter()
+                        .find(|b| b.get("server").map(String::as_str) == Some(s.name.as_str()))
+                        .and_then(|b| b.get("option"))
+                        .map(String::as_str)
+                        .unwrap_or("");
                     lines.push(format!(
-                        " {:<2} {} {:<10} {:<10} {:<13} {}",
-                        i, flag, s.name, s.interface, s.address_pool, s.lease_time
+                        " {:<2} {} {:<10} {:<10} {:<13} {:<11} {}",
+                        i, flag, s.name, s.interface, s.address_pool, s.lease_time, opt
                     ));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), s.id.clone());
                     row.insert("name".into(), s.name.clone());
                     row.insert("interface".into(), s.interface.clone());
                     row.insert("address-pool".into(), s.address_pool.clone());
+                    row.insert("lease-time".into(), s.lease_time.clone());
+                    row.insert(
+                        "disabled".into(),
+                        if s.disabled { "yes" } else { "no" }.into(),
+                    );
+                    if !opt.is_empty() {
+                        row.insert("dhcp-option".into(), opt.to_string());
+                    }
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -6026,20 +6041,44 @@ impl<B: SystemBackend> Engine<B> {
                     .get("lease-time")
                     .cloned()
                     .unwrap_or_else(|| "30m".into());
+                // [G-07] Validate lease-time strictly (including compound forms like 1h30m, 1w)
+                openros_daemons::dhcp_server::parse_lease_time_strict(&lease_time)?;
                 let comment = kv.get("comment").cloned().unwrap_or_default();
-                let id = self
-                    .backend
-                    .add_dhcp_server(name, interface, pool, lease_time, comment)?;
+                let id = self.backend.add_dhcp_server(
+                    name.clone(),
+                    interface,
+                    pool,
+                    lease_time,
+                    comment,
+                )?;
                 if let Some(dis) = kv.get("disabled")
                     && Value::parse_bool(dis) == Some(true)
                 {
                     let _ = self.backend.set_dhcp_server_disabled(&id, true);
+                }
+                // [G-06] Persist optional custom DHCP option binding for this server
+                if let Some(opt_name) = kv.get("dhcp-option").or_else(|| kv.get("dhcp-option-set"))
+                {
+                    let mut m = BTreeMap::new();
+                    m.insert("server".into(), name);
+                    m.insert("option".into(), opt_name.clone());
+                    let _ = self.backend.add_generic("ip/dhcp-server/option-bind", m);
                 }
                 Ok(ret_output(id))
             }
             ("ip/dhcp-server", "set") => {
                 let target = sel_arg()?.to_string();
                 let disabled = kv.get("disabled").and_then(|s| Value::parse_bool(s));
+                if let Some(lt) = kv.get("lease-time") {
+                    openros_daemons::dhcp_server::parse_lease_time_strict(lt)?;
+                }
+                let prev_name = self
+                    .backend
+                    .list_dhcp_servers()
+                    .iter()
+                    .enumerate()
+                    .find(|(i, s)| s.id == target || s.name == target || i.to_string() == target)
+                    .map(|(_, s)| s.name.clone());
                 self.backend.set_dhcp_server(
                     &target,
                     kv.get("name").cloned(),
@@ -6049,6 +6088,32 @@ impl<B: SystemBackend> Engine<B> {
                     disabled,
                     kv.get("comment").cloned(),
                 )?;
+                if let Some(opt_name) = kv.get("dhcp-option").or_else(|| kv.get("dhcp-option-set"))
+                {
+                    let srv_name = kv
+                        .get("name")
+                        .cloned()
+                        .or(prev_name)
+                        .unwrap_or_else(|| target.clone());
+                    let binds = self.backend.list_generic("ip/dhcp-server/option-bind");
+                    if let Some(existing) = binds
+                        .iter()
+                        .find(|b| b.get("server").map(String::as_str) == Some(srv_name.as_str()))
+                        && let Some(bid) = existing.get(".id")
+                    {
+                        let mut upd = BTreeMap::new();
+                        upd.insert("server".into(), srv_name);
+                        upd.insert("option".into(), opt_name.clone());
+                        let _ = self
+                            .backend
+                            .set_generic("ip/dhcp-server/option-bind", bid, upd);
+                    } else {
+                        let mut m = BTreeMap::new();
+                        m.insert("server".into(), srv_name);
+                        m.insert("option".into(), opt_name.clone());
+                        let _ = self.backend.add_generic("ip/dhcp-server/option-bind", m);
+                    }
+                }
                 Ok(CommandOutput::empty())
             }
             ("ip/dhcp-server", "remove") => {
@@ -6273,17 +6338,28 @@ impl<B: SystemBackend> Engine<B> {
             ("ip/dns/static", "print") => {
                 let recs = self.backend.list_dns_static();
                 let mut rows = Vec::new();
-                let mut lines = vec![" #  NAME                  TYPE  ADDRESS".to_string()];
+                let mut lines = vec![
+                    "Flags: X - DISABLED".to_string(),
+                    " #   NAME                  TYPE  ADDRESS".to_string(),
+                ];
                 for (i, r) in recs.iter().enumerate() {
+                    let flag = if r.disabled { "X" } else { " " };
                     lines.push(format!(
-                        " {:<2} {:<21} {:<5} {}",
-                        i, r.name, r.record_type, r.address
+                        " {:<2} {} {:<21} {:<5} {}",
+                        i, flag, r.name, r.record_type, r.address
                     ));
                     let mut row = BTreeMap::new();
                     row.insert(".id".into(), r.id.clone());
                     row.insert("name".into(), r.name.clone());
                     row.insert("type".into(), r.record_type.clone());
                     row.insert("address".into(), r.address.clone());
+                    row.insert(
+                        "disabled".into(),
+                        if r.disabled { "yes" } else { "no" }.into(),
+                    );
+                    if !r.comment.is_empty() {
+                        row.insert("comment".into(), r.comment.clone());
+                    }
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -8995,7 +9071,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "destination",
         ],
         "ip/dhcp-client" => &["add-default-route", "use-peer-dns"],
-        "ip/dhcp-server" => &["pool"],
+        "ip/dhcp-server" => &["pool", "dhcp-option", "dhcp-option-set"],
         "ip/dhcp-server/network" => &["dns"],
         "interface/wireguard" => &[
             "name",
@@ -11010,6 +11086,10 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         let pass = c.get("password").map(String::as_str).unwrap_or("");
         let def_rt = c.get("add-default-route").map(String::as_str) != Some("no");
         let peer_dns = c.get("use-peer-dns").map(String::as_str) != Some("no");
+        let service_name = c
+            .get("service-name")
+            .map(|s| s.replace(['"', '\n', '\r'], ""))
+            .unwrap_or_default();
         if !user.is_empty() {
             chap.push_str(&format!("\"{user}\" * \"{pass}\" *\n"));
         }
@@ -11018,11 +11098,23 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         let mut peer_cfg = format!(
             "plugin rp-pppoe.so {iface}\nifname {name}\nuser \"{user}\"\nnoauth\npersist\nmaxfail 0\nmtu 1492\nmru 1492\n"
         );
+        // [F-39] Forward configured PPPoE service-name into rp-pppoe PADI tag
+        if !service_name.is_empty() {
+            peer_cfg.push_str(&format!("rp_pppoe_service \"{service_name}\"\n"));
+        }
         if def_rt {
             peer_cfg.push_str("defaultroute\n");
         }
         if peer_dns {
             peer_cfg.push_str("usepeerdns\n");
+        }
+        // [F-38] Signal /etc/ppp/ip-up to sync /etc/ppp/resolv.conf into /etc/resolv.conf
+        let peerdns_marker = format!("/run/openros-ppp-peerdns/{name}");
+        if peer_dns {
+            let _ = std::fs::create_dir_all("/run/openros-ppp-peerdns");
+            let _ = std::fs::write(&peerdns_marker, "1\n");
+        } else {
+            let _ = std::fs::remove_file(&peerdns_marker);
         }
         let run_peer_path = format!("/run/openros-pppoe-{name}.peer");
         let prev_peer = std::fs::read_to_string(&run_peer_path).unwrap_or_default();

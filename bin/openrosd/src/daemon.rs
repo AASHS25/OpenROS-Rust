@@ -285,6 +285,56 @@ fn build_dhcp_configs(snap: &openros_sys::StateSnapshot) -> Vec<DhcpServerConfig
             }
         }
 
+        // [G-06] Resolve custom DHCP options bound to this server (via option name or option set)
+        let mut custom_options: Vec<(u8, Vec<u8>)> = Vec::new();
+        let opt_binds = snap
+            .generic_tables
+            .get("ip/dhcp-server/option-bind")
+            .cloned()
+            .unwrap_or_default();
+        let opt_defs = snap
+            .generic_tables
+            .get("ip/dhcp-server/option")
+            .cloned()
+            .unwrap_or_default();
+        let opt_sets = snap
+            .generic_tables
+            .get("ip/dhcp-server/option/sets")
+            .cloned()
+            .unwrap_or_default();
+        if let Some(bound) = opt_binds
+            .iter()
+            .find(|b| b.get("server").map(String::as_str) == Some(srv.name.as_str()))
+            .and_then(|b| b.get("option"))
+        {
+            for tok in bound.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let mut names: Vec<&str> = vec![tok];
+                if let Some(set_row) = opt_sets
+                    .iter()
+                    .find(|r| r.get("name").map(String::as_str) == Some(tok))
+                    && let Some(members) = set_row.get("options")
+                {
+                    names = members
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                for oname in names {
+                    if let Some(def) = opt_defs
+                        .iter()
+                        .find(|r| r.get("name").map(String::as_str) == Some(oname))
+                        && let Some(code) = def.get("code").and_then(|c| c.parse::<u8>().ok())
+                        && let Some(raw_val) = def.get("value")
+                        && let Some(bytes) =
+                            openros_daemons::dhcp_server::parse_dhcp_option_value(raw_val)
+                    {
+                        custom_options.push((code, bytes));
+                    }
+                }
+            }
+        }
+
         out.push(DhcpServerConfig {
             name: srv.name.clone(),
             interface: srv.interface.clone(),
@@ -296,6 +346,7 @@ fn build_dhcp_configs(snap: &openros_sys::StateSnapshot) -> Vec<DhcpServerConfig
             lease_secs: parse_lease_time_secs(&srv.lease_time),
             ranges,
             static_leases,
+            custom_options,
         });
     }
     out
@@ -1328,7 +1379,15 @@ pub fn run_unified_daemon(
         auth: Arc::new(Mutex::new(AuthStore::with_admin_password(""))),
         winbox_creds: Arc::new(Mutex::new(WinboxCredentials::with_admin_password(""))),
         dns_resolver: Arc::new(Mutex::new(DnsResolver::default())),
-        dhcp_state: Arc::new(Mutex::new(DhcpServerState::default())),
+        dhcp_state: Arc::new(Mutex::new({
+            let mut st = DhcpServerState::default();
+            // [G-03] Reload persisted DHCPv4 leases across daemon restarts
+            st.load_leases(
+                Path::new("/rw/etc/openros/dhcp-leases.tsv"),
+                std::time::Instant::now(),
+            );
+            st
+        })),
         dhcpv6_state: Arc::new(Mutex::new(Dhcpv6ServerState::with_default_duid())),
         snmp_state: Arc::new(Mutex::new(openros_daemons::snmp::SnmpState::default())),
         traffic_flow_config: Arc::new(Mutex::new(
@@ -1529,13 +1588,20 @@ pub fn run_unified_daemon(
             });
         }
 
-        // 6. Live DNS Caching Forwarder (UDP 53)
+        // 6. Live DNS Caching Forwarder (UDP 53 + TCP 53 [G-09])
         {
             let dns = Arc::clone(&shared.dns_resolver);
             tokio::spawn(async move {
                 let bind: SocketAddr = "0.0.0.0:53".parse().unwrap();
                 if let Err(e) = openros_daemons::dns_proxy::serve_udp(bind, dns, None).await {
-                    eprintln!("warning: dns-proxy on {bind} unavailable: {e}");
+                    eprintln!("warning: dns-proxy udp on {bind} unavailable: {e}");
+                }
+            });
+            let dns_tcp = Arc::clone(&shared.dns_resolver);
+            tokio::spawn(async move {
+                let bind: SocketAddr = "0.0.0.0:53".parse().unwrap();
+                if let Err(e) = openros_daemons::dns_proxy::serve_tcp(bind, dns_tcp, None).await {
+                    eprintln!("warning: dns-proxy tcp on {bind} unavailable: {e}");
                 }
             });
         }
