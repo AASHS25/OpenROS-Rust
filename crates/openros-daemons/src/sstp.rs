@@ -437,7 +437,12 @@ where
                 Err(_) => break 'outer,
             }
         }
-        let n = stream.read(&mut tmp).await?;
+        // [F-13] Break instead of returning early via `?` so `on_cleanup(lease)` always runs
+        // even when a client drops abruptly (TCP RST / kill -9 without TLS close_notify).
+        let n = match stream.read(&mut tmp).await {
+            Ok(n) => n,
+            Err(_) => break 'outer,
+        };
         if n == 0 {
             break;
         }

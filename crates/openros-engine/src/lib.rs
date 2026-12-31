@@ -957,6 +957,15 @@ impl<B: SystemBackend> Engine<B> {
                             "refused: bridge protocol-mode '{pm}' is not active (Linux kernel bridge only supports 'none' or 'stp')"
                         ));
                     }
+                    // [F-25] Refuse host-based walled-garden until DNS/SNI interception is wired
+                    if menu_path == "ip/hotspot/walled-garden"
+                        && v == "add"
+                        && kv_chk.get("dst-host").is_some_and(|h| !h.trim().is_empty())
+                    {
+                        return Err(
+                            "refused: host-based hotspot walled-garden (dst-host) is not yet enforced; use /ip hotspot walled-garden ip with dst-address instead".into(),
+                        );
+                    }
                     // [F-34] Refuse unenforced User Manager quota/validity properties
                     if matches!(
                         menu_path.as_str(),
@@ -1273,6 +1282,64 @@ impl<B: SystemBackend> Engine<B> {
         args: &[String],
     ) -> Result<CommandOutput, String> {
         let (positional, kv) = parse_args(args);
+        // [E-17] Serve live BGP sessions (BIRD 3) and OSPF neighbors (FRR) on CLI/REST schema menus
+        if path == "routing/bgp/session" && verb == "print" {
+            let live = self.backend.backend_name() != "mock";
+            let sessions = if live {
+                openros_routing::live_bird_bgp_sessions()
+            } else {
+                Vec::new()
+            };
+            let mut lines = vec![
+                " #  PROTOCOL          REMOTE-ADDRESS   REMOTE-AS  STATE         UPTIME"
+                    .to_string(),
+            ];
+            let mut rows = Vec::new();
+            for (i, s) in sessions.iter().enumerate() {
+                lines.push(format!(
+                    " {:<2} {:<17} {:<16} {:<10} {:<13} {}",
+                    i, s.protocol, s.neighbor_address, s.neighbor_as, s.bgp_state, s.since
+                ));
+                let mut r = BTreeMap::new();
+                r.insert(".id".into(), format!("*{i}"));
+                r.insert("name".into(), s.protocol.clone());
+                r.insert("remote.address".into(), s.neighbor_address.clone());
+                r.insert("remote.as".into(), s.neighbor_as.to_string());
+                r.insert("local.as".into(), s.local_as.to_string());
+                r.insert("state".into(), s.bgp_state.clone());
+                r.insert("uptime".into(), s.since.clone());
+                r.insert("prefix-count".into(), s.imported_routes.to_string());
+                rows.push(r);
+            }
+            return Ok(CommandOutput {
+                text: format!("{}\n", lines.join("\n")),
+                rows,
+            });
+        }
+        if path == "routing/ospf/neighbor" && verb == "print" {
+            let live = self.backend.backend_name() != "mock";
+            let rows = if live {
+                openros_routing::live_frr_status().ospf_neighbors
+            } else {
+                Vec::new()
+            };
+            let mut lines =
+                vec![" #  ROUTER-ID         ADDRESS          STATE         INTERFACE".to_string()];
+            for (i, r) in rows.iter().enumerate() {
+                lines.push(format!(
+                    " {:<2} {:<17} {:<16} {:<13} {}",
+                    i,
+                    r.get("router-id").map(String::as_str).unwrap_or(""),
+                    r.get("address").map(String::as_str).unwrap_or(""),
+                    r.get("state").map(String::as_str).unwrap_or(""),
+                    r.get("interface").map(String::as_str).unwrap_or(""),
+                ));
+            }
+            return Ok(CommandOutput {
+                text: format!("{}\n", lines.join("\n")),
+                rows,
+            });
+        }
         if path == openros_firewall::conntrack::CONNTRACK_TABLE {
             let live = self.backend.backend_name() != "mock";
             match verb {
@@ -4035,6 +4102,33 @@ impl<B: SystemBackend> Engine<B> {
                             .parse()
                             .map_err(|_| format!("invalid mtu '{mtu_s}'"))?;
                         self.backend.set_interface_mtu(&name, mtu)?;
+                    }
+                    // [E-11] Apply ethernet mac-address change live via `ip link set dev <name> address <mac>`
+                    if let Some(mac) = kv.get("mac-address").filter(|s| !s.trim().is_empty()) {
+                        let valid_mac = mac.split(':').count() == 6
+                            && mac
+                                .split(':')
+                                .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
+                        if !valid_mac {
+                            return Err(format!("invalid mac-address '{mac}'"));
+                        }
+                        if self.backend.backend_name() != "mock" {
+                            let ip_bin = if std::path::Path::new("/sbin/ip").exists() {
+                                "/sbin/ip"
+                            } else {
+                                "ip"
+                            };
+                            let out = std::process::Command::new(ip_bin)
+                                .args(["link", "set", "dev", &name, "address", mac])
+                                .output()
+                                .map_err(|e| format!("failed to set mac-address: {e}"))?;
+                            if !out.status.success() {
+                                return Err(format!(
+                                    "failed to set mac-address on '{name}': {}",
+                                    String::from_utf8_lossy(&out.stderr).trim()
+                                ));
+                            }
+                        }
                     }
                     if let Some(dis_s) = kv.get("disabled") {
                         let dis = Value::parse_bool(dis_s)
@@ -8983,6 +9077,57 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "allow-fast-path",
             "max-sessions",
         ],
+        "routing/bgp/connection" => &[
+            // [E-13] Accept RouterOS v7 BGP connection properties supported by BIRD 3 renderer
+            "instance",
+            "templates",
+            "as",
+            "local-as",
+            "local.as",
+            "local-address",
+            "local.address",
+            "local.role",
+            "remote-as",
+            "remote.as",
+            "remote-address",
+            "remote.address",
+            "remote-port",
+            "router-id",
+            "cluster-id",
+            "multihop",
+            "passive",
+            "hold-time",
+            "keepalive-time",
+            "connect",
+            "listen",
+            "input-filter",
+            "output-filter",
+            "output-redistribute",
+            "output-network",
+            "output.network",
+            "address-families",
+            "use-bfd",
+            "tcp-md5-key",
+            "nexthop-choice",
+        ],
+        "routing/ospf/instance" => &[
+            "name",
+            "version",
+            "router-id",
+            "redistribute",
+            "redistribute-static",
+        ],
+        "routing/ospf/interface-template" => &[
+            "area",
+            "networks",
+            "interfaces",
+            "passive",
+            "cost",
+            "type",
+            "priority",
+            "hello-interval",
+            "dead-interval",
+        ],
         "interface/sstp-server/server" => &[
             "enabled",
             "port",
@@ -11729,6 +11874,8 @@ fn read_wg_peer_dump() -> BTreeMap<(String, String), (String, u64, u64, u64)> {
 }
 
 fn read_swanctl_active_peers() -> Vec<BTreeMap<String, String>> {
+    // [F-05] Parse `swanctl --list-sas` accurately: line 1 has name/state, indented `local ...`
+    // and `remote ...` lines carry the actual local/remote IP addresses (not the IKE SPI cookie).
     let mut rows = Vec::new();
     let Ok(out) = std::process::Command::new("/usr/sbin/swanctl")
         .arg("--list-sas")
@@ -11739,24 +11886,47 @@ fn read_swanctl_active_peers() -> Vec<BTreeMap<String, String>> {
     if !out.status.success() {
         return rows;
     }
+    let mut cur: Option<BTreeMap<String, String>> = None;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if !line.starts_with(' ') && line.contains(':') {
+            if let Some(r) = cur.take() {
+                rows.push(r);
+            }
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
+            if parts.len() >= 2 {
                 let mut row = BTreeMap::new();
                 row.insert("id".into(), parts[0].trim_end_matches(':').into());
-                row.insert("state".into(), parts[2].trim_end_matches(',').into());
-                row.insert(
-                    "local-address".into(),
-                    parts.get(4).copied().unwrap_or("").into(),
-                );
-                row.insert(
-                    "remote-address".into(),
-                    parts.get(6).copied().unwrap_or("").into(),
-                );
-                rows.push(row);
+                let state = parts
+                    .get(2)
+                    .or_else(|| parts.get(1))
+                    .copied()
+                    .unwrap_or("")
+                    .trim_end_matches(',');
+                row.insert("state".into(), state.into());
+                cur = Some(row);
+            }
+        } else if let Some(row) = cur.as_mut() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("local ") {
+                if let Some(tok) = rest.split('@').nth(1).and_then(|s| s.split(':').next()) {
+                    row.insert("local-address".into(), tok.trim().into());
+                } else if let Some(tok) = rest.split_whitespace().next() {
+                    row.insert("local-address".into(), tok.trim_matches(['\'', '"']).into());
+                }
+            } else if let Some(rest) = t.strip_prefix("remote ") {
+                if let Some(tok) = rest.split('@').nth(1).and_then(|s| s.split(':').next()) {
+                    row.insert("remote-address".into(), tok.trim().into());
+                } else if let Some(tok) = rest.split_whitespace().next() {
+                    row.insert(
+                        "remote-address".into(),
+                        tok.trim_matches(['\'', '"']).into(),
+                    );
+                }
             }
         }
+    }
+    if let Some(r) = cur {
+        rows.push(r);
     }
     rows
 }
@@ -11911,6 +12081,77 @@ pub fn read_active_ppp_sessions() -> Vec<BTreeMap<String, String>> {
         row.insert("uptime".into(), format!("{up_secs}s"));
         row.insert("uptime-secs".into(), up_secs.to_string());
         rows.push(row);
+    }
+
+    // [F-11] Merge live OpenVPN server sessions from `/run/openros-ovpnsrv-*.status`
+    if let Ok(rd) = std::fs::read_dir("/run") {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if !(fname.starts_with("openros-ovpnsrv-") && fname.ends_with(".status")) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(ent.path()) else {
+                continue;
+            };
+            let mut in_clients = false;
+            let mut in_routing = false;
+            let mut vip_by_user: BTreeMap<String, String> = BTreeMap::new();
+            let mut clients: Vec<(String, String)> = Vec::new();
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.starts_with("Common Name,Real Address") {
+                    in_clients = true;
+                    in_routing = false;
+                    continue;
+                }
+                if t.starts_with("ROUTING TABLE") {
+                    in_clients = false;
+                    continue;
+                }
+                if t.starts_with("Virtual Address,Common Name") {
+                    in_routing = true;
+                    continue;
+                }
+                if t.starts_with("GLOBAL STATS") || t == "END" {
+                    in_clients = false;
+                    in_routing = false;
+                    continue;
+                }
+                if in_clients {
+                    let cols: Vec<&str> = t.split(',').collect();
+                    if cols.len() >= 2 && !cols[0].is_empty() {
+                        clients.push((cols[0].to_string(), cols[1].to_string()));
+                    }
+                } else if in_routing {
+                    let cols: Vec<&str> = t.split(',').collect();
+                    if cols.len() >= 2 && !cols[1].is_empty() {
+                        vip_by_user.insert(cols[1].to_string(), cols[0].to_string());
+                    }
+                }
+            }
+            for (user, real_addr) in clients {
+                let iface = format!("ovpn-{user}");
+                if !seen_ifaces.insert(iface.clone()) {
+                    continue;
+                }
+                let mut row = BTreeMap::new();
+                row.insert(".id".into(), format!("*OVPN_{user}"));
+                row.insert("name".into(), user.clone());
+                row.insert("service".into(), "ovpn".into());
+                row.insert("caller-id".into(), real_addr);
+                row.insert("encoding".into(), "TLS".into());
+                row.insert(
+                    "address".into(),
+                    vip_by_user
+                        .remove(&user)
+                        .unwrap_or_else(|| "dynamic".into()),
+                );
+                row.insert("interface".into(), iface);
+                row.insert("uptime".into(), "0s".into());
+                row.insert("uptime-secs".into(), "0".into());
+                rows.push(row);
+            }
+        }
     }
 
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {

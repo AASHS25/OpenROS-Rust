@@ -519,9 +519,18 @@ pub fn render_bird_config(
             };
             out.push_str(&format!("        export filter {fname};\n"));
         } else if b.redistribute_static || b.redistribute_connected {
-            out.push_str(
-                "        export where source ~ [ RTS_STATIC, RTS_DEVICE, RTS_INHERIT, RTS_BGP ];\n",
-            );
+            // [E-16] Only export the route sources actually requested
+            let mut srcs = Vec::new();
+            if b.redistribute_static {
+                srcs.push("RTS_STATIC");
+            }
+            if b.redistribute_connected {
+                srcs.push("RTS_DEVICE");
+            }
+            out.push_str(&format!(
+                "        export where source ~ [ {} ];\n",
+                srcs.join(", ")
+            ));
         } else {
             out.push_str("        export none;\n");
         }

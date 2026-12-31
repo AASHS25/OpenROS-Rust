@@ -325,6 +325,111 @@ fn handle_captive_portal_http<B: SystemBackend>(
                 );
                 return Some(HttpResponse::html(&html));
             }
+            // [F-30] & [F-31] Auto-authorize via valid Hotspot cookie or matching MAC user when enabled
+            let client_mac = openros_engine::hotspot::lookup_arp_mac(&client_ip);
+            let req_cookie = req
+                .headers
+                .get("cookie")
+                .and_then(|hdr| {
+                    hdr.split(';').map(str::trim).find_map(|pair| {
+                        let (k, v) = pair.split_once('=')?;
+                        (k.trim() == "openros_hs").then(|| v.trim().to_string())
+                    })
+                });
+            let auto_user: Option<(String, String)> = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                let snap = g.backend().snapshot();
+                let empty_v = Vec::new();
+                let srvs = snap
+                    .generic_tables
+                    .get(openros_engine::hotspot::HS_SERVERS)
+                    .unwrap_or(&empty_v);
+                let profs = snap
+                    .generic_tables
+                    .get(openros_engine::hotspot::HS_PROFILES)
+                    .unwrap_or(&empty_v);
+                let srv = srvs
+                    .iter()
+                    .find(|s| s.get("disabled").map(String::as_str) != Some("yes"));
+                let prof_name = srv
+                    .and_then(|s| s.get("profile"))
+                    .map(String::as_str)
+                    .unwrap_or("default");
+                let lb = profs
+                    .iter()
+                    .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+                    .and_then(|p| p.get("login-by"))
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let methods: Vec<&str> = lb.split(',').map(str::trim).collect();
+                let cookie_hit = if methods.contains(&"cookie")
+                    && let Some(tok) = req_cookie.as_deref()
+                {
+                    snap.generic_tables
+                        .get(openros_engine::hotspot::HS_COOKIES)
+                        .and_then(|rows| {
+                            rows.iter().find_map(|r| {
+                                if r.get("token").map(String::as_str) == Some(tok)
+                                    && r.get("mac-address").is_none_or(|m| {
+                                        m.is_empty() || m.eq_ignore_ascii_case(&client_mac)
+                                    })
+                                {
+                                    Some((r.get("user")?.clone(), "cookie".to_string()))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                } else {
+                    None
+                };
+                if cookie_hit.is_some() {
+                    cookie_hit
+                } else if methods.contains(&"mac") && !client_mac.is_empty() {
+                    snap.generic_tables
+                        .get(openros_engine::hotspot::HS_USERS)
+                        .and_then(|rows| {
+                            rows.iter().find_map(|u| {
+                                let uname = u.get("name")?.trim();
+                                (u.get("disabled").map(String::as_str) != Some("yes")
+                                    && uname.eq_ignore_ascii_case(&client_mac))
+                                .then(|| (uname.to_string(), "mac".to_string()))
+                            })
+                        })
+                } else {
+                    None
+                }
+            };
+            if let Some((u, via)) = auto_user {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let live = g.files_dir() == std::path::Path::new("/rw/files");
+                let mut rec = BTreeMap::new();
+                rec.insert("user".into(), u.clone());
+                rec.insert("address".into(), client_ip.clone());
+                if !client_mac.is_empty() {
+                    rec.insert("mac-address".into(), client_mac.clone());
+                }
+                rec.insert("server".into(), "hotspot1".into());
+                rec.insert("login-by".into(), via);
+                rec.insert(
+                    "started-epoch".into(),
+                    openros_engine::hotspot::now_epoch().to_string(),
+                );
+                let _ = g.add_generic_entry(openros_engine::hotspot::HS_ACTIVE, rec);
+                if live {
+                    let new_snap = g.backend().snapshot();
+                    let _ = openros_firewall::apply_nftables(&new_snap);
+                    let _ = openros_engine::apply_qos_from_snapshot(&new_snap);
+                }
+                let html = openros_engine::hotspot::render_status_html(
+                    &u,
+                    &client_ip,
+                    &client_mac,
+                    0,
+                    &dst,
+                );
+                return Some(HttpResponse::html(&html));
+            }
             let html = openros_engine::hotspot::render_login_html(&title, "", trial_enabled, &dst);
             Some(HttpResponse::html(&html))
         }
@@ -441,6 +546,46 @@ fn handle_captive_portal_http<B: SystemBackend>(
                         openros_engine::hotspot::now_epoch().to_string(),
                     );
                     let _ = g.add_generic_entry(openros_engine::hotspot::HS_ACTIVE, rec);
+                    // [F-30] Issue HTTP cookie & persist in `ip/hotspot/cookie` when `cookie` is in login-by
+                    let mut set_cookie_hdr: Option<String> = None;
+                    let empty_v = Vec::new();
+                    let prof_name = snap
+                        .generic_tables
+                        .get(openros_engine::hotspot::HS_SERVERS)
+                        .unwrap_or(&empty_v)
+                        .iter()
+                        .find(|s| s.get("disabled").map(String::as_str) != Some("yes"))
+                        .and_then(|s| s.get("profile"))
+                        .map(String::as_str)
+                        .unwrap_or("default");
+                    let cookie_enabled = snap
+                        .generic_tables
+                        .get(openros_engine::hotspot::HS_PROFILES)
+                        .unwrap_or(&empty_v)
+                        .iter()
+                        .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+                        .and_then(|p| p.get("login-by"))
+                        .is_some_and(|lb| {
+                            lb.to_ascii_lowercase()
+                                .split(',')
+                                .any(|m| m.trim() == "cookie")
+                        });
+                    if cookie_enabled && username != "__trial__" {
+                        let mut rng = [0u8; 16];
+                        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                            use std::io::Read;
+                            let _ = f.read_exact(&mut rng);
+                        }
+                        let tok: String = rng.iter().map(|b| format!("{b:02x}")).collect();
+                        let mut ck = BTreeMap::new();
+                        ck.insert("user".into(), shown_user.clone());
+                        ck.insert("mac-address".into(), client_mac.clone());
+                        ck.insert("token".into(), tok.clone());
+                        let _ = g.add_generic_entry(openros_engine::hotspot::HS_COOKIES, ck);
+                        set_cookie_hdr = Some(format!(
+                            "openros_hs={tok}; Path=/; HttpOnly; SameSite=Lax"
+                        ));
+                    }
                     g.record_log(
                         "hotspot,info",
                         format!(
@@ -459,7 +604,11 @@ fn handle_captive_portal_http<B: SystemBackend>(
                         0,
                         &dst,
                     );
-                    Some(HttpResponse::html(&html))
+                    let mut resp = HttpResponse::html(&html);
+                    if let Some(sc) = set_cookie_hdr {
+                        resp.extra_headers.push(("Set-Cookie".into(), sc));
+                    }
+                    Some(resp)
                 }
                 Err(err) => {
                     let html = openros_engine::hotspot::render_login_html(
@@ -514,12 +663,14 @@ fn handle_captive_portal_http<B: SystemBackend>(
         }
         // OS Captive Portal detection probes (Android/Chrome, Apple CNA, Windows NCSI, Firefox)
         // and any HTTP port-80 request intercepted from an unauthorized Hotspot guest
+        // [F-23] Also redirect unauthorized Hotspot guests visiting `/` or `/index.html` to login
+        // (keep `/webfig` & `/rest/` reachable for router admins).
         ("GET", p)
             if has_active_server
                 && already_active.is_none()
                 && !is_bypassed
                 && !p.starts_with("/rest/")
-                && !matches!(p, "/" | "/index.html" | "/webfig" | "/webfig/") =>
+                && !matches!(p, "/webfig" | "/webfig/") =>
         {
             let loc = if matches!(
                 p,

@@ -98,19 +98,27 @@ pub fn render_accel_chap_secrets(snap: &StateSnapshot) -> String {
             .map(String::as_str)
             .unwrap_or("")
             .trim();
-        let ip_col = if remote_raw.parse::<Ipv4Addr>().is_ok() {
-            remote_raw
-        } else {
-            "*"
-        };
         let prof_name = s
             .get("profile")
             .map(String::as_str)
             .filter(|p| !p.is_empty())
             .unwrap_or("default");
-        let rate_str = profiles
+        let prof_row = profiles
             .iter()
-            .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+            .find(|p| p.get("name").map(String::as_str) == Some(prof_name));
+        let ip_col = if remote_raw.parse::<Ipv4Addr>().is_ok() {
+            remote_raw.to_string()
+        } else if let Some(pref) = prof_row
+            .and_then(|p| p.get("remote-address"))
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty() && r.parse::<Ipv4Addr>().is_ok())
+        {
+            // [F-16] Honor profile static IPv4 `remote-address` in chap-secrets (named pools require `*` in accel-ppp)
+            pref.to_string()
+        } else {
+            "*".to_string()
+        };
+        let rate_str = prof_row
             .and_then(|p| p.get("rate-limit"))
             .and_then(|rl| convert_ros_rate_to_accel_kbps(rl));
         if let Some(rl) = rate_str {

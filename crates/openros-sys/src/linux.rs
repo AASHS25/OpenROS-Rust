@@ -3690,6 +3690,20 @@ pub mod native {
                         {
                             return Err(format!("interface '{name}' already exists"));
                         }
+                        // [E-11] Recreate existing VXLAN if immutable link attributes changed
+                        if let Some(prev) = before.iter().find(|p| p.get("name") == Some(name))
+                            && [
+                                "vni",
+                                "port",
+                                "local-address",
+                                "remote-address",
+                                "interface",
+                            ]
+                            .iter()
+                            .any(|k| prev.get(*k) != r.get(*k))
+                        {
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
                         if self.find_ifindex(name).is_err() {
                             let vni = r.get("vni").map(String::as_str).unwrap_or("1");
                             let port = r.get("port").map(String::as_str).unwrap_or("8472");
@@ -3767,6 +3781,30 @@ pub mod native {
                             .map(|s| s.trim_end_matches("ms").trim())
                             .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
                             .unwrap_or("100");
+                        // [E-11] Recreate existing bond if mode or mii-interval changed
+                        let prev_row = before.iter().find(|p| p.get("name") == Some(name));
+                        if let Some(prev) = prev_row
+                            && (prev.get("mode") != r.get("mode")
+                                || prev.get("mii-interval") != r.get("mii-interval"))
+                        {
+                            if let Some(old_slaves) = prev.get("slaves") {
+                                for sl in old_slaves
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Self::run_cmd_best_effort(
+                                        ip,
+                                        &["link", "set", "dev", sl, "nomaster"],
+                                    );
+                                    Self::run_cmd_best_effort(
+                                        ip,
+                                        &["link", "set", "dev", sl, "up"],
+                                    );
+                                }
+                            }
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
                         if self.find_ifindex(name).is_err() {
                             Self::run_cmd_checked(
                                 ip,
@@ -3775,6 +3813,31 @@ pub mod native {
                                     miimon,
                                 ],
                             )?;
+                        }
+                        // [E-11] Detach removed slaves from bond
+                        if let Some(prev) = prev_row
+                            && let Some(old_slaves) = prev.get("slaves")
+                        {
+                            let new_set: BTreeSet<&str> = r
+                                .get("slaves")
+                                .map(|s| {
+                                    s.split(',')
+                                        .map(str::trim)
+                                        .filter(|x| !x.is_empty())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for sl in old_slaves
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !new_set.contains(*s))
+                            {
+                                Self::run_cmd_best_effort(
+                                    ip,
+                                    &["link", "set", "dev", sl, "nomaster"],
+                                );
+                                Self::run_cmd_best_effort(ip, &["link", "set", "dev", sl, "up"]);
+                            }
                         }
                         if let Some(slaves) = r.get("slaves").filter(|s| !s.is_empty()) {
                             for slave in slaves.split(',').map(str::trim).filter(|s| !s.is_empty())
@@ -3821,6 +3884,14 @@ pub mod native {
                             continue;
                         };
                         let mode = r.get("mode").map(String::as_str).unwrap_or("private");
+                        // [E-11] Recreate existing macvlan if parent, mode, or mac-address changed
+                        if let Some(prev) = before.iter().find(|p| p.get("name") == Some(name))
+                            && ["interface", "mode", "mac-address"]
+                                .iter()
+                                .any(|k| prev.get(*k) != r.get(*k))
+                        {
+                            Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                        }
                         if self.find_ifindex(name).is_err() {
                             let mut args: Vec<&str> = vec!["link", "add", name, "link", parent];
                             if let Some(mac) = r
