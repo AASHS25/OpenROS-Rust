@@ -371,7 +371,7 @@
           </svg>
           <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
         </a>
-        <span class="doc-badge">Docs v0.7.20</span>
+        <span class="doc-badge">Docs v0.7.21</span>
       </div>
       <nav class="nav-links" aria-label="Navigasi utama">
         <a href="index.html">Beranda</a>
@@ -474,7 +474,7 @@
         <h2>Instalasi ISO &amp; Disk (BIOS / UEFI)</h2>
         <p>
           Unduh file ISO dari halaman <a href="https://github.com/dionipe/OpenROS-Rust/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>
-          (mis. <code>openros-rust-0.7.20-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
+          (mis. <code>openros-rust-0.7.21-x86_64.iso</code>), lalu boot VM atau mesin fisik menggunakan ISO tersebut.
           OpenROS-Rust mendukung boot <strong>Legacy BIOS (ISOLINUX)</strong> maupun <strong>UEFI (GRUB2)</strong>.
         </p>
 
@@ -503,10 +503,10 @@
         <h3 id="cloud-init">Instalasi Cloud Image (.qcow2 &amp; Cloud-Init — Proxmox VE / IDVE / KVM)</h3>
         <p>
           Untuk deployment cepat di hypervisor (<strong>Proxmox VE</strong>, <strong>IDVE</strong>, <strong>KVM/QEMU</strong>, atau <strong>OpenStack</strong>),
-          unduh image cloud <code>openros-rust-0.7.20-x86_64.qcow2</code> (Hybrid BIOS + UEFI, dilengkapi <strong>QEMU Guest Agent</strong>, auto-resize partisi <code>/rw</code>, dan <strong>Native Cloud-Init</strong> tanpa Python).
+          unduh image cloud <code>openros-rust-0.7.21-x86_64.qcow2</code> (Hybrid BIOS + UEFI, dilengkapi <strong>QEMU Guest Agent</strong>, auto-resize partisi <code>/rw</code>, dan <strong>Native Cloud-Init</strong> tanpa Python).
         </p>
         <ol>
-          <li>Impor file <code>openros-rust-0.7.20-x86_64.qcow2</code> sebagai disk VM dan tambahkan drive <strong>Cloud-Init (<code>cidata</code> / <code>config-2</code>)</strong>.</li>
+          <li>Impor file <code>openros-rust-0.7.21-x86_64.qcow2</code> sebagai disk VM dan tambahkan drive <strong>Cloud-Init (<code>cidata</code> / <code>config-2</code>)</strong>.</li>
           <li>Atur <strong>hostname</strong>, <strong>user</strong>, <strong>password</strong>, <strong>SSH public key</strong> (mendukung key satu baris maupun multi-baris), serta <strong>IP statis / gateway / DNS</strong> (Cloud-Init v1 maupun Netplan v2). Jika IP tidak diset, DHCP Client aktif otomatis pada <code>ether1</code>.</li>
           <li>Boot VM — akses <strong>SSH</strong> (password maupun SSH key) dan <strong>WebFig</strong> langsung siap digunakan.</li>
         </ol>
@@ -923,7 +923,7 @@
         </ul>
         <div class="code-wrap">
           <div class="code-hdr"><span>SCP dari Host</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
-          <pre><code>scp openros-rust-0.7.20-x86_64.orospkg admin@&lt;IP-ROUTER&gt;:/files/</code></pre>
+          <pre><code>scp openros-rust-0.7.21-x86_64.orospkg admin@&lt;IP-ROUTER&gt;:/files/</code></pre>
         </div>
       </section>
 
@@ -1037,7 +1037,7 @@
         <p>
           Mulai <strong>v0.4.11</strong>, setiap image OpenROS-Rust menanamkan <strong>CycloneDX 1.5 SBOM</strong> (<code>/etc/openros/sbom.json</code>) yang memetakan seluruh <strong>Rust crates</strong> (<code>Cargo.lock</code>), <strong>daemon &amp; shared library sistem</strong> (<code>openssl</code>, <code>curl</code>, <code>glibc</code>, <code>dropbear</code>, <code>bird3</code>, <code>frr</code>, <code>accel-ppp</code>, <code>strongswan</code>, <code>nftables</code>, dll.), serta <strong>Linux 7.3 LTS Kernel</strong>.
         </p>
-        <h3>Security &amp; Stability Hardening + RoMON (v0.6.0–v0.7.20)</h3>
+        <h3>Security &amp; Stability Hardening + RoMON (v0.6.0–v0.7.21)</h3>
         <ul>
           <li><strong>100% Audit Remediation (253 / 253)</strong>: Seluruh 8 Critical, 127 High, dan 118 Medium telah diselesaikan (termasuk PR #6 boot 128 MB RAM, PR #8 Hotspot <code>table inet openros_hotspot</code> &amp; <code>CONFIG_NFT_FIB_*</code>, dan PR #11 kompatibilitas aplikasi MikroTik Android).</li>
           <li><strong>RBAC &amp; Management Plane</strong>: Penegakan <code>Policy::Write</code>/<code>Policy::Policy</code> terpusat di CLI/SSH, WinBox 4, WebFig/REST, dan RouterOS API; penyamaran otomatis password/secret/PSK pada <code>/log</code>; <code>config.json</code> mode <code>0600</code>; manajemen listener dinamis <code>/ip service</code> (<code>winbox</code>, <code>www</code>, <code>www-ssl</code>, <code>api</code>, <code>api-ssl</code>, <code>ssh</code>) dengan filter CIDR <code>address=</code> di semua protokol; serta verifikasi SHA-256 murni Rust saat mengunduh paket <code>.orospkg</code>.</li>
