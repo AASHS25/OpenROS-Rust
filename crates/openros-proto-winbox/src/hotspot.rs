@@ -77,6 +77,14 @@ fn parse_u32(row: &BTreeMap<String, String>, key: &str, default: u32) -> u32 {
         .unwrap_or(default)
 }
 
+/// [C-07] Parse RouterOS duration strings (`1h`, `2h`, `10m`, `5s`, `00:10:00`) into seconds.
+fn parse_dur_u32(row: &BTreeMap<String, String>, key: &str, default: u32) -> u32 {
+    match row.get(key).map(String::as_str).map(str::trim) {
+        Some(s) if !s.is_empty() => openros_engine::hotspot::parse_duration_secs(s) as u32,
+        _ => default,
+    }
+}
+
 fn parse_u64(row: &BTreeMap<String, String>, key: &str, default: u64) -> u64 {
     row.get(key)
         .and_then(|s| s.parse::<u64>().ok())
@@ -607,9 +615,9 @@ pub(crate) fn handle_hotspot_servers<B: SystemBackend>(
             srv_profile_id_from_name(r.get("profile").map(String::as_str).unwrap_or("default"), profs),
         );
         o.add_u32(0x06, parse_u32(r, "addresses-per-mac", 2));
-        o.add_u32(0x0C, parse_u32(r, "idle-timeout", 300));
-        o.add_u32(0x0B, parse_u32(r, "keepalive-timeout", 0));
-        o.add_u32(0x0E, parse_u32(r, "login-timeout", 0));
+        o.add_u32(0x0C, parse_dur_u32(r, "idle-timeout", 300));
+        o.add_u32(0x0B, parse_dur_u32(r, "keepalive-timeout", 0));
+        o.add_u32(0x0E, parse_dur_u32(r, "login-timeout", 0));
         o.add_bool(0x09, parse_yes(r, "https", false));
         o.add_string(0x0D, "running");
         o.add_bool(STD_DISABLED, parse_yes(r, "disabled", false));
@@ -1037,7 +1045,7 @@ pub(crate) fn handle_hotspot_users<B: SystemBackend>(
         if let Some(e) = r.get("email").filter(|s| !s.is_empty()) {
             o.add_string(0x0D, e);
         }
-        o.add_u32(0x1E, parse_u32(r, "limit-uptime", 0));
+        o.add_u32(0x1E, parse_dur_u32(r, "limit-uptime", 0));
         o.add_u64(0x1F, parse_u64(r, "limit-bytes-in", 0));
         o.add_u64(0x20, parse_u64(r, "limit-bytes-out", 0));
         o.add_u64(0x21, parse_u64(r, "limit-bytes-total", 0));
@@ -1258,14 +1266,14 @@ pub(crate) fn handle_hotspot_user_profiles<B: SystemBackend>(
             0x13,
             pool_id_from_name(r.get("address-pool").map(String::as_str).unwrap_or(""), pools),
         );
-        o.add_u32(0x02, parse_u32(r, "session-timeout", 0));
-        o.add_u32(0x03, parse_u32(r, "idle-timeout", 0));
-        o.add_u32(0x0E, parse_u32(r, "keepalive-timeout", 120));
+        o.add_u32(0x02, parse_dur_u32(r, "session-timeout", 0));
+        o.add_u32(0x03, parse_dur_u32(r, "idle-timeout", 0));
+        o.add_u32(0x0E, parse_dur_u32(r, "keepalive-timeout", 120));
         o.add_u32(0x14, parse_u32(r, "status-autorefresh", 60));
         o.add_u32(0x0F, parse_u32(r, "shared-users", 1));
         o.add_string(0x10, r.get("rate-limit").map(String::as_str).unwrap_or(""));
         o.add_bool(0x1F, parse_yes(r, "add-mac-cookie", true));
-        o.add_u32(0x20, parse_u32(r, "mac-cookie-timeout", 259_200));
+        o.add_u32(0x20, parse_dur_u32(r, "mac-cookie-timeout", 259_200));
         o.add_bool(STD_DEFAULT, is_default);
         if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
             o.add_string(STD_COMMENT, c);

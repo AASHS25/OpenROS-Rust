@@ -7541,7 +7541,8 @@ pub(crate) fn handle_ntp_servers<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
     let get_servers = |g: &Engine<B>| -> Vec<String> {
-        g.backend()
+        let mut out: Vec<String> = g
+            .backend()
             .list_generic("system/ntp/client")
             .into_iter()
             .next()
@@ -7553,7 +7554,19 @@ pub(crate) fn handle_ntp_servers<B: SystemBackend>(
                     .map(String::from)
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // [C-14] Also include RouterOS 7 `/system/ntp/client/servers` entries
+        for row in g.backend().list_generic("system/ntp/client/servers") {
+            if row.get("disabled").map(String::as_str) == Some("yes") {
+                continue;
+            }
+            if let Some(addr) = row.get("address").map(|s| s.trim()).filter(|s| !s.is_empty())
+                && !out.iter().any(|s| s == addr)
+            {
+                out.push(addr.to_string());
+            }
+        }
+        out
     };
     match cmd {
         STD_LIST => {
@@ -7606,6 +7619,19 @@ pub(crate) fn handle_ntp_servers<B: SystemBackend>(
                 &format!("/system ntp client set servers=\"{}\"", escape_q(&srvs.join(","))),
                 &session.username,
             );
+            // [C-14] Also remove matching rows from `/system/ntp/client/servers`
+            let rows = g.backend().list_generic("system/ntp/client/servers");
+            for row in rows {
+                if let Some(addr) = row.get("address").map(|s| s.trim())
+                    && ids.contains(&stable_obj_id(addr))
+                    && let Some(rid) = row.get(".id")
+                {
+                    let _ = g.execute(
+                        &format!("/system ntp client servers remove {rid}"),
+                        &session.username,
+                    );
+                }
+            }
             let mut rep = base_reply(msg);
             if let Some(&first) = ids.first() {
                 rep.add_u32(STD_ID, first);
@@ -12335,7 +12361,7 @@ pub(crate) fn handle_ppp_aaa<B: SystemBackend>(
             rep.add_bool(0x05, false);
             let iu: u32 = row
                 .get("interim-update")
-                .and_then(|s| s.trim_end_matches('s').parse().ok())
+                .map(|s| openros_engine::hotspot::parse_duration_secs(s) as u32)
                 .unwrap_or(0);
             rep.add_u32(0x03, iu);
             rep

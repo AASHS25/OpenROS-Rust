@@ -1939,7 +1939,48 @@ fn handle_arp<B: SystemBackend>(
             }
         }
         STD_SET => {
+            // [C-17] Apply ARP entry edits via `/ip arp set` instead of silent no-op ok
             let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing ARP id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let arps = guard.backend().list_arp();
+            let ifaces = guard.backend().list_interfaces();
+            for &id in &ids {
+                let Some(rec) = arps.iter().find(|a| stable_obj_id(&a.id) == id) else {
+                    return error_reply(msg, ERR_NO_ITEM, "ARP entry not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(ip_u32) = msg.get_u32(0x01) {
+                    parts.push(format!("address={}", le_u32_to_ipv4(ip_u32)));
+                }
+                if let Some(b) = msg.get_raw(0x02).filter(|b| b.len() == 6) {
+                    parts.push(format!(
+                        "mac-address={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                        b[0], b[1], b[2], b[3], b[4], b[5]
+                    ));
+                }
+                if let Some(if_id) = msg.get_u32(0x03)
+                    && let Some(iface) = ifaces.get(if_id.saturating_sub(1) as usize)
+                {
+                    parts.push(format!("interface={}", iface.name));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if let Some(c) = msg.get_text(STD_COMMENT) {
+                    parts.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = guard.execute(
+                        &format!("/ip arp set {} {}", rec.id, parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
             let mut rep = base_reply(msg);
             if let Some(&first) = ids.first() {
                 rep.add_u32(STD_ID, first);
@@ -3848,6 +3889,15 @@ fn handle_interfaces<B: SystemBackend>(
                 {
                     return error_reply(msg, ERR_FAILED, &e);
                 }
+                // [C-16] Persist comments for ether, bonding, veth, vxlan, and other interfaces
+                if let Some(c) = msg.get_text(STD_COMMENT)
+                    && let Err(e) = guard.execute(
+                        &format!("/interface set {name} comment=\"{}\"", c.replace('"', "\\\"")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
             }
             let mut rep = base_reply(msg);
             rep.add_u32(STD_ID, ids[0]);
@@ -4472,6 +4522,7 @@ fn handle_terminal<B: SystemBackend>(
                 };
 
             let mut out_bytes = Vec::new();
+            let mut utf8_buf: Vec<u8> = Vec::new();
             for &b in input {
                 // If a live-streaming command is currently running, only Ctrl+C interrupts it
                 if chan.active_stream.is_some() {
@@ -4689,6 +4740,7 @@ fn handle_terminal<B: SystemBackend>(
                         );
                     }
                     c if (0x20..=0x7E).contains(&c) => {
+                        utf8_buf.clear();
                         chan.line_buf.push(c as char);
                         let prompt = {
                             let guard = engine.lock().expect("engine mutex poisoned");
@@ -4696,23 +4748,46 @@ fn handle_terminal<B: SystemBackend>(
                         };
                         redraw_line(&mut out_bytes, &prompt, &chan.line_buf, &chan.ctx);
                     }
-                    _ => {}
+                    c if c >= 0x80 => {
+                        // [B-05] Accept multi-byte UTF-8 characters (e.g., Café, passwords, comments)
+                        utf8_buf.push(c);
+                        if let Ok(s) = std::str::from_utf8(&utf8_buf) {
+                            chan.line_buf.push_str(s);
+                            utf8_buf.clear();
+                            let prompt = {
+                                let guard = engine.lock().expect("engine mutex poisoned");
+                                guard.prompt_for_context(&session.username, &chan.ctx)
+                            };
+                            redraw_line(&mut out_bytes, &prompt, &chan.line_buf, &chan.ctx);
+                        } else if utf8_buf.len() >= 4 {
+                            utf8_buf.clear();
+                        }
+                    }
+                    _ => {
+                        utf8_buf.clear();
+                    }
                 }
             }
 
             if out_bytes.is_empty() {
                 return Vec::new();
             }
-            let send_offset = chan.offset;
-            chan.offset = chan.offset.wrapping_add(out_bytes.len() as u32);
-            let mut ev = M2Message::new();
-            ev.add_u32_array(SYS_TO, chan.target.clone());
-            ev.add_u32_array(SYS_FROM, vec![76]);
-            ev.add_u32(SYS_CMD, MEPTY_DATA);
-            ev.add_u32(STD_ID, handle);
-            ev.add_u32(0x03, send_offset);
-            ev.add_raw(0x02, out_bytes);
-            vec![ev]
+            // [B-04] Chunk terminal output into <=32 KB M2 frames so ciphertext never overflows u16
+            const MEPTY_CHUNK_MAX: usize = 32_768;
+            let mut events = Vec::new();
+            for chunk in out_bytes.chunks(MEPTY_CHUNK_MAX) {
+                let send_offset = chan.offset;
+                chan.offset = chan.offset.wrapping_add(chunk.len() as u32);
+                let mut ev = M2Message::new();
+                ev.add_u32_array(SYS_TO, chan.target.clone());
+                ev.add_u32_array(SYS_FROM, vec![76]);
+                ev.add_u32(SYS_CMD, MEPTY_DATA);
+                ev.add_u32(STD_ID, handle);
+                ev.add_u32(0x03, send_offset);
+                ev.add_raw(0x02, chunk.to_vec());
+                events.push(ev);
+            }
+            events
         }
         MEPTY_RESIZE => Vec::new(),
         MEPTY_LOGOUT => {
@@ -4767,16 +4842,19 @@ fn drain_terminal_streams<B: SystemBackend>(
             out_bytes.extend_from_slice(openros_cli::format_colored_prompt(&prompt).as_bytes());
         }
         if !out_bytes.is_empty() {
-            let send_offset = chan.offset;
-            chan.offset = chan.offset.wrapping_add(out_bytes.len() as u32);
-            let mut ev = M2Message::new();
-            ev.add_u32_array(SYS_TO, chan.target.clone());
-            ev.add_u32_array(SYS_FROM, vec![76]);
-            ev.add_u32(SYS_CMD, MEPTY_DATA);
-            ev.add_u32(STD_ID, handle);
-            ev.add_u32(0x03, send_offset);
-            ev.add_raw(0x02, out_bytes);
-            events.push(ev);
+            const MEPTY_CHUNK_MAX: usize = 32_768;
+            for chunk in out_bytes.chunks(MEPTY_CHUNK_MAX) {
+                let send_offset = chan.offset;
+                chan.offset = chan.offset.wrapping_add(chunk.len() as u32);
+                let mut ev = M2Message::new();
+                ev.add_u32_array(SYS_TO, chan.target.clone());
+                ev.add_u32_array(SYS_FROM, vec![76]);
+                ev.add_u32(SYS_CMD, MEPTY_DATA);
+                ev.add_u32(STD_ID, handle);
+                ev.add_u32(0x03, send_offset);
+                ev.add_raw(0x02, chunk.to_vec());
+                events.push(ev);
+            }
         }
     }
     events

@@ -134,7 +134,7 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
     let use_radius = ppp_aaa.get("use-radius").map(String::as_str) == Some("yes");
     let interim_secs = ppp_aaa
         .get("interim-update")
-        .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+        .map(|s| crate::hotspot::parse_duration_secs(s) as u32)
         .filter(|&v| v > 0)
         .unwrap_or(300);
 

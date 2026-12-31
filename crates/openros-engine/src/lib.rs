@@ -4925,6 +4925,33 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 Ok(ret_output(id))
             }
+            ("ip/arp", "set") | ("ip/arp", "comment") => {
+                let targets = sel_targets()?;
+                let existing = self.backend.list_arp();
+                for t in targets {
+                    let cur = existing
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, a)| a.id == t || idx.to_string() == t)
+                        .map(|(_, a)| a.clone())
+                        .ok_or_else(|| format!("ARP entry '{t}' not found"))?;
+                    let new_addr = kv.get("address").cloned().unwrap_or(cur.address);
+                    let new_mac = kv.get("mac-address").cloned().unwrap_or(cur.mac_address);
+                    let new_iface = kv.get("interface").cloned().unwrap_or(cur.interface);
+                    let new_comment = kv.get("comment").cloned().unwrap_or(cur.comment);
+                    let new_disabled = match kv.get("disabled") {
+                        Some(v) => Value::parse_bool(v)
+                            .ok_or_else(|| format!("invalid boolean '{v}'"))?,
+                        None => cur.disabled,
+                    };
+                    self.backend.remove_arp(&cur.id)?;
+                    let new_id = self.backend.add_arp(new_addr, new_mac, new_iface, new_comment)?;
+                    if new_disabled {
+                        self.backend.set_arp_disabled(&new_id, true)?;
+                    }
+                }
+                Ok(CommandOutput::empty())
+            }
             ("ip/arp", "enable") => {
                 for t in sel_targets()? {
                     self.backend.set_arp_disabled(&t, false)?;
@@ -5435,6 +5462,10 @@ impl<B: SystemBackend> Engine<B> {
                     row.insert(".id".into(), e.id.clone());
                     row.insert("list".into(), e.list.clone());
                     row.insert("address".into(), e.address.clone());
+                    row.insert("disabled".into(), if e.disabled { "yes" } else { "no" }.into());
+                    if !e.comment.is_empty() {
+                        row.insert("comment".into(), e.comment.clone());
+                    }
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -5461,6 +5492,34 @@ impl<B: SystemBackend> Engine<B> {
                     self.backend.set_address_list_disabled(&id, true)?;
                 }
                 Ok(ret_output(id))
+            }
+            ("ip/firewall/address-list", "set") | ("ip/firewall/address-list", "comment") => {
+                let targets = sel_targets()?;
+                let existing = self.backend.list_address_lists();
+                for t in targets {
+                    let cur = existing
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, e)| e.id == t || idx.to_string() == t)
+                        .map(|(_, e)| e.clone())
+                        .ok_or_else(|| format!("address-list item '{t}' not found"))?;
+                    let new_list = kv.get("list").cloned().unwrap_or(cur.list);
+                    let new_addr = kv.get("address").cloned().unwrap_or(cur.address);
+                    let new_comment = kv.get("comment").cloned().unwrap_or(cur.comment);
+                    let new_disabled = match kv.get("disabled") {
+                        Some(v) => Value::parse_bool(v)
+                            .ok_or_else(|| format!("invalid boolean '{v}'"))?,
+                        None => cur.disabled,
+                    };
+                    self.backend.remove_address_list(&cur.id)?;
+                    let new_id = self
+                        .backend
+                        .add_address_list(new_list, new_addr, new_comment)?;
+                    if new_disabled {
+                        self.backend.set_address_list_disabled(&new_id, true)?;
+                    }
+                }
+                Ok(CommandOutput::empty())
             }
             ("ip/firewall/address-list", "remove") => {
                 for t in sel_targets()? {
@@ -7150,6 +7209,7 @@ impl<B: SystemBackend> Engine<B> {
             }
             (
                 path @ ("ppp/aaa"
+                | "ip/dhcp-server/config"
                 | "interface/pptp-server/server"
                 | "interface/l2tp-server/server"
                 | "interface/sstp-server/server"),
@@ -7173,6 +7233,7 @@ impl<B: SystemBackend> Engine<B> {
             }
             (
                 path @ ("ppp/aaa"
+                | "ip/dhcp-server/config"
                 | "interface/pptp-server/server"
                 | "interface/l2tp-server/server"
                 | "interface/sstp-server/server"),

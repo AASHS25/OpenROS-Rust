@@ -323,8 +323,8 @@ fn compile_rule_expr(
             let quoted: Vec<String> = ifaces.iter().map(|i| format!("\"{i}\"")).collect();
             terms.push(format!("iifname {op}{{ {} }}", quoted.join(", ")));
         } else if !neg {
-            // Matching an empty list can never match any packet
-            terms.push("meta iifname \"__openros_never__\"".into());
+            // [D-04] Matching an empty list can never match any packet (must stay <= 15 chars for IFNAMSIZ)
+            terms.push("meta iifname \"_or_never_\"".into());
         }
     }
     if let Some(out_list) = rule.params.get("out-interface-list") {
@@ -335,7 +335,7 @@ fn compile_rule_expr(
             let quoted: Vec<String> = ifaces.iter().map(|i| format!("\"{i}\"")).collect();
             terms.push(format!("oifname {op}{{ {} }}", quoted.join(", ")));
         } else if !neg {
-            terms.push("meta oifname \"__openros_never__\"".into());
+            terms.push("meta oifname \"_or_never_\"".into());
         }
     }
 
@@ -666,6 +666,7 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         out.push_str(&format!("  set {set_id} {{\n"));
         out.push_str("    type ipv4_addr\n");
         out.push_str("    flags interval\n");
+        out.push_str("    auto-merge\n");
         if !elems.is_empty() {
             out.push_str(&format!("    elements = {{ {} }}\n", elems.join(", ")));
         }
@@ -851,7 +852,9 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             }
         }
         for (sid, elems) in &sets6 {
-            out.push_str(&format!("  set {sid} {{\n    type ipv6_addr\n    flags interval\n"));
+            out.push_str(&format!(
+                "  set {sid} {{\n    type ipv6_addr\n    flags interval\n    auto-merge\n"
+            ));
             if !elems.is_empty() {
                 out.push_str(&format!("    elements = {{ {} }}\n", elems.join(", ")));
             }
@@ -1152,12 +1155,12 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         }
 
         out.push_str("table ip openros_hotspot {\n");
-        out.push_str("  set hs_authorized {\n    type ipv4_addr\n    flags interval\n");
+        out.push_str("  set hs_authorized {\n    type ipv4_addr\n    flags interval\n    auto-merge\n");
         if !auth_ips.is_empty() {
             out.push_str(&format!("    elements = {{ {} }}\n", auth_ips.join(", ")));
         }
         out.push_str("  }\n");
-        out.push_str("  set hs_blocked {\n    type ipv4_addr\n    flags interval\n");
+        out.push_str("  set hs_blocked {\n    type ipv4_addr\n    flags interval\n    auto-merge\n");
         if !blocked_ips.is_empty() {
             out.push_str(&format!("    elements = {{ {} }}\n", blocked_ips.join(", ")));
         }

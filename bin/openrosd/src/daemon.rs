@@ -1898,12 +1898,26 @@ pub fn run_unified_daemon(
                 loop {
                     let sleep_secs = if synced_once { 60 } else { 3 };
                     tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
-                    let cfg = {
+                    let (cfg, extra_servers) = {
                         let g = eng.lock().expect("engine mutex poisoned");
-                        g.backend()
+                        let c = g
+                            .backend()
                             .list_generic("system/ntp/client")
                             .into_iter()
-                            .next()
+                            .next();
+                        // [C-14] Also read RouterOS 7 `/system/ntp/client/servers` entries
+                        let ex: Vec<String> = g
+                            .backend()
+                            .list_generic("system/ntp/client/servers")
+                            .into_iter()
+                            .filter(|r| r.get("disabled").map(String::as_str) != Some("yes"))
+                            .filter_map(|r| {
+                                r.get("address")
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .collect();
+                        (c, ex)
                     };
                     let Some(row) = cfg else {
                         synced_once = false;
@@ -1913,7 +1927,7 @@ pub fn run_unified_daemon(
                         synced_once = false;
                         continue;
                     }
-                    let servers: Vec<String> = row
+                    let mut servers: Vec<String> = row
                         .get("servers")
                         .map(|s| {
                             s.split([',', ' '])
@@ -1923,6 +1937,11 @@ pub fn run_unified_daemon(
                                 .collect()
                         })
                         .unwrap_or_default();
+                    for srv in extra_servers {
+                        if !servers.iter().any(|s| s == &srv) {
+                            servers.push(srv);
+                        }
+                    }
                     if servers.is_empty() {
                         synced_once = false;
                         continue;

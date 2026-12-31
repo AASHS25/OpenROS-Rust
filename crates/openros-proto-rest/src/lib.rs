@@ -1980,8 +1980,42 @@ pub fn handle_http_request<B: SystemBackend>(
         };
     }
 
+    // [A-08] Support GET single item (`/rest/ip/address/*1`), GET query filters (`?k=v`),
+    // and `.proplist` (both in GET query string and POST `.../print` JSON body).
+    let mut query_filters: Vec<(String, String)> = Vec::new();
+    let mut proplist: Option<std::collections::BTreeSet<String>> = None;
+    if let Some((_, qs)) = req.path.split_once('?') {
+        for pair in qs.split('&').filter(|s| !s.is_empty()) {
+            if let Some((rk, rv)) = pair.split_once('=') {
+                let k = percent_decode(rk);
+                let v = percent_decode(rv);
+                if k == ".proplist" {
+                    proplist = Some(
+                        v.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect(),
+                    );
+                } else if !k.is_empty() {
+                    query_filters.push((k, v));
+                }
+            }
+        }
+    }
+    let mut single_item_id: Option<String> = None;
+
     let (cmd, extra_args) = match req.method.as_str() {
-        "GET" => (format!("/{menu_path} print"), Vec::new()),
+        "GET" => {
+            if let Some((parent, raw_id)) = menu_path.rsplit_once('/')
+                && (raw_id.starts_with('*') || raw_id.starts_with("%2A") || raw_id.starts_with("%2a"))
+            {
+                single_item_id = Some(percent_decode(raw_id));
+                (format!("/{parent} print"), Vec::new())
+            } else {
+                (format!("/{menu_path} print"), Vec::new())
+            }
+        }
         "PUT" => {
             let Ok(attrs) = parse_json_attrs(&req.body) else {
                 return HttpResponse::json(
@@ -2016,23 +2050,67 @@ pub fn handle_http_request<B: SystemBackend>(
             (format!("/{parent} set {item_id}"), attrs)
         }
         "POST" => {
-            let Ok(attrs) = parse_json_attrs(&req.body) else {
-                return HttpResponse::json(
-                    400,
-                    "Bad Request",
-                    &json!({"error": 400, "message": "expected JSON object body"}),
-                );
-            };
+            // Extract `.proplist` from JSON body if present on POST `.../print`
             if menu_path.ends_with("/print")
-                || menu_path.ends_with("/add")
-                || menu_path.ends_with("/set")
-                || menu_path.ends_with("/remove")
-                || menu_path.ends_with("/enable")
-                || menu_path.ends_with("/disable")
+                && let Ok(JsonValue::Object(obj)) = serde_json::from_slice::<JsonValue>(&req.body)
             {
-                (format!("/{menu_path}"), attrs)
+                if let Some(pl_val) = obj.get(".proplist") {
+                    let mut set = std::collections::BTreeSet::new();
+                    match pl_val {
+                        JsonValue::Array(arr) => {
+                            for v in arr {
+                                if let Some(s) = v.as_str() {
+                                    set.insert(s.trim().to_string());
+                                }
+                            }
+                        }
+                        JsonValue::String(s) => {
+                            for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                                set.insert(tok.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !set.is_empty() {
+                        proplist = Some(set);
+                    }
+                }
+                let mut filtered_attrs = Vec::new();
+                for (k, v) in obj {
+                    if k == ".proplist" || k == ".query" {
+                        continue;
+                    }
+                    let vs = match v {
+                        JsonValue::String(s) => s,
+                        JsonValue::Bool(b) => if b { "yes".into() } else { "no".into() },
+                        other => other.to_string(),
+                    };
+                    if vs.contains(' ') {
+                        filtered_attrs.push(format!("{k}=\"{}\"", vs.replace('"', "\\\"")));
+                    } else {
+                        filtered_attrs.push(format!("{k}={vs}"));
+                    }
+                }
+                (format!("/{menu_path}"), filtered_attrs)
             } else {
-                (format!("/{menu_path} set"), attrs)
+                let Ok(attrs) = parse_json_attrs(&req.body) else {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": 400, "message": "expected JSON object body"}),
+                    );
+                };
+                if menu_path.ends_with("/print")
+                    || menu_path.ends_with("/add")
+                    || menu_path.ends_with("/set")
+                    || menu_path.ends_with("/remove")
+                    || menu_path.ends_with("/enable")
+                    || menu_path.ends_with("/disable")
+                {
+                    (format!("/{menu_path}"), attrs)
+                } else {
+                    (format!("/{menu_path} set"), attrs)
+                }
             }
         }
         "DELETE" => {
@@ -2069,10 +2147,44 @@ pub fn handle_http_request<B: SystemBackend>(
 
     match exec_res {
         Ok(out) => {
+            let project_row = |r: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+                if let Some(pl) = &proplist {
+                    r.iter()
+                        .filter(|(k, _)| pl.contains(*k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                } else {
+                    r.clone()
+                }
+            };
+            if let Some(want_id) = single_item_id {
+                if let Some(found) = out
+                    .rows
+                    .iter()
+                    .find(|r| r.get(".id").is_some_and(|id| id == &want_id))
+                {
+                    return HttpResponse::json(200, "OK", &json!(project_row(found)));
+                }
+                return HttpResponse::json(
+                    404,
+                    "Not Found",
+                    &json!({"error": 404, "message": format!("no such item '{want_id}'")}),
+                );
+            }
             let payload = if out.rows.len() == 1 && out.rows[0].contains_key("ret") {
                 json!(out.rows[0])
             } else {
-                json!(out.rows)
+                let rows: Vec<BTreeMap<String, String>> = out
+                    .rows
+                    .iter()
+                    .filter(|r| {
+                        query_filters
+                            .iter()
+                            .all(|(k, v)| r.get(k).is_some_and(|rv| rv == v))
+                    })
+                    .map(project_row)
+                    .collect();
+                json!(rows)
             };
             let status = if req.method == "PUT" { 201 } else { 200 };
             let reason = if req.method == "PUT" { "Created" } else { "OK" };

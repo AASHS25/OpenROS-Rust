@@ -363,10 +363,25 @@ fn process_sentence<B: SystemBackend>(
         return frames;
     }
 
-    // Parse query filters (?key=val, ?=key=val), .proplist, and =key=val attributes
-    let mut queries: Vec<(String, String)> = Vec::new();
+    // [A-09] Parse RouterOS API query stack (?key=val, ?=key=val, ?<key=val, ?>key=val, ?key, ?-key, ?#&, ?#|, ?#!)
+    enum QueryToken {
+        Eq(String, String),
+        Lt(String, String),
+        Gt(String, String),
+        Present(String),
+        NotPresent(String),
+        OpAnd,
+        OpOr,
+        OpNot,
+    }
+    let mut query_tokens: Vec<QueryToken> = Vec::new();
     let mut proplist: Option<BTreeSet<String>> = None;
-    let mut cli_parts = vec![cmd.clone()];
+    let exec_cmd = if let Some(prefix) = cmd.strip_suffix("/getall") {
+        format!("{prefix}/print")
+    } else {
+        cmd.clone()
+    };
+    let mut cli_parts = vec![exec_cmd];
 
     for w in &words[1..] {
         if w.starts_with(".tag=") {
@@ -383,9 +398,34 @@ fn process_sentence<B: SystemBackend>(
             continue;
         }
         if let Some(q) = w.strip_prefix('?') {
-            let q = q.strip_prefix('=').unwrap_or(q);
-            if let Some((k, v)) = q.split_once('=') {
-                queries.push((k.to_string(), v.to_string()));
+            if let Some(ops) = q.strip_prefix('#') {
+                for ch in ops.chars() {
+                    match ch {
+                        '&' => query_tokens.push(QueryToken::OpAnd),
+                        '|' => query_tokens.push(QueryToken::OpOr),
+                        '!' => query_tokens.push(QueryToken::OpNot),
+                        _ => {}
+                    }
+                }
+            } else if let Some(rest) = q.strip_prefix('<') {
+                if let Some((k, v)) = rest.split_once('=') {
+                    query_tokens.push(QueryToken::Lt(k.to_string(), v.to_string()));
+                }
+            } else if let Some(rest) = q.strip_prefix('>') {
+                if let Some((k, v)) = rest.split_once('=') {
+                    query_tokens.push(QueryToken::Gt(k.to_string(), v.to_string()));
+                }
+            } else if let Some(rest) = q.strip_prefix('-') {
+                if !rest.is_empty() {
+                    query_tokens.push(QueryToken::NotPresent(rest.to_string()));
+                }
+            } else {
+                let q = q.strip_prefix('=').unwrap_or(q);
+                if let Some((k, v)) = q.split_once('=') {
+                    query_tokens.push(QueryToken::Eq(k.to_string(), v.to_string()));
+                } else if !q.is_empty() {
+                    query_tokens.push(QueryToken::Present(q.to_string()));
+                }
             }
             continue;
         }
@@ -454,8 +494,48 @@ fn process_sentence<B: SystemBackend>(
                 let ret_attr = format!("=ret={ret}");
                 frames.push(encode_reply("!done", &[&ret_attr], tag.as_deref()));
             } else {
+                let eval_row = |row: &BTreeMap<String, String>| -> bool {
+                    if query_tokens.is_empty() {
+                        return true;
+                    }
+                    let mut stack: Vec<bool> = Vec::new();
+                    for tok in &query_tokens {
+                        match tok {
+                            QueryToken::Eq(k, v) => {
+                                stack.push(row.get(k).is_some_and(|rv| rv == v));
+                            }
+                            QueryToken::Lt(k, v) => {
+                                stack.push(row.get(k).is_some_and(|rv| rv.as_str() < v.as_str()));
+                            }
+                            QueryToken::Gt(k, v) => {
+                                stack.push(row.get(k).is_some_and(|rv| rv.as_str() > v.as_str()));
+                            }
+                            QueryToken::Present(k) => {
+                                stack.push(row.get(k).is_some_and(|rv| !rv.is_empty()));
+                            }
+                            QueryToken::NotPresent(k) => {
+                                stack.push(row.get(k).is_none_or(|rv| rv.is_empty()));
+                            }
+                            QueryToken::OpNot => {
+                                let a = stack.pop().unwrap_or(false);
+                                stack.push(!a);
+                            }
+                            QueryToken::OpAnd => {
+                                let b = stack.pop().unwrap_or(false);
+                                let a = stack.pop().unwrap_or(false);
+                                stack.push(a && b);
+                            }
+                            QueryToken::OpOr => {
+                                let b = stack.pop().unwrap_or(false);
+                                let a = stack.pop().unwrap_or(false);
+                                stack.push(a || b);
+                            }
+                        }
+                    }
+                    stack.into_iter().all(|b| b)
+                };
                 for row in &out.rows {
-                    if !matches_queries(row, &queries) {
+                    if !eval_row(row) {
                         continue;
                     }
                     let attrs: Vec<String> = row
@@ -476,12 +556,6 @@ fn process_sentence<B: SystemBackend>(
         }
     }
     frames
-}
-
-fn matches_queries(row: &BTreeMap<String, String>, queries: &[(String, String)]) -> bool {
-    queries
-        .iter()
-        .all(|(k, expected)| row.get(k).is_some_and(|v| v == expected))
 }
 
 /// Async session handler over any `AsyncRead`/`AsyncWrite` stream (plain TCP or TLS).
