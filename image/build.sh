@@ -982,6 +982,15 @@ for kv in \
     [ -w "/proc/sys/$k" ] && echo "$v" > "/proc/sys/$k" 2>/dev/null || true
 done
 
+# Compressed swap in RAM for low-memory routers (< 256 MB): without it the routing daemons
+# and openrosd keep evicting each other's code pages, which stalls boot.
+MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+if [ -b /dev/zram0 ] && [ "${MEM_KB:-0}" -lt 262144 ]; then
+    echo "$((MEM_KB / 2))K" > /sys/block/zram0/disksize 2>/dev/null \
+        && /bin/busybox mkswap /dev/zram0 >/dev/null 2>&1 \
+        && /bin/busybox swapon /dev/zram0 2>/dev/null || true
+fi
+
 # Start BIRD 3 (BGP, Routing Filters, RPKI, BFD)
 if [ -x /usr/sbin/bird ]; then
     /usr/sbin/bird -c /etc/bird/bird.conf -s /run/bird/bird.ctl -P /run/bird/bird.pid >/dev/null 2>&1 || true
@@ -1050,7 +1059,7 @@ fi
 
 # Wait briefly for unified daemon IPC socket before launching interactive consoles
 i=0
-while [ ! -S /run/openrosd.sock ] && [ "$i" -lt 8 ]; do
+while [ ! -S /run/openrosd.sock ] && [ "$i" -lt 30 ]; do
     sleep 1 2>/dev/null || true
     i=$((i + 1))
     [ -S /run/openrosd.sock ] && break
