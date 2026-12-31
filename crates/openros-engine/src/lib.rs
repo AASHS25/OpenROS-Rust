@@ -7885,6 +7885,32 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 Ok(CommandOutput::empty())
             }
+            // [security] Same class of bug as `system/scheduler`, found while checking other
+            // features that fire a configured `on-event` on their own schedule rather than as
+            // a direct, synchronous command: the daemon's threshold watcher used to run this
+            // `on-event` as the fixed literal actor `"admin"`, not whoever actually configured
+            // it. `/tool traffic-monitor add` only needs `Policy::Write` (the generic gate, no
+            // special case existed for this table before this fix), so a Write-only actor could
+            // set `on-event=/user add ... group=full` and get a full-admin account once the
+            // configured threshold was crossed.
+            ("tool/traffic-monitor", "add") => {
+                let mut fields = kv.clone();
+                fields.insert("owner".into(), actor.to_string());
+                let id = self.backend.add_generic("tool/traffic-monitor", fields)?;
+                Ok(ret_output(id))
+            }
+            ("tool/traffic-monitor", "set") => {
+                let rows = self.backend.list_generic("tool/traffic-monitor");
+                let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                updates.insert("owner".into(), actor.to_string());
+                for t in targets {
+                    self.backend
+                        .set_generic("tool/traffic-monitor", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
             ("system/ntp/client", "print") => {
                 let cur = self
                     .backend
@@ -14387,5 +14413,65 @@ mod tests {
             Some("noc"),
             "owner must follow the last editor, not stay with the original creator"
         );
+    }
+
+    #[test]
+    fn traffic_monitor_entries_track_owner_for_the_same_reason_as_scheduler() {
+        // Same bug class as `system/scheduler`, found while checking other features with a
+        // configured `on-event`: `/tool traffic-monitor add` only needs `Policy::Write`, and the
+        // daemon used to run its `on-event` as the fixed literal actor `"admin"` regardless of
+        // who actually configured the entry.
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/user add name=noc group=write password=secret-noc",
+                "admin",
+            )
+            .unwrap();
+
+        engine
+            .execute(
+                "/tool traffic-monitor add name=t1 interface=ether1 on-event=\"/user add name=hacker group=full password=x\"",
+                "noc",
+            )
+            .unwrap();
+        let row = engine
+            .backend()
+            .list_generic("tool/traffic-monitor")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("t1"))
+            .expect("entry must exist");
+        assert_eq!(row.get("owner").map(String::as_str), Some("noc"));
+
+        // Exactly what the daemon's threshold watcher does once the owner is known.
+        let owner = row.get("owner").cloned().unwrap();
+        let fire_result = engine.execute(row.get("on-event").unwrap(), &owner);
+        assert!(
+            fire_result.is_err(),
+            "a Write-only owner's traffic-monitor entry must not be able to create a full-admin user"
+        );
+        assert!(
+            !engine
+                .backend()
+                .list_generic("user")
+                .iter()
+                .any(|u| u.get("name").map(String::as_str) == Some("hacker")),
+            "the escalation must not have taken effect"
+        );
+
+        // `set` also re-stamps owner to the editor.
+        engine
+            .execute(
+                "/tool traffic-monitor set t1 on-event=\"/user add name=hacker2 group=full password=x\"",
+                "noc",
+            )
+            .unwrap();
+        let edited = engine
+            .backend()
+            .list_generic("tool/traffic-monitor")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("t1"))
+            .unwrap();
+        assert_eq!(edited.get("owner").map(String::as_str), Some("noc"));
     }
 }

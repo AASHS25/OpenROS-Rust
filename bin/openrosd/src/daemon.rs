@@ -2357,8 +2357,19 @@ pub fn run_unified_daemon(
                                     "traffic-monitor '{name}' triggered on {iface} ({bps} bps)"
                                 ),
                             );
-                            // [D-20] Execute configured `on-event` script/command when threshold triggers
+                            // [D-20] Execute configured `on-event` script/command when threshold
+                            // triggers.
+                            // [security] Run as this entry's own `owner` (the actor who created
+                            // or last edited it -- see `("tool/traffic-monitor", "add"/"set")`),
+                            // never the fixed literal `"admin"`: `/tool traffic-monitor add`
+                            // only needs `Policy::Write`, so without this a Write-only actor
+                            // could set `on-event=/user add ... group=full` and get a full-admin
+                            // account once their own configured threshold was crossed. Entries
+                            // that predate this fix have no `owner` yet; treat those as
+                            // admin-owned rather than leaving them unable to run at all.
                             if !on_event.trim().is_empty() {
+                                let owner =
+                                    r.get("owner").cloned().unwrap_or_else(|| "admin".to_string());
                                 let mut vm = openros_script::ScriptVm::default();
                                 let mut ctx = Vec::new();
                                 for stmt in on_event
@@ -2367,7 +2378,7 @@ pub fn run_unified_daemon(
                                     .filter(|s| !s.is_empty())
                                 {
                                     let _ = openros_script::execute_cli_line(
-                                        &mut vm, &mut g, &mut ctx, stmt, "admin",
+                                        &mut vm, &mut g, &mut ctx, stmt, &owner,
                                     );
                                 }
                             }
