@@ -648,11 +648,24 @@ if [ "$1" = "-c" ] && [ -n "$2" ]; then
         /usr/libexec/sftp-server|/usr/lib/openssh/sftp-server|/usr/lib/sftp-server|internal-sftp)
             exec /usr/lib/sftp-server -d /rw/files
             ;;
-        "scp -t "*|"scp -f "*|"scp -r -t "*|"scp -r -f "*|"/usr/bin/scp -t "*|"/usr/bin/scp -f "*)
+        scp\ *|/usr/bin/scp\ *)
+            # [N-16] Allow standard scp flags (-O, -p, -r, -d, -t, -f) and multi-file args
             case "$2" in
                 *[\;\|\&\`\$\<\>\(\)\{\}\"\']* )
                     echo "error: invalid characters in scp command" >&2
                     exit 1
+                    ;;
+            esac
+            # [N-14] Deny SCP uploads (-t) for read-only users
+            case " $2 " in
+                *" -t "*)
+                    CUR_USER="$(id -un 2>/dev/null || echo '')"
+                    if [ -n "$CUR_USER" ] && [ "$CUR_USER" != "admin" ] && [ "$CUR_USER" != "root" ]; then
+                        if /bin/openrosd exec "/user print" 2>/dev/null | grep -E " ${CUR_USER}[[:space:]]+read([[:space:]]|$)" >/dev/null 2>&1; then
+                            echo "error: not enough permissions for upload" >&2
+                            exit 1
+                        fi
+                    fi
                     ;;
             esac
             mkdir -p /rw/files && cd /rw/files

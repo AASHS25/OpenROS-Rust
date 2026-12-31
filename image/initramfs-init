@@ -106,8 +106,8 @@ log_upgrade() {
 }
 
 # Space-efficient atomic file swap on FAT32 boot partition:
-# - Skips writing if SHA256 matches existing file (e.g., identical kernel vmlinuz)
 # - Uses O(1) rename to .bak first so peak free space needed is 2x instead of 3x
+# - [Q-03] When SHA256 matches existing file, still refresh .bak so downgrades keep a matched set
 # - Restores .bak automatically if cp fails (e.g. disk full)
 apply_system_file() {
     src="$1"
@@ -118,6 +118,7 @@ apply_system_file() {
         h_src="$(sha256sum "$src" 2>/dev/null | awk '{print $1}')"
         h_dst="$(sha256sum "$dst" 2>/dev/null | awk '{print $1}')"
         if [ -n "$h_src" ] && [ "$h_src" = "$h_dst" ]; then
+            cp -f "$dst" "${dst}.bak" 2>/dev/null || true
             return 0
         fi
         rm -f "${dst}.new" "${dst}.bak"
@@ -176,6 +177,11 @@ if [ -n "$DATA_DEV" ]; then
                     mv /mnt/iso/boot/vmlinuz.bak /mnt/iso/boot/vmlinuz
                     mv /mnt/iso/boot/vmlinuz.prev /mnt/iso/boot/vmlinuz.bak 2>/dev/null || true
                 fi
+                if [ -f /mnt/iso/boot/initramfs.cpio.xz.bak ]; then
+                    mv /mnt/iso/boot/initramfs.cpio.xz /mnt/iso/boot/initramfs.cpio.xz.prev 2>/dev/null || true
+                    mv /mnt/iso/boot/initramfs.cpio.xz.bak /mnt/iso/boot/initramfs.cpio.xz
+                    mv /mnt/iso/boot/initramfs.cpio.xz.prev /mnt/iso/boot/initramfs.cpio.xz.bak 2>/dev/null || true
+                fi
                 remount_boot_ro
                 log_upgrade "Downgraded base system from backup"
             else
@@ -232,9 +238,17 @@ if [ -n "$DATA_DEV" ]; then
             if ! is_writable_boot_dev; then
                 log_upgrade "ERROR: boot medium $BOOT_DEV is read-only (eject ISO or run /system install)"
             elif remount_boot_rw; then
-                if apply_system_file "$STAGE_DIR/system.sqfs" "$ROOTFILE"; then
-                    [ -f "$STAGE_DIR/initramfs.cpio.xz" ] && apply_system_file "$STAGE_DIR/initramfs.cpio.xz" initramfs.cpio.xz || true
-                    [ -f "$STAGE_DIR/vmlinuz" ] && apply_system_file "$STAGE_DIR/vmlinuz" vmlinuz || true
+                # [Q-02] Verify ALL system files (system.sqfs, initramfs, vmlinuz) succeed;
+                # roll back every swapped file and preserve the package if any write fails.
+                OK_SYS=1
+                apply_system_file "$STAGE_DIR/system.sqfs" "$ROOTFILE" || OK_SYS=0
+                if [ "$OK_SYS" = "1" ] && [ -f "$STAGE_DIR/initramfs.cpio.xz" ]; then
+                    apply_system_file "$STAGE_DIR/initramfs.cpio.xz" initramfs.cpio.xz || OK_SYS=0
+                fi
+                if [ "$OK_SYS" = "1" ] && [ -f "$STAGE_DIR/vmlinuz" ]; then
+                    apply_system_file "$STAGE_DIR/vmlinuz" vmlinuz || OK_SYS=0
+                fi
+                if [ "$OK_SYS" = "1" ]; then
                     if [ -f "$STAGE_DIR/grub.cfg" ]; then
                         mkdir -p /mnt/iso/boot/grub 2>/dev/null || true
                         cp "$STAGE_DIR/grub.cfg" /mnt/iso/boot/grub/grub.cfg 2>/dev/null || true
@@ -247,8 +261,12 @@ if [ -n "$DATA_DEV" ]; then
                     rm -f "$pkg"
                     log_upgrade "Upgraded base system to ${VERSION:-unknown} on ${BOOT_DEV}"
                 else
+                    for f_rb in "$ROOTFILE" initramfs.cpio.xz vmlinuz; do
+                        [ -f "/mnt/iso/boot/${f_rb}.bak" ] && mv -f "/mnt/iso/boot/${f_rb}.bak" "/mnt/iso/boot/${f_rb}" 2>/dev/null || true
+                    done
+                    sync
                     remount_boot_ro
-                    log_upgrade "ERROR: failed writing upgraded system.sqfs to ${BOOT_DEV} (check free space on boot partition)"
+                    log_upgrade "ERROR: failed writing complete upgrade (${PFILE}) to ${BOOT_DEV}; rolled back and preserved package"
                 fi
             else
                 log_upgrade "ERROR: failed to remount ${BOOT_DEV} read-write"

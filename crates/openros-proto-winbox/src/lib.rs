@@ -7878,13 +7878,13 @@ mod tests {
         let ovpn_txt = std::fs::read_to_string(tmp_dir.join("ovpn-server1.ovpn")).unwrap();
         assert!(ovpn_txt.contains("remote vpn.dionipe.id 1194"));
 
-        // 4. PPPoE AC Scan ([27, 15] STD_START) returns no error
+        // 4. [R-05] PPPoE AC Scan ([27, 15] STD_START) explicitly refuses until active PADI scan exists
         let mut scan_req = M2Message::new();
         scan_req.add_u32_array(SYS_TO, vec![27, 15]);
         scan_req.add_u32(SYS_CMD, STD_START);
         scan_req.add_u32(0x01, 1);
         let scan_rep = dispatch_message(&mut session, &scan_req, &engine);
-        assert!(scan_rep[0].get_u32(SYS_ERRNO).is_none());
+        assert_eq!(scan_rep[0].get_u32(SYS_ERRNO), Some(ERR_UNSUPPORTED));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

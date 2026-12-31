@@ -13572,49 +13572,16 @@ verb 3\n"
 pub(crate) fn handle_pppoe_scan<B: SystemBackend>(
     msg: &M2Message,
     cmd: u32,
-    engine: &Arc<Mutex<Engine<B>>>,
+    _engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
     match cmd {
         STD_START | STD_POLL => {
-            let if_id = msg.get_u32(0x01).unwrap_or(1);
-            let (ifaces, servers, identity) = {
-                let g = engine.lock().expect("engine mutex poisoned");
-                (
-                    g.backend().list_interfaces(),
-                    g.backend().list_generic("interface/pppoe-server/server"),
-                    g.identity(),
-                )
-            };
-            let iface = ifaces.get(if_id.saturating_sub(1) as usize);
-            let if_name = iface.map(|i| i.name.as_str()).unwrap_or("ether1");
-            let mac_bytes: Vec<u8> = iface
-                .map(|i| {
-                    i.mac
-                        .split(':')
-                        .filter_map(|p| u8::from_str_radix(p, 16).ok())
-                        .collect()
-                })
-                .filter(|b: &Vec<u8>| b.len() == 6)
-                .unwrap_or_else(|| vec![0, 0, 0, 0, 0, 0]);
-
-            let mut objs = Vec::new();
-            for (idx, srv) in servers.iter().enumerate() {
-                if srv.get("disabled").map(String::as_str) == Some("yes") {
-                    continue;
-                }
-                if srv.get("interface").map(String::as_str) == Some(if_name) {
-                    let mut o = M2Message::new();
-                    o.add_u32(STD_ID, (idx + 1) as u32);
-                    o.add_string(
-                        0x01,
-                        srv.get("service-name").map(String::as_str).unwrap_or(""),
-                    );
-                    o.add_raw(0x02, mac_bytes.clone());
-                    o.add_string(0x03, &identity);
-                    objs.push(o);
-                }
-            }
-            list_reply(msg, objs)
+            // [R-05] Refuse instead of falsely echoing local PPPoE server config as live PADI scan results
+            error_reply(
+                msg,
+                ERR_UNSUPPORTED,
+                "Active L2 PPPoE PADI scanning is not yet implemented",
+            )
         }
         STD_CANCEL => {
             let mut rep = base_reply(msg);
@@ -14323,7 +14290,8 @@ pub(crate) fn handle_speed_test(
                                         inner_bg.lock().expect("speed test mutex poisoned");
                                     st.remaining_s = rem;
                                     st.tcp_up = format!("{mbps:.2} Mbps");
-                                    st.tcp_down = format!("{mbps:.2} Mbps");
+                                    // [R-04] Do not mirror upload throughput into download
+                                    st.tcp_down = "n/a (rx not measured)".into();
                                 }
                             }
                         }
@@ -14360,11 +14328,8 @@ pub(crate) fn handle_speed_test(
                 let mut st = inner_bg.lock().expect("speed test mutex poisoned");
                 st.remaining_s = 0;
                 st.udp_up = format!("{udp_mbps:.2} Mbps");
-                st.udp_down = if connected_tcp {
-                    st.tcp_down.clone()
-                } else {
-                    "n/a (remote btest server required)".into()
-                };
+                // [R-04] Never mirror TCP upload speed into UDP download
+                st.udp_down = "n/a (remote btest server required)".into();
                 st.status = "done".into();
                 st.done = true;
             });
@@ -14442,7 +14407,8 @@ pub(crate) fn handle_btest_server<B: SystemBackend>(
                 .next()
                 .unwrap_or_default();
             let mut rep = base_reply(msg);
-            rep.add_bool(0x01, row.get("enabled").map(String::as_str) != Some("no"));
+            // [R-06] No TCP/UDP:2000 BTest listener is implemented yet; always report disabled
+            rep.add_bool(0x01, false);
             rep.add_bool(
                 0x02,
                 row.get("authenticate").map(String::as_str) != Some("no"),
@@ -14470,7 +14436,15 @@ pub(crate) fn handle_btest_server<B: SystemBackend>(
                 .next()
                 .unwrap_or_default();
             if let Some(v) = msg.get_bool(0x01) {
-                fields.insert("enabled".into(), if v { "yes" } else { "no" }.into());
+                // [R-06] Refuse enabling BTest Server since no port 2000 listener exists
+                if v {
+                    return error_reply(
+                        msg,
+                        ERR_UNSUPPORTED,
+                        "Bandwidth Test server (port 2000) is not yet implemented",
+                    );
+                }
+                fields.insert("enabled".into(), "no".into());
             }
             if let Some(v) = msg.get_bool(0x02) {
                 fields.insert("authenticate".into(), if v { "yes" } else { "no" }.into());
