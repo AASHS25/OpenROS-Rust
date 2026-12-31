@@ -1516,6 +1516,9 @@ async function api(method, path, body){
   if(body !== undefined) opts.body = JSON.stringify(body);
   const r = await fetch(path, opts);
   if(r.status === 401){
+    // [U-01] Clear credentials immediately on 401 so background polling stops and avoids 429 lockout
+    creds = null;
+    try{ sessionStorage.removeItem('openros_webfig_creds'); }catch(_){}
     const err = new Error('Invalid username or password');
     err.status = 401;
     if(document.getElementById('login-screen').classList.contains('hidden')){
@@ -1534,6 +1537,8 @@ async function api(method, path, body){
 }
 
 function showLogin(err=''){
+  creds = null;
+  try{ sessionStorage.removeItem('openros_webfig_creds'); }catch(_){}
   document.getElementById('login-screen').classList.remove('hidden');
   document.getElementById('login-err').textContent = err;
 }

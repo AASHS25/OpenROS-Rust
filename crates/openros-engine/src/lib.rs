@@ -325,10 +325,10 @@ impl<B: SystemBackend> Engine<B> {
             ));
         }
         if self.backend.backend_name() != "mock" {
-            // Fast O(1) tail read of /run/openrosd.log (last 32 KiB, up to 100 lines),
-            // skipping WinBox auth lines already recorded in `self.logs` to prevent duplicates.
+            // [N-11] Avoid shifting earlier daemon log timestamps to file mtime on every new line;
+            // use boot_epoch + parsed HH:MM:SS offset (or boot_epoch) for lines without explicit dates.
             let (dmtime, dlines) = Self::read_log_tail("/run/openrosd.log", 32 * 1024, 100);
-            let daemon_epoch = if dmtime > 0 { dmtime } else { self.boot_epoch };
+            let daemon_fallback = if dmtime > 0 { dmtime } else { self.boot_epoch };
             for (byte_off, msg) in dlines {
                 if msg.starts_with("openros-winbox: WinBox [") {
                     continue;
@@ -336,9 +336,15 @@ impl<B: SystemBackend> Engine<B> {
                 let epoch = if msg.contains("listening on ") {
                     self.boot_epoch
                 } else {
-                    daemon_epoch
+                    parse_syslog_hms_epoch(&msg, self.boot_epoch)
+                        .unwrap_or(self.boot_epoch.min(daemon_fallback))
                 };
-                let topic = if msg.contains("winbox") {
+                // [N-10] Classify ipsec and kernel topics consistently with /log print
+                let topic = if msg.contains("charon") || msg.contains("ipsec") {
+                    "ipsec,info"
+                } else if msg.contains("kernel") || msg.contains("Linux version") {
+                    "system,info"
+                } else if msg.contains("winbox") {
                     "winbox,info"
                 } else if msg.contains("error") || msg.contains("failed") {
                     "system,error"
@@ -352,11 +358,15 @@ impl<B: SystemBackend> Engine<B> {
                     msg,
                 ));
             }
-            // Fast O(1) tail read of /run/openros-syslog.log (VPN/PPPoE/DHCP/system daemons)
+            // Fast O(1) tail read of /run/openros-syslog.log (VPN/PPPoE/DHCP/system/IPsec/kernel daemons)
             let (smtime, slines) = Self::read_log_tail("/run/openros-syslog.log", 32 * 1024, 100);
-            let syslog_epoch = if smtime > 0 { smtime } else { self.boot_epoch };
+            let syslog_base = if self.boot_epoch > 0 {
+                self.boot_epoch
+            } else {
+                smtime
+            };
             for (byte_off, msg) in slines {
-                let line_epoch = parse_syslog_hms_epoch(&msg, syslog_epoch).unwrap_or(syslog_epoch);
+                let line_epoch = parse_syslog_hms_epoch(&msg, syslog_base).unwrap_or(syslog_base);
                 let topic = if msg.contains("pppoe") {
                     "pppoe,info"
                 } else if msg.contains("pppd") || msg.contains("xl2tpd") || msg.contains("pptp") {
@@ -369,6 +379,8 @@ impl<B: SystemBackend> Engine<B> {
                     "ospf,info"
                 } else if msg.contains("charon") || msg.contains("ipsec") {
                     "ipsec,info"
+                } else if msg.contains("kernel") {
+                    "system,info"
                 } else {
                     "system,info"
                 };
@@ -891,8 +903,10 @@ impl<B: SystemBackend> Engine<B> {
                 let is_routing_related =
                     menu_path.starts_with("routing/") || menu_path.starts_with("mpls/");
                 let is_ipsec_related = menu_path.starts_with("ip/ipsec/");
+                // [T-05] Trigger accel-ppp reload on any /radius mutation
                 let is_pppoe_related = menu_path.starts_with("ppp/")
                     || menu_path == "ip/pool"
+                    || menu_path == "radius"
                     || menu_path.starts_with("interface/pppoe-")
                     || menu_path.starts_with("interface/pptp-")
                     || menu_path.starts_with("interface/l2tp-")
@@ -903,6 +917,30 @@ impl<B: SystemBackend> Engine<B> {
 
                 // [L-06] & [K-04] Reject unimplemented VPN client / MACsec interface creation
                 // loudly instead of accepting silent no-op entries.
+                // [S-03] Require a BGP instance or explicit local.as before adding a BGP connection
+                if v == "add" && menu_path == "routing/bgp/connection" {
+                    let (_, kv_bgp) = parse_args(&args);
+                    let has_inline_as = kv_bgp
+                        .get("local.as")
+                        .or_else(|| kv_bgp.get("as"))
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some_and(|n| n > 0);
+                    let has_instance_as = self
+                        .backend
+                        .list_generic("routing/bgp/instance")
+                        .iter()
+                        .chain(self.backend.list_generic("routing/bgp/template").iter())
+                        .any(|r| {
+                            r.get("as")
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .is_some_and(|n| n > 0)
+                        });
+                    if !has_inline_as && !has_instance_as {
+                        return Err(
+                            "refused: configure /routing bgp instance (or template) with a non-zero 'as=' or pass 'local.as=' before adding a BGP connection".into(),
+                        );
+                    }
+                }
                 if v == "add"
                     && matches!(
                         menu_path.as_str(),

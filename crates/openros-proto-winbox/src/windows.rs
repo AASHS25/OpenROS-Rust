@@ -4977,33 +4977,66 @@ pub(crate) fn handle_logging_rules<B: SystemBackend>(
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
+    let action_id_for =
+        |name: &str, actions: &[std::collections::BTreeMap<String, String>]| -> u32 {
+            if name.is_empty() || name == "memory" {
+                return 1;
+            }
+            actions
+                .iter()
+                .find_map(|a| {
+                    (a.get("name").map(String::as_str) == Some(name)).then(|| {
+                        let v = a.get(".id").map(|s| stable_obj_id(s)).unwrap_or(2);
+                        if v == 1 { 2 } else { v }
+                    })
+                })
+                .unwrap_or(1)
+        };
+    let action_name_for =
+        |id: u32, actions: &[std::collections::BTreeMap<String, String>]| -> String {
+            if id <= 1 {
+                return "memory".into();
+            }
+            actions
+                .iter()
+                .find_map(|a| {
+                    let v = a.get(".id").map(|s| stable_obj_id(s)).unwrap_or(2);
+                    let adj = if v == 1 { 2 } else { v };
+                    (adj == id).then(|| a.get("name").cloned().unwrap_or_else(|| "memory".into()))
+                })
+                .unwrap_or_else(|| "memory".into())
+        };
     match cmd {
         STD_LIST => {
-            let rows = {
+            let (rows, actions) = {
                 let g = engine.lock().expect("engine mutex poisoned");
-                g.backend().list_generic("system/logging")
+                (
+                    g.backend().list_generic("system/logging"),
+                    g.backend().list_generic("system/logging/action"),
+                )
             };
             let mut objs = Vec::new();
-            for (idx, (tids, preset)) in [
-                (vec![1u32], true),
-                (vec![3u32], true),
-                (vec![2u32], true),
-                (vec![4u32], true),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let mut o = M2Message::new();
-                o.add_u32(STD_ID, (idx + 1) as u32);
-                o.add_u32_array(0x01, tids);
-                o.add_u32(0x04, 1); // memory
-                o.add_bool(0xFE000D, preset);
-                objs.push(o);
+            // [N-13] Only emit built-in fallback presets when `system/logging` is empty;
+            // otherwise reflect the actual configured rows (including disabled/removed defaults).
+            if rows.is_empty() {
+                for (idx, (tids, preset)) in [
+                    (vec![1u32], true),
+                    (vec![3u32], true),
+                    (vec![2u32], true),
+                    (vec![4u32], true),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut o = M2Message::new();
+                    o.add_u32(STD_ID, (idx + 1) as u32);
+                    o.add_u32_array(0x01, tids);
+                    o.add_u32(0x04, 1); // memory
+                    o.add_bool(0xFE000D, preset);
+                    objs.push(o);
+                }
             }
             for r in &rows {
-                if r.get("default").map(String::as_str) == Some("yes") {
-                    continue;
-                }
                 let mut o = M2Message::new();
                 let rid = r
                     .get(".id")
@@ -5024,7 +5057,13 @@ pub(crate) fn handle_logging_rules<B: SystemBackend>(
                 if let Some(pfx) = r.get("prefix").filter(|s| !s.is_empty()) {
                     o.add_string(0x03, pfx);
                 }
-                o.add_u32(0x04, 1);
+                // [N-12] Map stored action name to matching WinBox logging action ID
+                let act_name = r.get("action").map(String::as_str).unwrap_or("memory");
+                o.add_u32(0x04, action_id_for(act_name, &actions));
+                o.add_bool(
+                    0xFE000D,
+                    r.get("default").map(String::as_str) == Some("yes"),
+                );
                 o.add_bool(
                     STD_DISABLED,
                     r.get("disabled").map(String::as_str) == Some("yes"),
@@ -5053,11 +5092,20 @@ pub(crate) fn handle_logging_rules<B: SystemBackend>(
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "info".into());
-            let mut parts = vec![format!("topics={topics}"), "action=memory".into()];
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            // [N-12] Honor selected logging action ID (0x04) instead of hardcoding `memory`
+            let actions = g.backend().list_generic("system/logging/action");
+            let act_name = msg
+                .get_u32(0x04)
+                .map(|aid| action_name_for(aid, &actions))
+                .unwrap_or_else(|| "memory".into());
+            let mut parts = vec![
+                format!("topics={topics}"),
+                format!("action=\"{}\"", escape_q(&act_name)),
+            ];
             if let Some(pfx) = msg.get_text(0x03).filter(|s| !s.is_empty()) {
                 parts.push(format!("prefix=\"{}\"", pfx.replace('"', "\\\"")));
             }
-            let mut g = engine.lock().expect("engine mutex poisoned");
             match g.execute(
                 &format!("/system logging add {}", parts.join(" ")),
                 &session.username,
@@ -5080,6 +5128,7 @@ pub(crate) fn handle_logging_rules<B: SystemBackend>(
             let ids = msg.get_target_ids();
             let mut g = engine.lock().expect("engine mutex poisoned");
             let rows = g.backend().list_generic("system/logging");
+            let actions = g.backend().list_generic("system/logging/action");
             for &id in &ids {
                 let Some(rid) = rows.iter().find_map(|r| {
                     let s = r.get(".id")?;
@@ -5107,6 +5156,10 @@ pub(crate) fn handle_logging_rules<B: SystemBackend>(
                     if !topics.is_empty() {
                         parts.push(format!("topics={topics}"));
                     }
+                }
+                if let Some(aid) = msg.get_u32(0x04) {
+                    let act_name = action_name_for(aid, &actions);
+                    parts.push(format!("action=\"{}\"", escape_q(&act_name)));
                 }
                 if let Some(pfx) = msg.get_text(0x03) {
                     parts.push(format!("prefix=\"{}\"", escape_q(&pfx)));

@@ -3290,7 +3290,15 @@ fn run_live_cve_kev_scan() -> JsonValue {
         bk.cmp(&ak)
     });
 
-    let status = if kev_count > 0 {
+    // [R-02] Never report CLEAN or overwrite cached findings when CISA KEV or OSV failed
+    let kev_loaded = kev_meta
+        .get("loaded")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let scan_failed = !kev_loaded || !osv_errors.is_empty();
+    let status = if scan_failed {
+        "SCAN_FAILED"
+    } else if kev_count > 0 {
         "ACTION_REQUIRED_KEV"
     } else if !findings.is_empty() {
         "REVIEW_CVE"
@@ -3319,7 +3327,8 @@ fn run_live_cve_kev_scan() -> JsonValue {
         "findings": findings
     });
 
-    if std::path::Path::new("/rw/etc/openros").is_dir()
+    if !scan_failed
+        && std::path::Path::new("/rw/etc/openros").is_dir()
         && let Ok(pretty) = serde_json::to_string_pretty(&report)
     {
         let _ = std::fs::write("/rw/etc/openros/cve-kev-cache.json", pretty);

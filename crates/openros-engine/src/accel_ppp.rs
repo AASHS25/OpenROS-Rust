@@ -166,11 +166,10 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
                 continue;
             }
             if let Some(addr) = r.get("address").filter(|a| !a.is_empty()) {
-                let sec = r
-                    .get("secret")
-                    .cloned()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "openros-radius-secret".into());
+                // [T-08] Never fall back to a public default RADIUS/CoA secret
+                let Some(sec) = r.get("secret").cloned().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
                 let ap = r
                     .get("authentication-port")
                     .and_then(|p| p.parse().ok())
@@ -387,7 +386,10 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
                 "server={addr},{sec},auth-port={ap},acct-port={cp},req-limit=50,fail-timeout=0,max-fail=10,weight=1\n"
             ));
         }
-        if let Some((_, sec, _, _)) = rad_servers.first() {
+        // [T-08] Only open DAE/CoA UDP:3799 when an explicit non-empty secret is configured
+        if let Some((_, sec, _, _)) = rad_servers.first()
+            && !sec.trim().is_empty()
+        {
             conf.push_str(&format!("dae-server=0.0.0.0:3799,{sec}\n"));
         }
         conf.push_str(&format!("acct-interim-interval={interim_secs}\n"));
