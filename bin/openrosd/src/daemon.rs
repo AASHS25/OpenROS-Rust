@@ -2131,9 +2131,21 @@ pub fn run_unified_daemon(
                             .cloned()
                             .unwrap_or_else(|| on_event.clone());
 
-                        // [G-25] Execute full multi-statement source through ScriptVm::eval
+                        // [G-25] Execute full multi-statement source through ScriptVm::eval.
+                        // [security] Run as this entry's own `owner` (the actor who created or
+                        // last edited it -- see `("system/scheduler", "add"/"set")`), never a
+                        // blanket-trusted actor: a scheduler fires unattended, so without this
+                        // an actor with no more than `Policy::Write` could schedule `/user add
+                        // ... group=full` and get a brand new full-admin account once it ran.
+                        // Entries that predate this fix (or were seeded outside the engine, e.g.
+                        // factory defaults) have no `owner` yet; treat those as admin-owned
+                        // rather than widening the blanket bypass to cover them.
+                        let owner = job
+                            .get("owner")
+                            .cloned()
+                            .unwrap_or_else(|| "admin".to_string());
                         let mut g = eng.lock().expect("engine mutex poisoned");
-                        let run_res = vm.eval(&script_source, &mut g, "scheduler");
+                        let run_res = vm.eval(&script_source, &mut g, &owner);
                         let new_count = job
                             .get("run-count")
                             .and_then(|s| s.parse::<u64>().ok())

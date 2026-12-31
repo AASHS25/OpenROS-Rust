@@ -633,9 +633,18 @@ impl<B: SystemBackend> Engine<B> {
 
     /// Check whether `actor` holds `policy` according to `/user` and `/user/group`.
     pub fn actor_has_policy(&self, actor: &str, policy: openros_auth::Policy) -> bool {
+        // [security] `"scheduler"` used to be in this unconditional-bypass list: the daemon's
+        // `/system scheduler` runner passed it as a fixed, always-trusted actor for every job,
+        // regardless of who actually created or last edited that job. An actor with nothing
+        // more than `Policy::Write` -- not an admin -- could schedule `/user add ... group=full`
+        // and get a brand new full-admin account once the job fired. The daemon now passes the
+        // job's own `owner` field (the real actor who created or last edited it) instead, so
+        // this bypass is gone; it is not listed as `unreachable` since nothing stops some other
+        // caller from passing the literal string `"scheduler"` by mistake in the future, and
+        // this comment is what should stop that from quietly reopening the hole.
         if matches!(
             actor,
-            "" | "root" | "system" | "cloud-init" | "scheduler" | "startup" | "boot" | "cli"
+            "" | "root" | "system" | "cloud-init" | "startup" | "boot" | "cli"
         ) {
             return true;
         }
@@ -7851,8 +7860,30 @@ impl<B: SystemBackend> Engine<B> {
                 fields
                     .entry("disabled".into())
                     .or_insert_with(|| "no".into());
+                // [security] The daemon runs `on-event` as this `owner`, not as a blanket-trusted
+                // actor -- always the real actor creating the entry, never whatever a caller
+                // might pass in `owner=` themselves (that would let a low-privilege actor claim
+                // someone else's identity for a script that runs unattended, later, with that
+                // identity's real permissions).
+                fields.insert("owner".into(), actor.to_string());
                 let id = self.backend.add_generic("system/scheduler", fields)?;
                 Ok(ret_output(id))
+            }
+            ("system/scheduler", "set") => {
+                let rows = self.backend.list_generic("system/scheduler");
+                let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                // [security] Re-stamp `owner` to whoever is editing this entry, same reasoning
+                // as `add`: the daemon runs `on-event` as this entry's `owner`, so an entry must
+                // never keep running with an *earlier* owner's permissions once someone else
+                // has changed what it does. Ignore any `owner=` the caller passed themselves.
+                updates.insert("owner".into(), actor.to_string());
+                for t in targets {
+                    self.backend
+                        .set_generic("system/scheduler", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
             }
             ("system/ntp/client", "print") => {
                 let cur = self
@@ -14273,5 +14304,88 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_files);
+    }
+
+    #[test]
+    fn scheduled_jobs_run_as_their_real_owner_not_a_blanket_trusted_actor() {
+        // Reachable with only `Policy::Write` via `/system scheduler add` -- not an admin. The
+        // daemon used to run every scheduled job's `on-event` as the fixed actor `"scheduler"`,
+        // which `actor_has_policy` treated as unconditionally trusted for everything, so this
+        // let a Write-only actor schedule `/user add ... group=full` and get a brand new
+        // full-admin account once the job fired, regardless of their own real permissions.
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/user add name=noc group=write password=secret-noc",
+                "admin",
+            )
+            .unwrap();
+
+        // Confirm the premise directly: "noc" cannot create a full-admin user on their own.
+        assert!(
+            engine
+                .execute("/user add name=hacker group=full password=x", "noc")
+                .is_err()
+        );
+
+        // "noc" (Write only) CAN create a scheduler entry -- that's the generic Write gate, not
+        // a new hole -- but its `owner` must be stamped as "noc", never left unset/blank.
+        engine
+            .execute(
+                "/system scheduler add name=evil interval=1s on-event=\"/user add name=hacker group=full password=x\"",
+                "noc",
+            )
+            .unwrap();
+        let job = engine
+            .backend()
+            .list_generic("system/scheduler")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("evil"))
+            .expect("scheduler entry must exist");
+        assert_eq!(job.get("owner").map(String::as_str), Some("noc"));
+
+        // This is exactly what the daemon's scheduler runner does when the job fires: look up
+        // `owner` and execute `on-event` as that actor, never a blanket-trusted one.
+        let owner = job.get("owner").cloned().unwrap();
+        let fire_result = engine.execute(job.get("on-event").unwrap(), &owner);
+        assert!(
+            fire_result.is_err(),
+            "a Write-only owner's scheduled job must not be able to create a full-admin user"
+        );
+        assert!(
+            !engine
+                .backend()
+                .list_generic("user")
+                .iter()
+                .any(|u| u.get("name").map(String::as_str) == Some("hacker")),
+            "the escalation must not have taken effect"
+        );
+
+        // Editing an existing entry re-stamps `owner` to the editor, so a job already owned by
+        // an admin can't keep running with that admin's permissions after a lower-privilege
+        // actor edits what it does.
+        engine
+            .execute(
+                "/system scheduler add name=legit interval=1s on-event=\"/system identity print\"",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/system scheduler set legit on-event=\"/user add name=hacker2 group=full password=x\"",
+                "noc",
+            )
+            .unwrap();
+        let edited = engine
+            .backend()
+            .list_generic("system/scheduler")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("legit"))
+            .unwrap();
+        assert_eq!(
+            edited.get("owner").map(String::as_str),
+            Some("noc"),
+            "owner must follow the last editor, not stay with the original creator"
+        );
     }
 }
