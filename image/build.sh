@@ -1013,36 +1013,55 @@ for kv in \
     [ -w "/proc/sys/$k" ] && echo "$v" > "/proc/sys/$k" 2>/dev/null || true
 done
 
-# Compressed swap in RAM for low-memory routers (< 256 MB): without it the routing daemons
-# and openrosd keep evicting each other's code pages, which stalls boot.
+# Compressed swap in RAM for low-memory routers (< 512 MB): prevents daemon eviction/stalls
+# on 128-512 MB VMs running openrosd + BIRD 3 + FRR + IPsec + RADIUS.
 MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
-if [ -b /dev/zram0 ] && [ "${MEM_KB:-0}" -lt 262144 ]; then
-    echo "$((MEM_KB / 2))K" > /sys/block/zram0/disksize 2>/dev/null \
+if [ -b /dev/zram0 ] && [ "${MEM_KB:-0}" -lt 524288 ]; then
+    if [ "${MEM_KB:-0}" -lt 262144 ]; then
+        ZRAM_KB="$((MEM_KB / 2))"
+    else
+        ZRAM_KB="$((MEM_KB / 4))"
+    fi
+    if echo "${ZRAM_KB}K" > /sys/block/zram0/disksize 2>/dev/null \
         && /bin/busybox mkswap /dev/zram0 >/dev/null 2>&1 \
-        && /bin/busybox swapon /dev/zram0 2>/dev/null || true
+        && /bin/busybox swapon /dev/zram0 2>/dev/null; then
+        [ -w /proc/sys/vm/swappiness ] && echo 60 > /proc/sys/vm/swappiness 2>/dev/null || true
+    fi
 fi
+
+# Helper: protect critical control-plane and routing daemons from being killed first by OOM
+set_oom_adj() {
+    [ -w /proc/self/oom_score_adj ] && echo "$1" > /proc/self/oom_score_adj 2>/dev/null || true
+}
 
 # Start BIRD 3 (BGP, Routing Filters, RPKI, BFD)
 if [ -x /usr/sbin/bird ]; then
-    /usr/sbin/bird -c /etc/bird/bird.conf -s /run/bird/bird.ctl -P /run/bird/bird.pid >/dev/null 2>&1 || true
+    (
+        set_oom_adj -200
+        exec /usr/sbin/bird -c /etc/bird/bird.conf -s /run/bird/bird.ctl -P /run/bird/bird.pid >/dev/null 2>&1
+    ) || true
 fi
 
 # Start FRR routing daemons (mgmtd, zebra, ospfd, bfdd, ldpd — BGP is owned by BIRD 3)
 if [ -x /usr/lib/frr/zebra ]; then
-    if [ -x /usr/lib/frr/mgmtd ]; then
-        /usr/lib/frr/mgmtd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
-        sleep 1 2>/dev/null || true
-    fi
-    /usr/lib/frr/zebra -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
-    [ -x /usr/lib/frr/ospfd ] && /usr/lib/frr/ospfd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
-    [ -x /usr/lib/frr/bfdd ] && /usr/lib/frr/bfdd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
-    [ -x /usr/lib/frr/ldpd ] && /usr/lib/frr/ldpd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
-    [ -x /usr/bin/vtysh ] && /usr/bin/vtysh -b >/dev/null 2>&1 || true
+    (
+        set_oom_adj -200
+        if [ -x /usr/lib/frr/mgmtd ]; then
+            /usr/lib/frr/mgmtd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+            sleep 1 2>/dev/null || true
+        fi
+        /usr/lib/frr/zebra -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+        [ -x /usr/lib/frr/ospfd ] && /usr/lib/frr/ospfd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+        [ -x /usr/lib/frr/bfdd ] && /usr/lib/frr/bfdd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+        [ -x /usr/lib/frr/ldpd ] && /usr/lib/frr/ldpd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
+        [ -x /usr/bin/vtysh ] && /usr/bin/vtysh -b >/dev/null 2>&1 || true
+    ) || true
 fi
 
 # Start strongSwan charon IPsec IKEv2 daemon if bundled
 if [ -x /usr/lib/ipsec/charon ]; then
     (
+        set_oom_adj -200
         while true; do
             /usr/lib/ipsec/charon >/run/openros-charon.log 2>&1 || true
             sleep 3
@@ -1053,6 +1072,7 @@ fi
 # Start Dropbear SSH server (TCP 22): always disallow root login (-w); disable blank passwords once admin password is set
 if [ -x /sbin/dropbear ]; then
     (
+        set_oom_adj -500
         while true; do
             DB_FLAGS="-F -E -R -w -p 22"
             if [ ! -f /rw/etc/openros/.admin-password-set ]; then
@@ -1082,6 +1102,7 @@ fi
 # - Native DHCPv4 Server (UDP 67)
 (
     export OPENROS_ALLOW_INSECURE_LAN=1
+    set_oom_adj -500
     while true; do
         /bin/openrosd serve --socket /run/openrosd.sock >/run/openrosd.log 2>&1 || true
         sleep 2

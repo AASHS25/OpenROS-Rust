@@ -40,9 +40,9 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 
 ### Instalasi Cloud Image (`.qcow2` + Cloud-Init — Proxmox VE / IDVE / KVM)
 
-OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.7.21-x86_64.qcow2`, Hybrid BIOS + UEFI, dilengkapi **QEMU Guest Agent** dan auto-resize partisi `/rw`):
+OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.8.0-x86_64.qcow2`, Hybrid BIOS + UEFI, dilengkapi **QEMU Guest Agent** dan auto-resize partisi `/rw`):
 
-1. Unduh `openros-rust-0.7.21-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
+1. Unduh `openros-rust-0.8.0-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
 2. Pasang drive **Cloud-Init (`cidata` / `config-2`)** dan atur hostname, user, password, SSH public key, serta konfigurasi IP statis / DHCP (mendukung Cloud-Init v1 maupun Netplan v2). Jika tidak ada konfigurasi IP, DHCP Client otomatis aktif di `ether1`.
 3. Boot VM — akses SSH (menggunakan password maupun SSH key) dan WebFig langsung aktif sesuai parameter Cloud-Init.
 4. **Catatan Login WinBox 4 pada Cloud-Init (`$6$` hash)**:
@@ -231,7 +231,7 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 /system package update install
 
 # Upgrade offline: upload .orospkg via SCP/SFTP ke /files/ (atau WinBox/WebFig Files)
-# scp openros-rust-0.7.21-x86_64.orospkg admin@<IP-ROUTER>:/files/
+# scp openros-rust-0.8.0-x86_64.orospkg admin@<IP-ROUTER>:/files/
 /system package upgrade
 /system reboot
 
@@ -310,7 +310,9 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system
 
 ---
 
-## 11. Security Hardening, RoMON, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.7.21)
+## 11. Security Hardening, Adaptive Memory, RoMON, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.8.0)
+
+- **Adaptive Memory Management & OOM Protection (`v0.8.0`)**: Tier `conntrack` khusus RAM 128 MB (`≤ 192 MiB → 16.384` entri, `hashsize` `[4.096 .. 1.048.576]`), `tmpfs` adaptif berbasis persen `MemTotal` (`/run`, `/tmp`, `/mnt/overlay`, fallback `/rw`), perluasan `zram` swap hingga `< 512 MiB` RAM + `vm.swappiness=60`, proteksi `oom_score_adj` (`openrosd`/`dropbear` `-500`, `BIRD 3`/`FRR`/`charon` `-200`), serta peringatan dini `system,warning` ke `/log` bila `MemAvailable < max(16 MiB, 10% RAM)`.
 
 - **Firewall Boot Resilience (`v0.7.21` — Issue [#9](https://github.com/dionipe/OpenROS-Rust/issues/9))**: Migrasi otomatis parameter historis `place-before` saat memuat `config.json` maupun restore backup (IPv4 & IPv6), penerapan ruleset firewall secara resilient (`render_nftables_resilient` / `apply_nftables_resilient`) sehingga satu aturan invalid tidak mematikan seluruh firewall, serta pencatatan seluruh peringatan dan kegagalan `nft` ke konsol (`stderr`) dan `/log` (`firewall,warning` / `firewall,error`).
 

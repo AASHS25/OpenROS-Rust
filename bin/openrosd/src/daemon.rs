@@ -1350,6 +1350,10 @@ pub fn run_unified_daemon(
     mut engine: Engine<Box<dyn SystemBackend>>,
     socket_path: &Path,
 ) -> Result<(), String> {
+    // Protect the control-plane daemon from being killed first under memory pressure
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::write("/proc/self/oom_score_adj", "-500\n");
+
     // Apply firewall rules, IP/IPv6 sysctl settings, QoS, IPsec, and VPN/PPP services on daemon startup
     {
         let boot_snap = engine.backend().snapshot();
@@ -1474,9 +1478,53 @@ pub fn run_unified_daemon(
                 let mut last_resolv =
                     std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
                 let mut tick = 0u32;
+                let mut last_low_mem_warn_tick: Option<u32> = None;
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     tick = tick.wrapping_add(1);
+                    // Warn early (once per ~5 minutes) when MemAvailable drops below max(16 MiB, 10% RAM)
+                    if tick.is_multiple_of(240)
+                        && let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+                    {
+                        let mut total_kb = 0u64;
+                        let mut avail_kb = 0u64;
+                        for line in meminfo.lines() {
+                            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                                total_kb = rest
+                                    .split_whitespace()
+                                    .next()
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0);
+                            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                                avail_kb = rest
+                                    .split_whitespace()
+                                    .next()
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0);
+                            }
+                        }
+                        if total_kb > 0 {
+                            let threshold_kb = (total_kb / 10).max(16 * 1024);
+                            if avail_kb < threshold_kb {
+                                let should_warn = last_low_mem_warn_tick
+                                    .is_none_or(|prev| tick.wrapping_sub(prev) >= 1200);
+                                if should_warn {
+                                    last_low_mem_warn_tick = Some(tick);
+                                    let msg = format!(
+                                        "low memory: {} MiB available of {} MiB total",
+                                        avail_kb / 1024,
+                                        total_kb / 1024
+                                    );
+                                    eprintln!("warning: {msg}");
+                                    let mut g =
+                                        shared_rec.engine.lock().expect("engine mutex poisoned");
+                                    g.record_log("system,warning", msg);
+                                }
+                            } else {
+                                last_low_mem_warn_tick = None;
+                            }
+                        }
+                    }
                     let cur_rev = {
                         let g = shared_rec.engine.lock().expect("engine mutex poisoned");
                         g.revision()

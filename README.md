@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.7.23-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.8.0-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -20,7 +20,14 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.7.23`)
+## What's New (`v0.6.x`–`v0.8.0`)
+
+- **Adaptive Memory Management & OOM Protection (`v0.8.0`)**:
+  - **128 MB Conntrack Tier & Bucket Scaling**: Added `≤ 192 MiB → 16,384` entries (~5 MiB slab) and clamped `nf_conntrack_buckets` (`max / 4`) to `[4,096 .. 1,048,576]`.
+  - **Adaptive `tmpfs` Sizing (`image/initramfs-init`)**: Dynamically scales `/run` (10%, `16–256M`), `/tmp` (15%, `32–512M`), `/mnt/overlay` (15%, `32–256M`), and fallback `/rw` (15%, `32–256M`) based on host `MemTotal`.
+  - **Extended `zram` & Swappiness**: Activates compressed `zram` swap up to `< 512 MiB` RAM (50% for `< 256 MiB`, 25% for `256–512 MiB`) with `vm.swappiness=60`.
+  - **`oom_score_adj` & Low-Memory Warnings**: Protects `openrosd` and `dropbear` (`-500`), `BIRD 3`, `FRR`, and `charon` (`-200`) from being OOM-killed first, and emits rate-limited `system,warning` logs when `MemAvailable < max(16 MiB, 10% RAM)`.
+  - Also includes Clippy cleanup PR [#14](https://github.com/dionipe/OpenROS-Rust/pull/14) (`tick.is_multiple_of(8)` by @AASHS25).
 
 - **SFP/SFP+/SFP28 DDM Diagnostics (`v0.7.23`, Package-Only — PR [#13](https://github.com/dionipe/OpenROS-Rust/pull/13), by @AASHS25)**: Adds `/interface ethernet monitor` with RouterOS-compatible `sfp-*` fields (identity, vendor, link lengths, DDM temperature/voltage/bias/Tx/Rx power, `sfp-rx-loss`, `sfp-tx-fault`, and `eeprom-checksum`) via pure safe Rust `ethtool` generic-netlink (`ETHTOOL_MSG_MODULE_EEPROM_GET`, SFF-8472 decoder).
 
@@ -142,7 +149,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.7.23)
+├── Cargo.toml                    # Cargo workspace (v0.8.0)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend

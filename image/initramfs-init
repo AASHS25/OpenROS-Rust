@@ -17,8 +17,24 @@ ln -sf /proc/self/fd/0 /dev/stdin
 ln -sf /proc/self/fd/1 /dev/stdout
 ln -sf /proc/self/fd/2 /dev/stderr
 mkdir -p /mnt/iso /mnt/ro /mnt/rw /mnt/overlay /mnt/newroot /mnt/pkgs /run /tmp
-mount -t tmpfs -o mode=0755 tmpfs /run
-mount -t tmpfs -o size=64M tmpfs /tmp
+
+# Adaptive tmpfs sizing based on host MemTotal (safe on 128 MB VMs, spacious on 16+ GB routers)
+MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 524288)"
+MEM_MB=$(( ${MEM_KB:-524288} / 1024 ))
+calc_tmpfs_mb() {
+    pct="$1"; min_mb="$2"; max_mb="$3"
+    val=$(( (MEM_MB * pct) / 100 ))
+    [ "$val" -lt "$min_mb" ] && val="$min_mb"
+    [ "$val" -gt "$max_mb" ] && val="$max_mb"
+    echo "$val"
+}
+RUN_MB="$(calc_tmpfs_mb 10 16 256)"
+TMP_MB="$(calc_tmpfs_mb 15 32 512)"
+OVERLAY_MB="$(calc_tmpfs_mb 15 32 256)"
+RW_TMP_MB="$(calc_tmpfs_mb 15 32 256)"
+
+mount -t tmpfs -o "mode=0755,size=${RUN_MB}M" tmpfs /run
+mount -t tmpfs -o "size=${TMP_MB}M" tmpfs /tmp
 
 ROOTFILE="system.sqfs"
 DEBUG_SHELL=""
@@ -356,7 +372,7 @@ if [ -n "$DATA_DEV" ] && [ -d /mnt/rw/packages ]; then
     done
 fi
 
-mount -t tmpfs -o size=64M tmpfs /mnt/overlay
+mount -t tmpfs -o "size=${OVERLAY_MB}M" tmpfs /mnt/overlay
 mkdir -p /mnt/overlay/upper /mnt/overlay/work
 mount -t overlay overlay -o "lowerdir=${LOWERDIRS}/mnt/ro,upperdir=/mnt/overlay/upper,workdir=/mnt/overlay/work" /mnt/newroot
 
@@ -365,7 +381,7 @@ mkdir -p /mnt/newroot/rw
 if [ -n "$DATA_DEV" ]; then
     mount --move /mnt/rw /mnt/newroot/rw
 else
-    mount -t tmpfs -o size=32M tmpfs /mnt/newroot/rw
+    mount -t tmpfs -o "size=${RW_TMP_MB}M" tmpfs /mnt/newroot/rw
     mkdir -p /mnt/newroot/rw/etc/openros /mnt/newroot/rw/files /mnt/newroot/rw/packages /mnt/newroot/rw/upgrade
 fi
 
