@@ -4162,10 +4162,7 @@ impl<B: SystemBackend> Engine<B> {
                         pw.as_bytes().to_vec(),
                         openros_backup::BackupMode::PortablePassphrase,
                     ),
-                    None => (
-                        b"openros-device-key".to_vec(),
-                        openros_backup::BackupMode::DeviceKey,
-                    ),
+                    None => (device_backup_key()?, openros_backup::BackupMode::DeviceKey),
                 };
                 let _ = std::fs::create_dir_all(&self.files_dir);
                 let path = self.files_dir.join(&file_name);
@@ -4181,11 +4178,10 @@ impl<B: SystemBackend> Engine<B> {
                     .or_else(|| positional.first())
                     .ok_or("missing parameter 'name'")?;
                 let path = self.resolve_file_path(raw_name);
-                let secret = kv
-                    .get("password")
-                    .filter(|p| !p.is_empty())
-                    .map(|p| p.as_bytes().to_vec())
-                    .unwrap_or_else(|| b"openros-device-key".to_vec());
+                let secret = match kv.get("password").filter(|p| !p.is_empty()) {
+                    Some(pw) => pw.as_bytes().to_vec(),
+                    None => device_backup_key()?,
+                };
                 let meta = openros_backup::verify_backup(&path, &secret)?;
                 Ok(CommandOutput::message(format!(
                     "Backup OK: identity={}, mode={:?}, bytes={}\n",
@@ -4198,11 +4194,10 @@ impl<B: SystemBackend> Engine<B> {
                     .or_else(|| positional.first())
                     .ok_or("missing parameter 'name'")?;
                 let path = self.resolve_file_path(raw_name);
-                let secret = kv
-                    .get("password")
-                    .filter(|p| !p.is_empty())
-                    .map(|p| p.as_bytes().to_vec())
-                    .unwrap_or_else(|| b"openros-device-key".to_vec());
+                let secret = match kv.get("password").filter(|p| !p.is_empty()) {
+                    Some(pw) => pw.as_bytes().to_vec(),
+                    None => device_backup_key()?,
+                };
                 let snap = openros_backup::load_backup(&path, &secret)?;
                 self.backend.restore(snap)?;
                 // [H-11] Clear undo/redo history after full backup load so /undo cannot wipe restored state
@@ -13643,6 +13638,52 @@ fn system_software_id() -> String {
     id
 }
 
+/// The encryption key for a `/system backup save`/`load` with no explicit `password=` (RouterOS
+/// calls this "DeviceKey" mode: the backup is meant to only be restorable on the device that made
+/// it, never shared).
+///
+/// This used to be the fixed, public literal `b"openros-device-key"` -- identical on every
+/// install, readable by anyone who reads this (open-source, MIT-licensed) file, which made every
+/// no-password backup trivially decryptable by anyone, not just the device that made it. This
+/// generates 32 real random bytes once per device (`/dev/urandom`, not `system_software_id`'s
+/// machine-id-derived value -- that one is deliberately *displayed* to users via `/system license
+/// print`, so reusing it here would put the "secret" on screen under an unrelated command) and
+/// persists them to `/rw/etc/openros/backup-key` so the same device can always restore its own
+/// earlier DeviceKey backups -- and, within one running process, caches the same key in memory
+/// even when that directory doesn't exist (e.g. tests, or a sandbox with no `/rw`), so a
+/// save-then-load round trip still works there: the key would otherwise be freshly randomized
+/// on every call with nothing to persist it, so calling this a second time to load what the
+/// first call just saved would get back a *different* key.
+fn device_backup_key() -> Result<Vec<u8>, String> {
+    static IN_MEMORY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    const PERSIST_PATH: &str = "/rw/etc/openros/backup-key";
+    if let Some(cached) = IN_MEMORY.get() {
+        return Ok(cached.clone());
+    }
+    if let Ok(saved) = std::fs::read_to_string(PERSIST_PATH) {
+        let bytes: Vec<u8> = (0..saved.trim().len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(saved.trim().get(i..i + 2)?, 16).ok())
+            .collect();
+        if bytes.len() == 32 {
+            return Ok(IN_MEMORY.get_or_init(|| bytes).clone());
+        }
+    }
+    use std::io::Read;
+    let mut key = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut key))
+        .map_err(|e| format!("failed to generate device backup key: {e}"))?;
+    // Persist only if the real appliance config directory already exists (matches
+    // `system_software_id`'s own convention) -- never create it here, so this stays harmless
+    // in test/mock environments instead of writing outside the project or erroring.
+    if std::path::Path::new("/rw/etc/openros").is_dir() {
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let _ = std::fs::write(PERSIST_PATH, &hex);
+    }
+    Ok(IN_MEMORY.get_or_init(|| key.to_vec()).clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14271,5 +14312,49 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_files);
+    }
+
+    #[test]
+    fn no_password_backup_is_not_decryptable_with_the_old_public_default_key() {
+        // Reachable by anyone able to run `/system backup save` -- RouterOS calls this
+        // "DeviceKey" mode specifically so the backup is only restorable on the device that
+        // made it. The old implementation used the fixed, public literal
+        // `b"openros-device-key"`, identical on every install and readable by anyone who reads
+        // this (open-source) source file, so an attacker who got hold of any no-password backup
+        // file could decrypt it without ever touching the device it came from.
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/system identity set name=device-key-test", "admin")
+            .unwrap();
+        engine
+            .execute("/system backup save name=snap2", "admin")
+            .unwrap();
+        let path = engine.files_dir().join("snap2.backup");
+
+        let old_public_key = b"openros-device-key";
+        assert!(
+            openros_backup::verify_backup(&path, old_public_key).is_err(),
+            "a no-password backup must not decrypt with the old hardcoded public key"
+        );
+
+        // It must still be a genuine, restorable DeviceKey backup -- just not with that key.
+        let meta = openros_backup::verify_backup(
+            &path,
+            &device_backup_key().expect("backup key available in this test environment"),
+        )
+        .expect("the real device key must still verify it");
+        assert_eq!(meta.mode, openros_backup::BackupMode::DeviceKey);
+
+        engine
+            .execute("/system reset-configuration", "admin")
+            .unwrap();
+        engine
+            .execute("/system backup load name=snap2.backup", "admin")
+            .unwrap();
+        assert_eq!(
+            engine.identity(),
+            "device-key-test",
+            "save then load with no password must still round-trip"
+        );
     }
 }
