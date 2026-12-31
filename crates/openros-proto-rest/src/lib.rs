@@ -825,32 +825,37 @@ fn authorize_rest_request<B: SystemBackend>(
         }
     };
 
-    // Seamless WinBox EC-SRP5 unlock: if this user's stored password came from a one-way
-    // Cloud-Init crypt hash (`$6$...`), upgrade it (and any sibling account such as `admin`
-    // that shares the identical Cloud-Init hash) to the just-verified plaintext password
-    // so WinBox 4 EC-SRP5 login works immediately with the exact same Cloud-Init password.
+    // Seamless WinBox EC-SRP5 unlock WITHOUT downgrading `$6$` / PBKDF2 hashes to plaintext:
+    // if a user's stored password is a one-way hash and `winbox-verifier` is missing, compute
+    // and persist only the irreversible EC-SRP5 verifier (`<salt_hex>:<x_gamma_hex>`).
+    // The stored `password` hash is NEVER overwritten with plaintext.
     if !pass.is_empty() {
         let mut eng = engine.lock().expect("engine mutex poisoned");
         let rows = eng.backend().list_generic("user");
         let matched_hash = rows
             .iter()
             .find(|r| r.get("name").map(String::as_str) == Some(actor.as_str()))
+            .filter(|r| !r.contains_key("winbox-verifier"))
             .and_then(|r| r.get("password"))
-            .filter(|pw| openros_auth::is_crypt_hash(pw))
+            .filter(|pw| openros_auth::is_stored_password_hash(pw))
             .cloned();
-        if let Some(crypt_hash) = matched_hash {
+        if let Some(stored_hash) = matched_hash {
             let mut unlocked_users = Vec::new();
             for r in rows {
                 let is_actor = r.get("name").map(String::as_str) == Some(actor.as_str());
-                let same_hash = r.get("password").map(String::as_str) == Some(crypt_hash.as_str());
+                let same_hash = r.get("password").map(String::as_str) == Some(stored_hash.as_str());
+                let missing_verifier = !r.contains_key("winbox-verifier");
                 if (is_actor || same_hash)
+                    && missing_verifier
                     && let Some(uid) = r.get(".id")
+                    && let Some(uname) = r.get("name")
                 {
                     let mut patch = BTreeMap::new();
-                    patch.insert("password".into(), pass.clone());
-                    if eng.set_generic_entry("user", uid, patch).is_ok()
-                        && let Some(uname) = r.get("name")
-                    {
+                    patch.insert(
+                        "winbox-verifier".into(),
+                        openros_auth::winbox_srp::encode_winbox_verifier(uname, &pass),
+                    );
+                    if eng.set_generic_entry("user", uid, patch).is_ok() {
                         unlocked_users.push(uname.clone());
                     }
                 }
@@ -859,7 +864,7 @@ fn authorize_rest_request<B: SystemBackend>(
                 eng.record_log(
                     "system,info",
                     format!(
-                        "WinBox EC-SRP5 unlocked for {} (upgraded Cloud-Init crypt hash via WebFig/REST login)",
+                        "WinBox EC-SRP5 verifier stored for {} (kept password hash intact)",
                         unlocked_users.join(", ")
                     ),
                 );
@@ -2438,9 +2443,10 @@ fn handle_generic_rest<B: SystemBackend>(
                 )
             };
             if rest_table == "user" {
-                // [A-02] Never expose stored user passwords/hashes via /rest/generic/user
+                // [A-02] Never expose stored user passwords/hashes or WinBox verifiers via REST
                 for r in &mut rows {
                     r.remove("password");
+                    r.remove("winbox-verifier");
                 }
             }
             if rest_table == "ip/dhcp-relay" {
@@ -3893,6 +3899,56 @@ mod tests {
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("www-authenticate")),
             "WebFig XHR 401 must NOT send WWW-Authenticate (causes duplicate browser Basic Auth popup)"
+        );
+    }
+
+    #[test]
+    fn rest_login_keeps_crypt_hash_and_stores_only_winbox_verifier() {
+        let hash = "$6$rounds=4096$testsalt$7T7zDYN/7i9k9DrQ5ozs5WYJ4KP0TH/jHwOYU4Yl5idWOMGsBCuHn/IYroZ0YrbiEpzDQ54Z8oPe/sdM0Hs7x0";
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::default()));
+        {
+            let mut g = engine.lock().unwrap();
+            let mut row = BTreeMap::new();
+            row.insert("name".into(), "bob".into());
+            row.insert("group".into(), "full".into());
+            row.insert("password".into(), hash.into());
+            row.insert("disabled".into(), "no".into());
+            g.add_generic_entry("user", row).unwrap();
+            let groups = g.backend().list_generic("user/group");
+            let users = g.backend().list_generic("user");
+            auth.lock().unwrap().sync_from_tables(&groups, &users);
+        }
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert(
+            "authorization".into(),
+            "Basic Ym9iOmhlbGxv".into(), // base64("bob:hello")
+        );
+        let req = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/system/identity".into(),
+            headers: hdrs,
+            body: Vec::new(),
+        };
+        let resp = handle_http_request(&req, &engine, &auth);
+        assert_eq!(resp.status, 200);
+
+        let users = engine.lock().unwrap().backend().list_generic("user");
+        let bob = users
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("bob"))
+            .unwrap();
+        assert_eq!(
+            bob.get("password").map(String::as_str),
+            Some(hash),
+            "REST login must NOT downgrade $6$ crypt hash to plaintext"
+        );
+        assert!(
+            bob.get("winbox-verifier")
+                .and_then(|v| openros_auth::winbox_srp::decode_winbox_verifier(v))
+                .is_some(),
+            "REST login should store irreversible winbox-verifier"
         );
     }
 }

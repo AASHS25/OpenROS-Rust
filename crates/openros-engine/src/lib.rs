@@ -218,8 +218,12 @@ impl<B: SystemBackend> Engine<B> {
     pub fn add_generic_entry(
         &mut self,
         table: &str,
-        fields: BTreeMap<String, String>,
+        mut fields: BTreeMap<String, String>,
     ) -> Result<String, String> {
+        if table == "user" {
+            let uname = fields.get("name").cloned().unwrap_or_default();
+            protect_user_credentials(&uname, &mut fields);
+        }
         let id = self.backend.add_generic(table, fields)?;
         self.bump_revision();
         self.persist_if_enabled()?;
@@ -230,12 +234,54 @@ impl<B: SystemBackend> Engine<B> {
         &mut self,
         table: &str,
         id: &str,
-        fields: BTreeMap<String, String>,
+        mut fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
+        if table == "user" && fields.contains_key("password") {
+            let uname = fields.get("name").cloned().unwrap_or_else(|| {
+                self.backend
+                    .list_generic("user")
+                    .into_iter()
+                    .find(|r| r.get(".id").map(String::as_str) == Some(id))
+                    .and_then(|r| r.get("name").cloned())
+                    .unwrap_or_default()
+            });
+            protect_user_credentials(&uname, &mut fields);
+        }
         self.backend.set_generic(table, id, fields)?;
         self.bump_revision();
         self.persist_if_enabled()?;
         Ok(())
+    }
+
+    /// Migrate any legacy plaintext passwords in the `user` table to salted PBKDF2 hashes
+    /// plus irreversible WinBox EC-SRP5 verifiers (`winbox-verifier`). Returns the number
+    /// of user rows migrated.
+    pub fn migrate_plaintext_user_passwords(&mut self) -> usize {
+        let rows = self.backend.list_generic("user");
+        let mut migrated = 0usize;
+        for r in rows {
+            let Some(id) = r.get(".id") else {
+                continue;
+            };
+            let Some(pw) = r.get("password") else {
+                continue;
+            };
+            if pw.is_empty() || openros_auth::is_stored_password_hash(pw) {
+                continue;
+            }
+            let uname = r.get("name").map(String::as_str).unwrap_or("");
+            let mut patch = BTreeMap::new();
+            patch.insert("password".into(), pw.clone());
+            protect_user_credentials(uname, &mut patch);
+            if self.backend.set_generic("user", id, patch).is_ok() {
+                migrated += 1;
+            }
+        }
+        if migrated > 0 {
+            self.bump_revision();
+            let _ = self.persist_if_enabled();
+        }
+        migrated
     }
 
     pub fn remove_generic_entry(&mut self, table: &str, id: &str) -> Result<(), String> {
@@ -7116,6 +7162,7 @@ impl<B: SystemBackend> Engine<B> {
                     ));
                     let mut sanitized = r.clone();
                     sanitized.remove("password");
+                    sanitized.remove("winbox-verifier");
                     rows.push(sanitized);
                 }
                 Ok(CommandOutput {
@@ -7146,12 +7193,13 @@ impl<B: SystemBackend> Engine<B> {
                     return Err(format!("user '{name}' already exists"));
                 }
                 let mut fields = BTreeMap::new();
-                fields.insert("name".into(), name);
+                fields.insert("name".into(), name.clone());
                 fields.insert("group".into(), group);
                 fields.insert(
                     "password".into(),
                     kv.get("password").cloned().unwrap_or_default(),
                 );
+                protect_user_credentials(&name, &mut fields);
                 fields.insert(
                     "disabled".into(),
                     if kv
@@ -7192,7 +7240,20 @@ impl<B: SystemBackend> Engine<B> {
                     updates.insert("disabled".into(), if b { "yes" } else { "no" }.into());
                 }
                 for t in targets {
-                    self.backend.set_generic("user", &t, updates.clone())?;
+                    let mut row_updates = updates.clone();
+                    if row_updates.contains_key("password") {
+                        let uname = row_updates.get("name").cloned().unwrap_or_else(|| {
+                            rows.iter()
+                                .find(|r| {
+                                    r.get(".id").map(String::as_str) == Some(t.as_str())
+                                        || r.get("name").map(String::as_str) == Some(t.as_str())
+                                })
+                                .and_then(|r| r.get("name").cloned())
+                                .unwrap_or_default()
+                        });
+                        protect_user_credentials(&uname, &mut row_updates);
+                    }
+                    self.backend.set_generic("user", &t, row_updates)?;
                 }
                 Ok(CommandOutput::empty())
             }
@@ -9607,7 +9668,8 @@ impl<B: SystemBackend> Engine<B> {
                         .filter(|(k, v)| {
                             !k.starts_with('.')
                                 && !v.is_empty()
-                                && !(tbl == "user" && k.as_str() == "password")
+                                && !(tbl == "user"
+                                    && matches!(k.as_str(), "password" | "winbox-verifier"))
                         })
                         .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                         .collect();
@@ -10080,7 +10142,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "dying-gasp",
             "add-dns-entries",
         ],
-        "user" => &["password"],
+        "user" => &["password", "winbox-verifier"],
         "queue/simple" => &[
             "name",
             "target",
@@ -13500,7 +13562,17 @@ pub fn service_allows_peer(
     cidrs.iter().any(|c| peer_ip_matches_cidr(peer, c))
 }
 
-pub fn system_software_id() -> String {
+pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
+    if let Some(raw_pw) = fields.get("password").cloned() {
+        let (stored_hash, verifier_opt) = openros_auth::prepare_user_credentials(username, &raw_pw);
+        fields.insert("password".into(), stored_hash);
+        if let Some(verifier) = verifier_opt {
+            fields.insert("winbox-verifier".into(), verifier);
+        }
+    }
+}
+
+fn system_software_id() -> String {
     const PERSIST_PATH: &str = "/rw/etc/openros/software-id";
     if let Ok(saved) = std::fs::read_to_string(PERSIST_PATH) {
         let trimmed = saved.trim();
@@ -14089,5 +14161,63 @@ mod tests {
         );
         let exp = engine.execute("/system license export", "admin").unwrap();
         assert!(exp.text.contains("MIT License"));
+    }
+
+    #[test]
+    fn user_add_and_set_hash_password_and_store_winbox_verifier_without_plaintext() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/user add name=alice group=full password=AliceSecret!23",
+                "admin",
+            )
+            .unwrap();
+        let rows = engine.backend().list_generic("user");
+        let alice = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("alice"))
+            .unwrap();
+        let stored_pw = alice.get("password").unwrap();
+        assert!(
+            stored_pw.starts_with("pbkdf2_sha256$"),
+            "expected PBKDF2 hash, got: {stored_pw}"
+        );
+        assert!(!stored_pw.contains("AliceSecret!23"));
+        assert!(openros_auth::verify_password("AliceSecret!23", stored_pw));
+        assert!(
+            alice
+                .get("winbox-verifier")
+                .and_then(|v| openros_auth::winbox_srp::decode_winbox_verifier(v))
+                .is_some()
+        );
+
+        // /user print and /export must omit both password and winbox-verifier
+        let printed = engine.execute("/user print", "admin").unwrap();
+        assert!(!printed.text.contains("pbkdf2_sha256"));
+        assert!(!printed.rows[0].contains_key("password"));
+        assert!(!printed.rows[0].contains_key("winbox-verifier"));
+        let exported = engine.execute("/export", "admin").unwrap();
+        assert!(!exported.text.contains("winbox-verifier"));
+        assert!(!exported.text.contains("AliceSecret!23"));
+
+        // Migrating a legacy plaintext row replaces plaintext with PBKDF2 + verifier
+        let mut legacy = BTreeMap::new();
+        legacy.insert("name".into(), "legacy".into());
+        legacy.insert("group".into(), "read".into());
+        legacy.insert("password".into(), "OldPlain99".into());
+        engine.backend_mut().add_generic("user", legacy).unwrap();
+        assert_eq!(engine.migrate_plaintext_user_passwords(), 1);
+        let legacy_after = engine
+            .backend()
+            .list_generic("user")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("legacy"))
+            .unwrap();
+        assert!(legacy_after["password"].starts_with("pbkdf2_sha256$"));
+        assert!(openros_auth::verify_password(
+            "OldPlain99",
+            &legacy_after["password"]
+        ));
+        assert!(legacy_after.contains_key("winbox-verifier"));
     }
 }

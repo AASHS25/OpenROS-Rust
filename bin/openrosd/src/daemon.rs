@@ -1354,6 +1354,15 @@ pub fn run_unified_daemon(
     #[cfg(target_os = "linux")]
     let _ = std::fs::write("/proc/self/oom_score_adj", "-500\n");
 
+    // Migrate any legacy plaintext passwords in `/user` to PBKDF2 + WinBox EC-SRP5 verifiers
+    let migrated_users = engine.migrate_plaintext_user_passwords();
+    if migrated_users > 0 {
+        engine.record_log(
+            "system,info",
+            format!("migrated {migrated_users} legacy plaintext user password(s) to PBKDF2 + EC-SRP5 verifier"),
+        );
+    }
+
     // Apply firewall rules, IP/IPv6 sysctl settings, QoS, IPsec, and VPN/PPP services on daemon startup
     {
         let boot_snap = engine.backend().snapshot();

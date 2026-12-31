@@ -533,6 +533,7 @@ name = "openros-auth"
 version = "0.8.2"
 dependencies = [
  "hmac",
+ "num-bigint",
  "pbkdf2",
  "serde",
  "sha2",
