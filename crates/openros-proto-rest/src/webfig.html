@@ -268,6 +268,8 @@ a{color:var(--accent);text-decoration:none}
     <button class="btn primary" style="width:100%;justify-content:center;padding:8px" type="submit">Login</button>
   </form>
 </div>
+<!-- Resuming a saved session: keep the login form hidden while boot() verifies it -->
+<script>try{ if(sessionStorage.getItem('openros_webfig_creds')) document.getElementById('login-screen').classList.add('hidden'); }catch(_){}</script>
 
 <!-- Main App Shell -->
 <div id="app">
