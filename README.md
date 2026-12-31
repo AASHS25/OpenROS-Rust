@@ -323,6 +323,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
   </tr>
 </table>
 
+## Contributors
+
+Thank you to everyone who has contributed to **OpenROS-Rust**!
+
+- **[@AgungBahtiarr](https://github.com/AgungBahtiarr)** (Agung Bahtiar) — Low-memory 128 MB boot fix (initramfs LZMA2 dict & zram swap, [#5](https://github.com/dionipe/OpenROS-Rust/issues/5), [#6](https://github.com/dionipe/OpenROS-Rust/pull/6))
+
+[![Contributors](https://contrib.rocks/image?repo=dionipe/OpenROS-Rust)](https://github.com/dionipe/OpenROS-Rust/graphs/contributors)
+
 
 See [image/build.sh](image/build.sh), [image/build-all-extra-pkgs.sh](image/build-all-extra-pkgs.sh), and [image/kernel.config](image/kernel.config) for build options.
 
