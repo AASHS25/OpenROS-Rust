@@ -257,6 +257,13 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
     {
         conf.push_str(&format!("service-name={svc}\n"));
     }
+    // [F-40] Render `accept-blank-service=1` when `accept-empty-service=yes`
+    if first_srv
+        .and_then(|s| s.get("accept-empty-service"))
+        .is_some_and(|v| matches!(v.as_str(), "yes" | "true"))
+    {
+        conf.push_str("accept-blank-service=1\n");
+    }
     conf.push_str("called-sid=mac\n");
     conf.push_str("pado-delay=0\n");
     let mut seen_ifaces = std::collections::BTreeSet::new();

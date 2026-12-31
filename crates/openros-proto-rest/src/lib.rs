@@ -342,6 +342,60 @@ fn handle_captive_portal_http<B: SystemBackend>(
                     g.files_dir() == std::path::Path::new("/rw/files"),
                 )
             };
+            // [F-32] Enforce Hotspot profile `login-by` (e.g. reject plain HTTP login when only `https` is enabled)
+            let is_https = req
+                .headers
+                .get("x-openros-service")
+                .map(String::as_str)
+                == Some("www-ssl");
+            let login_by_err: Option<String> = if username != "__trial__" {
+                let empty_v = Vec::new();
+                let servers = snap
+                    .generic_tables
+                    .get(openros_engine::hotspot::HS_SERVERS)
+                    .unwrap_or(&empty_v);
+                let profiles = snap
+                    .generic_tables
+                    .get(openros_engine::hotspot::HS_PROFILES)
+                    .unwrap_or(&empty_v);
+                let prof_name = servers
+                    .iter()
+                    .find(|s| s.get("disabled").map(String::as_str) != Some("yes"))
+                    .and_then(|s| s.get("profile"))
+                    .map(String::as_str)
+                    .unwrap_or("default");
+                profiles
+                    .iter()
+                    .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+                    .and_then(|p| p.get("login-by"))
+                    .map(|s| s.to_ascii_lowercase())
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|lb| {
+                        let methods: Vec<&str> = lb.split(',').map(str::trim).collect();
+                        if is_https {
+                            if methods.iter().any(|m| matches!(*m, "https" | "http-pap" | "http-chap")) {
+                                None
+                            } else {
+                                Some("HTTPS password login is not enabled on this Hotspot profile".into())
+                            }
+                        } else if methods.iter().any(|m| matches!(*m, "http-pap" | "http-chap")) {
+                            None
+                        } else {
+                            Some("Plain HTTP login is disabled by Hotspot profile (use HTTPS)".into())
+                        }
+                    })
+            } else {
+                None
+            };
+            if let Some(err) = login_by_err {
+                let html = openros_engine::hotspot::render_login_html(
+                    &title,
+                    &err,
+                    trial_enabled,
+                    &dst,
+                );
+                return Some(HttpResponse::html(&html));
+            }
             match openros_engine::hotspot::authenticate_guest(
                 &snap.generic_tables,
                 &username,

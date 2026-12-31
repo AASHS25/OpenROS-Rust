@@ -262,12 +262,13 @@ pub fn authenticate_guest(
             .and_then(|s| s.get("auth-port"))
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(1812);
+        // [F-21] Only use a registered router's secret if it is explicitly for 127.0.0.1;
+        // otherwise fall back to the built-in localhost FreeRADIUS client secret.
         let secret = tables
             .get(crate::user_manager::UM_ROUTERS)
             .and_then(|v| {
                 v.iter()
                     .find(|r| r.get("address").map(String::as_str) == Some("127.0.0.1"))
-                    .or_else(|| v.first())
             })
             .and_then(|r| r.get("shared-secret"))
             .map(String::as_str)

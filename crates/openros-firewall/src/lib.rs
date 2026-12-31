@@ -1082,6 +1082,23 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
     if !active_hs_ifaces.is_empty() {
         let mut auth_ips: Vec<String> = Vec::new();
         let mut blocked_ips: Vec<String> = Vec::new();
+        let mut auth_macs: Vec<String> = Vec::new();
+        let mut blocked_macs: Vec<String> = Vec::new();
+
+        let valid_mac = |raw: &str| -> Option<String> {
+            let clean = raw.trim().to_ascii_lowercase();
+            let parts: Vec<&str> = clean.split(':').collect();
+            if parts.len() == 6
+                && parts
+                    .iter()
+                    .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+                && clean != "00:00:00:00:00:00"
+            {
+                Some(clean)
+            } else {
+                None
+            }
+        };
 
         if let Some(rows) = state.generic_tables.get("ip/hotspot/active") {
             for r in rows {
@@ -1098,10 +1115,11 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                 if r.get("disabled").map(String::as_str) == Some("yes") {
                     continue;
                 }
+                let bind_type = r.get("type").map(String::as_str).unwrap_or("regular");
                 if let Some(ip) = r.get("address")
                     && let Ok(clean) = validate_ipv4_or_cidr_or_range(ip)
                 {
-                    match r.get("type").map(String::as_str).unwrap_or("regular") {
+                    match bind_type {
                         "bypassed" => {
                             if !auth_ips.contains(&clean) {
                                 auth_ips.push(clean);
@@ -1110,6 +1128,21 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                         "blocked" => {
                             if !blocked_ips.contains(&clean) {
                                 blocked_ips.push(clean);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(mac) = r.get("mac-address").and_then(|m| valid_mac(m)) {
+                    // [F-24] Support MAC-only ip-binding entries (`bypassed` / `blocked`)
+                    match bind_type {
+                        "bypassed" => {
+                            if !auth_macs.contains(&mac) {
+                                auth_macs.push(mac);
+                            }
+                        }
+                        "blocked" => {
+                            if !blocked_macs.contains(&mac) {
+                                blocked_macs.push(mac);
                             }
                         }
                         _ => {}
@@ -1143,6 +1176,16 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             out.push_str(&format!(
                 "    iifname \"{iface}\" ip saddr @hs_blocked return\n"
             ));
+            for mac in &auth_macs {
+                out.push_str(&format!(
+                    "    iifname \"{iface}\" ether saddr {mac} return\n"
+                ));
+            }
+            for mac in &blocked_macs {
+                out.push_str(&format!(
+                    "    iifname \"{iface}\" ether saddr {mac} return\n"
+                ));
+            }
             // Allow walled-garden IP accept destinations without redirecting
             if let Some(wg_rows) = state.generic_tables.get("ip/hotspot/walled-garden/ip") {
                 for r in wg_rows {
@@ -1176,6 +1219,11 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             out.push_str(&format!(
                 "    iifname \"{iface}\" ip saddr @hs_blocked counter drop\n"
             ));
+            for mac in &blocked_macs {
+                out.push_str(&format!(
+                    "    iifname \"{iface}\" ether saddr {mac} counter drop\n"
+                ));
+            }
             out.push_str(&format!(
                 "    iifname \"{iface}\" ct state established,related accept\n"
             ));
@@ -1213,6 +1261,11 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             out.push_str(&format!(
                 "    iifname \"{iface}\" ip saddr @hs_authorized accept\n"
             ));
+            for mac in &auth_macs {
+                out.push_str(&format!(
+                    "    iifname \"{iface}\" ether saddr {mac} accept\n"
+                ));
+            }
             out.push_str(&format!("    iifname \"{iface}\" counter drop\n"));
         }
         out.push_str("  }\n");

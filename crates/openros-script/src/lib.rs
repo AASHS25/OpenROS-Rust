@@ -600,7 +600,7 @@ pub fn import_rsc<B: SystemBackend>(
     Ok(applied)
 }
 
-/// Safe transactional `/import` wrapper supporting `dry_run` via Safe Mode rollback.
+/// Safe transactional `/import` wrapper supporting `dry_run` on an isolated `MockBackend` clone.
 pub fn import_rsc_transactional<B: SystemBackend>(
     engine: &mut Engine<B>,
     source: &str,
@@ -608,14 +608,13 @@ pub fn import_rsc_transactional<B: SystemBackend>(
     dry_run: bool,
 ) -> Result<usize, String> {
     if dry_run {
-        engine.execute("safe-mode take", actor)?;
+        // [H-06] Run dry-run on an isolated MockBackend snapshot so the live kernel is never touched.
+        let mut mock = openros_sys::MockBackend::new();
+        mock.restore(engine.backend().snapshot())?;
+        let mut dry_engine = Engine::new(mock);
+        return import_rsc(&mut dry_engine, source, actor);
     }
-    let result = import_rsc(engine, source, actor);
-    if dry_run {
-        let _ = engine.execute("/", actor);
-        engine.execute("safe-mode rollback", actor)?;
-    }
-    result
+    import_rsc(engine, source, actor)
 }
 
 /// Execute a single interactive CLI line with full RouterOS scripting support:

@@ -854,6 +854,7 @@ impl<B: SystemBackend> Engine<B> {
                     || menu_path.starts_with("interface/sstp-")
                     || menu_path.starts_with("interface/ovpn-");
                 let is_qos_related = menu_path.starts_with("queue/");
+                let is_userman_related = menu_path.starts_with("user-manager");
 
                 // [N-04] Reject short IPsec PSK secrets immediately at add/set instead of
                 // silently substituting a hardcoded fallback key.
@@ -988,6 +989,12 @@ impl<B: SystemBackend> Engine<B> {
                         && let Err(qos_err) = apply_qos_from_snapshot(&self.backend.snapshot())
                     {
                         self.record_log("system,warning", format!("QoS tc apply warning: {qos_err}"));
+                    }
+                    // [F-18] Sync FreeRADIUS users/clients whenever any /user-manager/* table changes
+                    if is_live_backend && is_userman_related {
+                        let _ = user_manager::sync_freeradius_from_tables(
+                            &self.backend.snapshot().generic_tables,
+                        );
                     }
                     if let Some(snap) = before {
                         self.history.record_before(line.trim(), snap);
@@ -9850,8 +9857,10 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         if !user.is_empty() {
             chap.push_str(&format!("\"{user}\" * \"{pass}\" *\n"));
         }
+        // [F-37] Set explicit kernel `ifname {name}` so firewall/NAT/route rules targeting
+        // the configured PPPoE client name (e.g. `pppoe-out1`) match the interface directly.
         let mut peer_cfg = format!(
-            "plugin rp-pppoe.so {iface}\nuser \"{user}\"\nnoauth\npersist\nmaxfail 0\nmtu 1492\nmru 1492\n"
+            "plugin rp-pppoe.so {iface}\nifname {name}\nuser \"{user}\"\nnoauth\npersist\nmaxfail 0\nmtu 1492\nmru 1492\n"
         );
         if def_rt {
             peer_cfg.push_str("defaultroute\n");

@@ -400,9 +400,15 @@ server default {
         pap
     }
     authenticate {
-        Auth-Type PAP { pap }
-        Auth-Type CHAP { chap }
-        Auth-Type MS-CHAP { mschap }
+        Auth-Type PAP {
+            pap
+        }
+        Auth-Type CHAP {
+            chap
+        }
+        Auth-Type MS-CHAP {
+            mschap
+        }
     }
     accounting {
         detail
@@ -506,8 +512,13 @@ EOF
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mkdir -p /rw/etc/haproxy
 [ -f /rw/etc/haproxy/haproxy.cfg ] || cp /etc/haproxy-default/haproxy.cfg /rw/etc/haproxy/haproxy.cfg
-if grep -q '^[[:space:]]*\(frontend\|listen\)[[:space:]]' /rw/etc/haproxy/haproxy.cfg 2>/dev/null; then
+# [F-26] Respect /rw/etc/haproxy/disabled marker written when /tool proxy-lb is disabled
+if [ ! -f /rw/etc/haproxy/disabled ] && grep -q '^[[:space:]]*\(frontend\|listen\)[[:space:]]' /rw/etc/haproxy/haproxy.cfg 2>/dev/null; then
     while true; do
+        if [ -f /rw/etc/haproxy/disabled ] || ! grep -q '^[[:space:]]*\(frontend\|listen\)[[:space:]]' /rw/etc/haproxy/haproxy.cfg 2>/dev/null; then
+            sleep 5
+            continue
+        fi
         /usr/sbin/haproxy -db -f /rw/etc/haproxy/haproxy.cfg >/run/openros-haproxy.log 2>&1 || true
         sleep 5
     done

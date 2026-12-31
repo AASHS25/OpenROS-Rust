@@ -199,13 +199,30 @@ pub fn write_and_reload(cfg_path: &Path, cfg_text: &str, enabled: bool) -> Resul
     let tmp = cfg_path.with_extension("cfg.tmp");
     fs::write(&tmp, cfg_text).map_err(|e| format!("write temp haproxy.cfg: {e}"))?;
 
-    if enabled && haproxy_bin().is_some() {
+    let has_listener = cfg_text.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("frontend ") || t.starts_with("listen ")
+    });
+
+    // [F-27] Only validate with `haproxy -c` when enabled AND at least one listener exists
+    if enabled && has_listener && haproxy_bin().is_some() {
         if let Err(e) = validate_cfg_file(&tmp) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
     }
     fs::rename(&tmp, cfg_path).map_err(|e| format!("install {}: {e}", cfg_path.display()))?;
+
+    // [F-26] Coordinate with package supervisor so disabled proxy-lb is never respawned
+    let disabled_flag = cfg_path
+        .parent()
+        .unwrap_or(Path::new("/rw/etc/haproxy"))
+        .join("disabled");
+    if !enabled || !has_listener {
+        let _ = fs::write(&disabled_flag, "1\n");
+    } else {
+        let _ = fs::remove_file(&disabled_flag);
+    }
 
     let Some(bin) = haproxy_bin() else {
         return Ok(format!(
@@ -220,14 +237,9 @@ pub fn write_and_reload(cfg_path: &Path, cfg_text: &str, enabled: bool) -> Resul
         return Ok("HAProxy stopped (disabled)".into());
     }
 
-    // Only launch if config has at least one frontend or listen block
-    let has_listener = cfg_text.lines().any(|l| {
-        let t = l.trim_start();
-        t.starts_with("frontend ") || t.starts_with("listen ")
-    });
     if !has_listener {
         return Ok(format!(
-            "Saved {} (add a frontend to start HAProxy)",
+            "HAProxy stopped (no active frontends in {})",
             cfg_path.display()
         ));
     }

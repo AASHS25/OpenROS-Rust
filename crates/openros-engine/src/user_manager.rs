@@ -72,12 +72,6 @@ fn parse_u32_field(row: &BTreeMap<String, String>, key: &str, default: u32) -> u
         .unwrap_or(default)
 }
 
-fn parse_u64_field(row: &BTreeMap<String, String>, key: &str, default: u64) -> u64 {
-    row.get(key)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
 fn row_numeric_id(row: &BTreeMap<String, String>, idx: usize) -> u32 {
     if let Some(raw) = row.get(".id")
         && let Some(hex) = raw.strip_prefix('*')
@@ -290,12 +284,21 @@ pub fn render_freeradius_users(
                 }
                 applied_lims.push(key);
 
-                let sess = parse_u32_field(lim, "session-limit", 0);
+                let sess = lim
+                    .get("session-limit")
+                    .map(|s| parse_routeros_duration_secs(s))
+                    .unwrap_or(0);
                 if sess > 0 {
                     reply_attrs.push(format!("Session-Timeout = {sess}"));
                 }
-                let rx = parse_u64_field(lim, "rate-limit-rx", 0);
-                let tx = parse_u64_field(lim, "rate-limit-tx", 0);
+                let rx = lim
+                    .get("rate-limit-rx")
+                    .map(|s| parse_routeros_rate_bps(s))
+                    .unwrap_or(0);
+                let tx = lim
+                    .get("rate-limit-tx")
+                    .map(|s| parse_routeros_rate_bps(s))
+                    .unwrap_or(0);
                 if rx > 0 || tx > 0 {
                     reply_attrs.push(format!("Mikrotik-Rate-Limit = \"{rx}/{tx}\""));
                 }
@@ -320,6 +323,70 @@ pub fn render_freeradius_users(
         out.push('\n');
     }
     out
+}
+
+/// [F-19] Parse RouterOS duration strings (`1h`, `30m`, `1d2h30m`, `45s`, or plain seconds).
+fn parse_routeros_duration_secs(raw: &str) -> u32 {
+    let s = raw.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    if let Ok(n) = s.parse::<u32>() {
+        return n;
+    }
+    let mut total = 0u32;
+    let mut cur = 0u32;
+    let mut had_digit = false;
+    for ch in s.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            cur = cur.saturating_mul(10).saturating_add(d);
+            had_digit = true;
+        } else if had_digit {
+            let mult = match ch {
+                'w' | 'W' => 7 * 86400,
+                'd' | 'D' => 86400,
+                'h' | 'H' => 3600,
+                'm' | 'M' => 60,
+                's' | 'S' => 1,
+                _ => return 0,
+            };
+            total = total.saturating_add(cur.saturating_mul(mult));
+            cur = 0;
+            had_digit = false;
+        } else {
+            return 0;
+        }
+    }
+    if had_digit {
+        total = total.saturating_add(cur);
+    }
+    total
+}
+
+/// [F-19] Parse RouterOS rate strings (`10M`, `512k`, `1G`, or plain bps).
+fn parse_routeros_rate_bps(raw: &str) -> u64 {
+    let s = raw.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return n;
+    }
+    let Some(last) = s.chars().last() else {
+        return 0;
+    };
+    let mult = match last {
+        'k' | 'K' => 1_000u64,
+        'm' | 'M' => 1_000_000u64,
+        'g' | 'G' => 1_000_000_000u64,
+        _ => return 0,
+    };
+    s[..s.len() - 1]
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|n| n.saturating_mul(mult))
+        .unwrap_or(0)
 }
 
 fn is_process_running(name: &str) -> bool {

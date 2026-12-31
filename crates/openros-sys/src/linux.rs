@@ -2827,6 +2827,23 @@ pub mod native {
                 }
             }
 
+            // [H-07] Delete OpenROS VLANs & bridges that existed previously but are absent from the
+            // restored snapshot (so Safe Mode rollback, /undo, and backup load cleanly remove them).
+            let desired_vlan_names: BTreeSet<&str> =
+                snapshot.vlans.iter().map(|v| v.name.as_str()).collect();
+            for old_vlan in self.shadow.list_vlans() {
+                if !desired_vlan_names.contains(old_vlan.name.as_str()) {
+                    Self::run_cmd_best_effort(Self::ip_bin(), &["link", "del", "dev", &old_vlan.name]);
+                }
+            }
+            let desired_bridge_names: BTreeSet<&str> =
+                snapshot.bridges.iter().map(|b| b.name.as_str()).collect();
+            for old_br in self.shadow.list_bridges() {
+                if !desired_bridge_names.contains(old_br.name.as_str()) {
+                    Self::run_cmd_best_effort(Self::ip_bin(), &["link", "del", "dev", &old_br.name]);
+                }
+            }
+
             // Reconcile bridges & VLANs
             for br in &snapshot.bridges {
                 if self.find_ifindex(&br.name).is_err() {
@@ -2860,6 +2877,14 @@ pub mod native {
                     let _ = self.run_nl(async move {
                         handle.link().add().vlan(name, parent_idx, vid).execute().await
                     });
+                }
+                // [H-10] Re-apply configured VLAN MTU after creation/restore
+                if vlan.mtu > 0 {
+                    let mtu_s = vlan.mtu.to_string();
+                    Self::run_cmd_best_effort(
+                        Self::ip_bin(),
+                        &["link", "set", "dev", &vlan.name, "mtu", &mtu_s],
+                    );
                 }
                 let _ = self.set_interface_disabled(&vlan.name, vlan.disabled);
             }
