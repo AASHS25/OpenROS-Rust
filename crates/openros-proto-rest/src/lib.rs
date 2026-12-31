@@ -2514,10 +2514,27 @@ fn handle_generic_rest<B: SystemBackend>(
                     guard.files_dir() == std::path::Path::new("/rw/files"),
                 )
             };
+            // Never echo credential-shaped fields back over REST on ANY table -- this project's
+            // security model treats passwords, pre-shared keys, private keys, API tokens, etc.
+            // as write-only everywhere (matching real RouterOS, which hides `/ppp secret`,
+            // WireGuard `private-key`, and similar on read too). Checked by field name alone
+            // (`openros_engine::is_secret_param_key`, the same denylist `/log` entries are
+            // already redacted against), not per-table, so a new table with a secret-shaped
+            // field is covered automatically instead of needing its own special case.
+            for r in &mut rows {
+                let secret_keys: Vec<String> = r
+                    .keys()
+                    .filter(|k| openros_engine::is_secret_param_key(k))
+                    .cloned()
+                    .collect();
+                for k in secret_keys {
+                    r.remove(&k);
+                }
+            }
             if rest_table == "user" {
-                // [A-02] Never expose stored user passwords/hashes or WinBox verifiers via REST
+                // [A-02] `winbox-verifier` is irreversible but still an auth credential, and
+                // isn't secret-key-shaped by name -- keep hiding it explicitly.
                 for r in &mut rows {
-                    r.remove("password");
                     r.remove("winbox-verifier");
                 }
             }
@@ -4092,6 +4109,74 @@ mod tests {
                 .and_then(|v| openros_auth::winbox_srp::decode_winbox_verifier(v))
                 .is_some(),
             "REST login should store irreversible winbox-verifier"
+        );
+    }
+
+    #[test]
+    fn generic_rest_get_never_echoes_secret_shaped_fields_on_any_table() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("admin", "pw123"));
+        hdrs.insert("x-openros-request".into(), "1".into());
+
+        // A WireGuard interface's `private-key` must never come back over GET, exactly the
+        // scenario reported: create one through the real CLI path (which generates a real
+        // keypair, same as `/interface wireguard add` would), then read it back over REST.
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/interface wireguard add name=wg1", "admin")
+                .unwrap();
+        }
+        let real_priv_key = {
+            let g = engine.lock().unwrap();
+            g.backend()
+                .list_generic("interface/wireguard")
+                .into_iter()
+                .find(|r| r.get("name").map(String::as_str) == Some("wg1"))
+                .and_then(|r| r.get("private-key").cloned())
+                .expect("private-key must have been generated")
+        };
+        assert!(!real_priv_key.is_empty());
+
+        let get = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/generic/interface/wireguard".into(),
+            headers: hdrs.clone(),
+            body: Vec::new(),
+        };
+        let resp = handle_http_request(&get, &engine, &auth);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            !body.contains(&real_priv_key),
+            "private-key leaked over REST GET: {body}"
+        );
+        assert!(
+            body.contains("wg1"),
+            "non-secret fields must still round-trip: {body}"
+        );
+
+        // Same protection on a table that was never special-cased before this fix.
+        let put2 = HttpRequest {
+            method: "PUT".into(),
+            path: "/rest/generic/user-manager/router".into(),
+            headers: hdrs.clone(),
+            body: br#"{"name":"nas1","address":"192.168.88.1","shared-secret":"radsec123"}"#
+                .to_vec(),
+        };
+        assert_eq!(handle_http_request(&put2, &engine, &auth).status, 201);
+        let get2 = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/generic/user-manager/router".into(),
+            headers: hdrs,
+            body: Vec::new(),
+        };
+        let resp2 = handle_http_request(&get2, &engine, &auth);
+        let body2 = String::from_utf8_lossy(&resp2.body);
+        assert!(
+            !body2.contains("radsec123"),
+            "shared-secret leaked over REST GET on a table with no prior special case: {body2}"
         );
     }
 }
