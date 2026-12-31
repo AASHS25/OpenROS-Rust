@@ -274,6 +274,53 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <a href="https://gugik.id">gugik.id</a>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="25%">
+      <a href="https://kasuari.net" target="_blank">
+        <img src="sponsor/kasuari.png" alt="Kasuari Network" height="54" />
+      </a>
+      <br />
+      <strong>Kasuari Network</strong><br />
+      <a href="https://kasuari.net">kasuari.net</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://pulgam.biz.id" target="_blank">
+        <img src="sponsor/pulgam.png" alt="Pulgam" height="60" />
+      </a>
+      <br />
+      <strong>Pulgam</strong><br />
+      <a href="https://pulgam.biz.id">pulgam.biz.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://datavia.id" target="_blank">
+        <img src="sponsor/datavia.png" alt="Datavia" height="60" />
+      </a>
+      <br />
+      <strong>Datavia</strong><br />
+      <a href="https://datavia.id">datavia.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://onebilling.cloud" target="_blank">
+        <img src="sponsor/onebilling.png" alt="OneBilling" height="60" />
+      </a>
+      <br />
+      <strong>OneBilling</strong><br />
+      <a href="https://onebilling.cloud">onebilling.cloud</a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="25%">
+      <a href="https://portal.uwais.net.id" target="_blank">
+        <img src="sponsor/uwais.png" alt="Uwais SuperApps" height="60" />
+      </a>
+      <br />
+      <strong>Uwais SuperApps</strong><br />
+      <a href="https://portal.uwais.net.id">portal.uwais.net.id</a>
+    </td>
+    <td width="25%"></td>
+    <td width="25%"></td>
+    <td width="25%"></td>
+  </tr>
 </table>
 
 
