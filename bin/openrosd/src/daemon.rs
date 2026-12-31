@@ -2634,9 +2634,26 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
         let mut should_sync = false;
         let resp = match req.op.as_str() {
             "auth" => {
+                // Dedicated virtual key so console brute-force lockout never blocks
+                // unrelated REST/API requests coming from 127.0.0.1.
+                let console_key = "local-console";
                 let auth_res = {
-                    let guard = shared.auth.lock().expect("auth mutex poisoned");
-                    guard.authenticate(&req.actor, &req.line, openros_auth::Policy::Read)
+                    let mut guard = shared.auth.lock().expect("auth mutex poisoned");
+                    if let Some(secs) = guard.is_ip_locked(console_key) {
+                        Err(format!("too many failed login attempts (retry in {secs}s)"))
+                    } else {
+                        match guard.authenticate(&req.actor, &req.line, openros_auth::Policy::Read)
+                        {
+                            Ok(canonical) => {
+                                guard.record_login_success(console_key);
+                                Ok(canonical)
+                            }
+                            Err(_) => {
+                                guard.record_login_failure(console_key);
+                                Err("invalid user name or password".to_string())
+                            }
+                        }
+                    }
                 };
                 match auth_res {
                     Ok(canonical) => IpcResponse {
@@ -2649,10 +2666,10 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                         context: Vec::new(),
                         interfaces: Vec::new(),
                     },
-                    Err(_) => IpcResponse {
+                    Err(msg) => IpcResponse {
                         ok: false,
                         text: String::new(),
-                        error: "invalid user name or password".into(),
+                        error: msg,
                         prompt: String::new(),
                         backend: String::new(),
                         safe_mode: false,

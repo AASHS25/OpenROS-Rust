@@ -835,7 +835,8 @@ fn authorize_rest_request<B: SystemBackend>(
                         &json!({"error": 403, "message": "not enough permissions"}),
                     ));
                 }
-                // [V-03] Mutating /user or /user/group requires `policy` (not just `write`)
+                // [V-03] Mutating /user, /user/group, raw daemon configs, or container runtime
+                // requires `policy` (not just `write`).
                 let rest_sub = req
                     .path
                     .split('?')
@@ -846,7 +847,10 @@ fn authorize_rest_request<B: SystemBackend>(
                     && (rest_sub == "user"
                         || rest_sub.starts_with("user/")
                         || rest_sub == "generic/user"
-                        || rest_sub.starts_with("generic/user/"))
+                        || rest_sub.starts_with("generic/user/")
+                        || rest_sub == "routing/bird/custom-config"
+                        || rest_sub == "tool/proxy-lb/raw-config"
+                        || rest_sub == "container/action")
                     && !guard.has_policy(&canonical, Policy::Policy)
                 {
                     return Err(HttpResponse::json(

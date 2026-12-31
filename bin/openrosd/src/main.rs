@@ -827,8 +827,12 @@ fn prompt_console_login(config_path: Option<&str>) -> Option<String> {
 
         match auth_res {
             Ok(canonical) => return Some(canonical),
-            Err(_) => {
-                println!("Login failed, incorrect username or password");
+            Err(msg) => {
+                if msg.contains("too many failed") {
+                    println!("Login locked: {msg}");
+                } else {
+                    println!("Login failed, incorrect username or password");
+                }
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         }
