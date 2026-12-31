@@ -566,7 +566,9 @@ pub const MENUS: &[MenuSpec] = &[
         path: "interface/ethernet",
         singleton: false,
         columns: &["name", "mtu", "mac-address", "disabled"],
-        verbs: &["print", "enable", "disable", "set", "find", "export"],
+        verbs: &[
+            "print", "enable", "disable", "set", "find", "export", "monitor",
+        ],
         description: "Physical Ethernet ports",
     },
     MenuSpec {

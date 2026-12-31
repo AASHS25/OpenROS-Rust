@@ -4358,6 +4358,287 @@ impl<B: SystemBackend> Engine<B> {
                     rows,
                 })
             }
+            ("interface/ethernet", "monitor") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                if targets.is_empty() {
+                    return Err("no such item".into());
+                }
+                // Unlike `enable`/`disable`/`set`, nothing downstream of this
+                // arm fails for a name that does not exist (reading runtime
+                // stats and SFP diagnostics both resolve to "nothing to
+                // show" for any name), so a typo'd interface would otherwise
+                // print a plausible-looking but entirely fabricated block.
+                // RouterOS itself errors on `monitor` for an unknown
+                // interface; do the same.
+                let known: std::collections::BTreeSet<&str> = printed
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.get("name").map(String::as_str))
+                    .collect();
+                for name in &targets {
+                    if !known.contains(name.as_str()) {
+                        return Err(format!("no such item '{name}'"));
+                    }
+                }
+                let mut blocks = Vec::new();
+                let mut rows = Vec::new();
+                for name in &targets {
+                    let (_, _, link_info) = read_iface_runtime_stats(name);
+                    let status = if link_info == "no-link" || link_info == "link-ok" {
+                        link_info.clone()
+                    } else {
+                        "link-ok".to_string()
+                    };
+                    let rate = link_info
+                        .split('-')
+                        .next()
+                        .filter(|s| s.ends_with("Mbps"))
+                        .unwrap_or("");
+                    let full_duplex = link_info.contains("-full");
+
+                    let mut row = BTreeMap::new();
+                    row.insert("name".into(), name.clone());
+                    row.insert("status".into(), status.clone());
+                    row.insert("rate".into(), rate.to_string());
+                    row.insert(
+                        "full-duplex".into(),
+                        if full_duplex { "yes" } else { "no" }.into(),
+                    );
+
+                    let mut lines = vec![
+                        format!("          name: {name}"),
+                        format!("        status: {status}"),
+                    ];
+                    if !rate.is_empty() {
+                        lines.push(format!("          rate: {rate}"));
+                    }
+                    lines.push(format!(
+                        "   full-duplex: {}",
+                        if full_duplex { "yes" } else { "no" }
+                    ));
+
+                    // SFP/SFP+/SFP28 DDM fields: only shown when a module is
+                    // actually present, matching RouterOS's own behaviour of
+                    // never printing `sfp-*` lines for a plain copper port.
+                    // Field names and formatting below are chosen to match
+                    // real RouterOS's own `/interface ethernet monitor`
+                    // output (manual.mikrotik.com/docs/cli-reference/
+                    // interface/ethernet/monitor/), not just an approximation
+                    // of it.
+                    let push = |row: &mut BTreeMap<String, String>,
+                                lines: &mut Vec<String>,
+                                key: &str,
+                                label: &str,
+                                value: String| {
+                        row.insert(key.into(), value.clone());
+                        lines.push(format!("{label}: {value}"));
+                    };
+                    match self.backend.read_sfp_diagnostics(name) {
+                        Ok(Some(d)) => {
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-module-present",
+                                "sfp-module-present",
+                                "yes".into(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-type",
+                                "         sfp-type",
+                                d.sfp_type.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-connector-type",
+                                "sfp-connector-type",
+                                d.connector_type.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-encoding",
+                                "     sfp-encoding",
+                                d.encoding.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-vendor-name",
+                                "    sfp-vendor-name",
+                                d.vendor_name.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-vendor-part-number",
+                                "sfp-vendor-part-number",
+                                d.vendor_part_number.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-vendor-revision",
+                                " sfp-vendor-revision",
+                                d.vendor_revision.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-vendor-serial",
+                                "  sfp-vendor-serial",
+                                d.vendor_serial.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-manufacturing-date",
+                                "sfp-manufacturing-date",
+                                d.manufacturing_date.clone(),
+                            );
+                            if let Some(wl) = d.wavelength_nm {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-wavelength",
+                                    "     sfp-wavelength",
+                                    format!("{wl:.0}nm"),
+                                );
+                            }
+                            if let Some(km) = d.link_length_sm_km {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-sm",
+                                    "  sfp-link-length-sm",
+                                    format!("{km:.1}km"),
+                                );
+                            }
+                            if let Some(m) = d.link_length_om1_m {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-om1",
+                                    " sfp-link-length-om1",
+                                    format!("{m:.0}m"),
+                                );
+                            }
+                            if let Some(m) = d.link_length_om2_m {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-om2",
+                                    " sfp-link-length-om2",
+                                    format!("{m:.0}m"),
+                                );
+                            }
+                            if let Some(m) = d.link_length_om3_m {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-om3",
+                                    " sfp-link-length-om3",
+                                    format!("{m:.0}m"),
+                                );
+                            }
+                            if let Some(m) = d.link_length_copper_active_om4_m {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-copper-active-om4",
+                                    "sfp-link-length-copper-active-om4",
+                                    format!("{m:.0}m"),
+                                );
+                            }
+                            if d.ddm_supported {
+                                if let Some(t) = d.temperature_c {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-temperature",
+                                        "    sfp-temperature",
+                                        format!("{t:.0}C"),
+                                    );
+                                }
+                                if let Some(v) = d.supply_voltage_v {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-supply-voltage",
+                                        "sfp-supply-voltage",
+                                        format!("{v:.2}V"),
+                                    );
+                                }
+                                if let Some(b) = d.tx_bias_ma {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-tx-bias-current",
+                                        "sfp-tx-bias-current",
+                                        format!("{b:.1}mA"),
+                                    );
+                                }
+                                if let Some(p) = d.tx_power_dbm {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-tx-power",
+                                        "       sfp-tx-power",
+                                        format!("{p:.1}dBm"),
+                                    );
+                                }
+                                if let Some(p) = d.rx_power_dbm {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-rx-power",
+                                        "       sfp-rx-power",
+                                        format!("{p:.1}dBm"),
+                                    );
+                                }
+                                if let Some(rl) = d.rx_loss {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-rx-loss",
+                                        "        sfp-rx-loss",
+                                        if rl { "yes" } else { "no" }.into(),
+                                    );
+                                }
+                                if let Some(tf) = d.tx_fault {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-tx-fault",
+                                        "       sfp-tx-fault",
+                                        if tf { "yes" } else { "no" }.into(),
+                                    );
+                                }
+                            }
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "eeprom-checksum",
+                                "   eeprom-checksum",
+                                if d.eeprom_checksum_ok { "good" } else { "bad" }.into(),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            lines.push(format!("WARN: sfp diagnostics unavailable: {e}"));
+                        }
+                    }
+                    blocks.push(lines.join("\n"));
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", blocks.join("\n\n")),
+                    rows,
+                })
+            }
             ("interface" | "interface/ethernet", "enable") => {
                 let printed = self.dispatch(menu, "print", &[], actor)?;
                 let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
@@ -13160,6 +13441,7 @@ pub fn service_allows_peer(
 mod tests {
     use super::*;
     use openros_sys::MockBackend;
+    use openros_sys::ethtool_sfp::SfpDiagnostics;
 
     #[test]
     fn abbreviated_commands_and_safe_mode_rollback() {
@@ -13205,6 +13487,121 @@ mod tests {
         assert!(exported.contains("action=masquerade"));
         assert!(exported.contains("disabled=yes"));
         assert!(exported.contains("comment=\"WAN NAT\""));
+    }
+
+    #[test]
+    fn ethernet_monitor_reports_link_fields_and_skips_sfp_section_without_a_module() {
+        // MockBackend's `read_sfp_diagnostics` default (inherited from the
+        // `SystemBackend` trait) always reports "no module present", same as
+        // a real copper ether port: `monitor` must still succeed and must
+        // not print any `sfp-*` line for it.
+        let mut engine = Engine::new(MockBackend::new());
+        let out = engine
+            .execute("/interface ethernet monitor ether1", "admin")
+            .unwrap();
+        assert_eq!(out.rows.len(), 1);
+        assert_eq!(out.rows[0].get("name").map(String::as_str), Some("ether1"));
+        assert!(out.text.contains("name: ether1"));
+        assert!(
+            !out.text.contains("sfp-"),
+            "a port with no module must not print any sfp-* field: {}",
+            out.text
+        );
+        assert!(!out.rows[0].contains_key("sfp-vendor-name"));
+    }
+
+    #[test]
+    fn ethernet_monitor_reports_full_sfp_block_matching_routeros_field_names() {
+        // Exercises the full "module present" render path end-to-end
+        // (dispatch -> row/text output), not just the standalone decoder --
+        // every `sfp-*` field this arm can emit should show up with the
+        // exact name/spelling real RouterOS uses.
+        let mut engine = Engine::new(MockBackend::new());
+        engine.backend_mut().set_sfp_diagnostics(
+            "ether1",
+            SfpDiagnostics {
+                module_present: true,
+                sfp_type: "SFP/SFP+/SFP28/SFP56".into(),
+                connector_type: "LC".into(),
+                encoding: "8B/10B".into(),
+                ddm_supported: true,
+                vendor_name: "Huawei".into(),
+                vendor_part_number: "MA5671A".into(),
+                vendor_revision: "A".into(),
+                vendor_serial: "ABC123".into(),
+                manufacturing_date: "2025-12-24".into(),
+                wavelength_nm: Some(1310.0),
+                link_length_sm_km: Some(10.0),
+                link_length_om1_m: Some(300.0),
+                link_length_om2_m: None,
+                link_length_om3_m: None,
+                link_length_copper_active_om4_m: None,
+                temperature_c: Some(25.0),
+                supply_voltage_v: Some(3.27),
+                tx_bias_ma: Some(32.0),
+                tx_power_dbm: Some(-2.1),
+                rx_power_dbm: Some(-2.5),
+                rx_loss: Some(false),
+                tx_fault: Some(false),
+                eeprom_checksum_ok: true,
+                raw_a0h: vec![0u8; 96],
+            },
+        );
+
+        let out = engine
+            .execute("/interface ethernet monitor ether1", "admin")
+            .unwrap();
+        let row = &out.rows[0];
+
+        for (key, expected) in [
+            ("sfp-module-present", "yes"),
+            ("sfp-type", "SFP/SFP+/SFP28/SFP56"),
+            ("sfp-connector-type", "LC"),
+            ("sfp-encoding", "8B/10B"),
+            ("sfp-vendor-name", "Huawei"),
+            ("sfp-vendor-part-number", "MA5671A"),
+            ("sfp-vendor-revision", "A"),
+            ("sfp-vendor-serial", "ABC123"),
+            ("sfp-manufacturing-date", "2025-12-24"),
+            ("sfp-wavelength", "1310nm"),
+            ("sfp-link-length-sm", "10.0km"),
+            ("sfp-link-length-om1", "300m"),
+            ("sfp-temperature", "25C"),
+            ("sfp-supply-voltage", "3.27V"),
+            ("sfp-tx-bias-current", "32.0mA"),
+            ("sfp-tx-power", "-2.1dBm"),
+            ("sfp-rx-power", "-2.5dBm"),
+            ("sfp-rx-loss", "no"),
+            ("sfp-tx-fault", "no"),
+            ("eeprom-checksum", "good"),
+        ] {
+            assert_eq!(
+                row.get(key).map(String::as_str),
+                Some(expected),
+                "field {key}: row = {row:?}"
+            );
+            assert!(
+                out.text.contains(&format!("{key}: {expected}")),
+                "text output missing '{key}: {expected}':\n{}",
+                out.text
+            );
+        }
+        // Fields left `None` in the fixture must not appear at all, not as
+        // an empty string -- a script checking `sfp-link-length-om2` for
+        // presence should see it absent on a module that does not report one.
+        assert!(!row.contains_key("sfp-link-length-om2"));
+        assert!(!row.contains_key("sfp-link-length-om3"));
+        assert!(!row.contains_key("sfp-link-length-copper-active-om4"));
+    }
+
+    #[test]
+    fn ethernet_monitor_rejects_unknown_interface() {
+        let mut engine = Engine::new(MockBackend::new());
+        assert!(
+            engine
+                .execute("/interface ethernet monitor does-not-exist", "admin")
+                .is_err()
+        );
     }
 
     #[test]

@@ -1131,6 +1131,18 @@ pub mod native {
             Ok(())
         }
 
+        fn read_sfp_diagnostics(
+            &self,
+            ifname: &str,
+        ) -> Result<Option<crate::ethtool_sfp::SfpDiagnostics>, String> {
+            let resolved = self.resolve_interface_name(ifname)?;
+            let pages = self.run_nl(crate::ethtool_sfp::live::read_sfp_pages(&resolved))?;
+            let Some((a0h, a2h)) = pages else {
+                return Ok(None);
+            };
+            Ok(crate::ethtool_sfp::decode_sff8472(&a0h, a2h.as_deref()))
+        }
+
         fn list_bridges(&self) -> Vec<BridgeRecord> {
             let mut out = self.shadow.list_bridges();
             let known: BTreeSet<String> = out.iter().map(|b| b.name.clone()).collect();
