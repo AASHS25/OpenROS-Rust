@@ -1882,6 +1882,8 @@ function renderLiveIfacesTable(){
 
 function renderTableBody(){
   const tab = activeTabSpec();
+  // The live interfaces tab has no static cols: it would be drawn without any column until the next poll
+  if(tab.kind === 'live_ifaces') return renderLiveIfacesTable();
   renderGenericTable(tab.cols || [], false);
 }
 
@@ -1898,7 +1900,7 @@ function renderGenericTable(cols, isIface){
   const cnt = document.getElementById('items-count');
   if(cnt) cnt.textContent = `${rows.length} items`;
 
-  let thead = `<thead><tr><th class="col-chk"><input type="checkbox" onchange="toggleSelectAll(this.checked)"></th><th class="col-flags"></th>`;
+  let thead = `<thead><tr><th class="col-chk"><input type="checkbox" ${rows.length && rows.every(r => selectedIds.has(r['.id'] || r.name)) ? 'checked' : ''} onchange="toggleSelectAll(this.checked)"></th><th class="col-flags"></th>`;
   for(const c of cols){
     thead += `<th class="${sortCol===c.k?'sorted':''}" onclick="sortBy('${c.k}')">${esc(c.l)}</th>`;
   }
