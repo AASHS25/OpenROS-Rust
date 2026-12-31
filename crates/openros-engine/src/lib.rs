@@ -13638,9 +13638,11 @@ fn system_software_id() -> String {
     id
 }
 
-/// The encryption key for a `/system backup save`/`load` with no explicit `password=` (RouterOS
-/// calls this "DeviceKey" mode: the backup is meant to only be restorable on the device that made
-/// it, never shared).
+/// The encryption key for a `/system backup save`/`load` with no explicit `password=`
+/// (`BackupMode::DeviceKey` in this project -- real RouterOS has no equivalent at all: per its
+/// own documentation, a password-less backup there is simply stored unencrypted. This project's
+/// own "DeviceKey" idea -- encrypt it anyway, bound to the device that made it -- goes further
+/// than real RouterOS, so it needs to actually deliver on that, not just resemble it).
 ///
 /// This used to be the fixed, public literal `b"openros-device-key"` -- identical on every
 /// install, readable by anyone who reads this (open-source, MIT-licensed) file, which made every
@@ -14316,9 +14318,10 @@ mod tests {
 
     #[test]
     fn no_password_backup_is_not_decryptable_with_the_old_public_default_key() {
-        // Reachable by anyone able to run `/system backup save` -- RouterOS calls this
-        // "DeviceKey" mode specifically so the backup is only restorable on the device that
-        // made it. The old implementation used the fixed, public literal
+        // Reachable by anyone able to run `/system backup save` -- this project's own
+        // `BackupMode::DeviceKey` idea is meant to make the backup only restorable on the
+        // device that made it (real RouterOS has no equivalent; a password-less backup there
+        // is just unencrypted). The old implementation used the fixed, public literal
         // `b"openros-device-key"`, identical on every install and readable by anyone who reads
         // this (open-source) source file, so an attacker who got hold of any no-password backup
         // file could decrypt it without ever touching the device it came from.
