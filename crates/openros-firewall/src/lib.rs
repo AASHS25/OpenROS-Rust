@@ -743,6 +743,53 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             let expr = compile_rule_expr(rule, state, &defined_sets)?;
             out.push_str(&format!("    {expr}\n"));
         }
+        // [D-05] Mark Simple Queue upload traffic in mangle_prerouting (before srcnat/masquerade)
+        // so tc `fw` filters on WAN egress can still rate-limit uploads when masquerade is active.
+        if nft_chain == "mangle_prerouting"
+            && let Some(sq_rows) = state.generic_tables.get("queue/simple")
+        {
+            for (idx, q) in sq_rows.iter().enumerate() {
+                if q.get("disabled").map(String::as_str) == Some("yes") {
+                    continue;
+                }
+                let max_lim = q.get("max-limit").map(String::as_str).unwrap_or("");
+                let up_part = max_lim.split('/').next().unwrap_or("").trim();
+                if up_part.is_empty() || up_part == "0" {
+                    continue;
+                }
+                let target = q.get("target").map(String::as_str).unwrap_or("");
+                let cid_up = (0x0100u16 + (idx as u16) * 2 + 1) as u32;
+                let fwmark = 0x7100_0000u32 | cid_up;
+                for raw_t in target.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if raw_t == "0.0.0.0/0" || raw_t == "::/0" {
+                        continue;
+                    }
+                    if let Some((ip_s, pfx_s)) = raw_t.split_once('/') {
+                        if ip_s.parse::<std::net::Ipv4Addr>().is_ok()
+                            && pfx_s.parse::<u8>().is_ok_and(|p| p <= 32)
+                        {
+                            out.push_str(&format!(
+                                "    ip saddr {raw_t} meta mark set 0x{fwmark:08x}\n"
+                            ));
+                        } else if ip_s.parse::<std::net::Ipv6Addr>().is_ok()
+                            && pfx_s.parse::<u8>().is_ok_and(|p| p <= 128)
+                        {
+                            out.push_str(&format!(
+                                "    ip6 saddr {raw_t} meta mark set 0x{fwmark:08x}\n"
+                            ));
+                        }
+                    } else if raw_t.parse::<std::net::Ipv4Addr>().is_ok() {
+                        out.push_str(&format!(
+                            "    ip saddr {raw_t}/32 meta mark set 0x{fwmark:08x}\n"
+                        ));
+                    } else if raw_t.parse::<std::net::Ipv6Addr>().is_ok() {
+                        out.push_str(&format!(
+                            "    ip6 saddr {raw_t}/128 meta mark set 0x{fwmark:08x}\n"
+                        ));
+                    }
+                }
+            }
+        }
         out.push_str("  }\n");
     }
     out.push_str("}\n\n");

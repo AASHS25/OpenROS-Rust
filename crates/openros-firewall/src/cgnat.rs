@@ -263,6 +263,33 @@ pub fn compute_profile_pba(
     (summary, allocs)
 }
 
+/// [D-19] Validate that no two enabled CGNAT PBA profiles allocate overlapping `(public_ip, port_range)`.
+pub fn validate_no_overlap(
+    profiles: &[CgnatPbaProfile],
+    named_pools: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut seen: BTreeMap<String, Vec<(u16, u16, String)>> = BTreeMap::new();
+    for prof in profiles.iter().filter(|p| !p.disabled) {
+        let (sum, allocs) = compute_profile_pba(prof, named_pools);
+        if sum.error.is_some() {
+            continue;
+        }
+        for a in allocs {
+            let slots = seen.entry(a.public_ip.clone()).or_default();
+            for (s, e, other_prof) in slots.iter() {
+                if other_prof != &prof.name && a.port_start <= *e && *s <= a.port_end {
+                    return Err(format!(
+                        "CGNAT PBA overlap: profile '{}' ({}:{}-{}) conflicts with profile '{}' ({}:{}-{})",
+                        prof.name, a.public_ip, a.port_start, a.port_end, other_prof, a.public_ip, s, e
+                    ));
+                }
+            }
+            slots.push((a.port_start, a.port_end, prof.name.clone()));
+        }
+    }
+    Ok(())
+}
+
 /// Instant Reverse Lookup: given `(public_ip, port)`, find the exact subscriber `private_ip` & port block.
 pub fn reverse_lookup(
     profiles: &[CgnatPbaProfile],

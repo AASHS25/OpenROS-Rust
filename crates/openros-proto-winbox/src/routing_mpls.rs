@@ -557,6 +557,31 @@ pub(crate) fn handle_bgp_templates<B: SystemBackend>(
                     if let Some(v) = msg.get_bool(0x2C201F) {
                         p.insert("use-bfd".into(), if v { "yes" } else { "no" }.into());
                     }
+                    // [C-13] Persist all BGP connection fields displayed in LIST
+                    if let Some(v) = msg.get_u32(0x2C2209) {
+                        p.insert("remote-port".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x2C2206) {
+                        p.insert("local-role".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_bool(0x2C201E) {
+                        p.insert("multihop".into(), if v { "yes" } else { "no" }.into());
+                    }
+                    if let Some(v) = msg.get_bool(0x2C2204) {
+                        p.insert("connect".into(), if v { "yes" } else { "no" }.into());
+                    }
+                    if let Some(v) = msg.get_bool(0x2C2205) {
+                        p.insert("listen".into(), if v { "yes" } else { "no" }.into());
+                    }
+                    if let Some(v) = msg.get_u32(0x2C2016) {
+                        p.insert("hold-time".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x2C2015) {
+                        p.insert("keepalive-time".into(), v.to_string());
+                    }
+                    if let Some(la) = msg.get_msg(0x2C2201).and_then(decode_addr_submsg) {
+                        p.insert("local-address".into(), la);
+                    }
                     if let Some(v) = msg.get_text(0x2C202A) {
                         p.insert("input-filter".into(), v);
                     }
@@ -652,8 +677,20 @@ pub(crate) fn handle_bgp_connections<B: SystemBackend>(
         o.add_bool(0x2C2204, parse_yes(r, "connect", true));
         o.add_bool(0x2C2205, parse_yes(r, "listen", true));
         o.add_bool(0x2C201F, parse_yes(r, "use-bfd", false));
-        o.add_u32(0x2C2016, parse_u32(r, "hold-time", 180));
-        o.add_u32(0x2C2015, parse_u32(r, "keepalive-time", 60));
+        o.add_u32(
+            0x2C2016,
+            r.get("hold-time")
+                .map(|s| openros_engine::hotspot::parse_duration_secs(s) as u32)
+                .filter(|&v| v > 0)
+                .unwrap_or(180),
+        );
+        o.add_u32(
+            0x2C2015,
+            r.get("keepalive-time")
+                .map(|s| openros_engine::hotspot::parse_duration_secs(s) as u32)
+                .filter(|&v| v > 0)
+                .unwrap_or(60),
+        );
         o.add_u32(0x2C2006, parse_u32(r, "routing-table-id", 1));
         o.add_u32(0x2C3001, parse_u32(r, "vrf-id", 1));
         if let Some(f) = r.get("input-filter").filter(|s| !s.is_empty()) {
@@ -850,6 +887,31 @@ pub(crate) fn handle_bgp_connections<B: SystemBackend>(
                     }
                     if let Some(v) = msg.get_bool(0x2C201F) {
                         p.insert("use-bfd".into(), if v { "yes" } else { "no" }.into());
+                    }
+                    // [C-13] Persist all BGP connection fields displayed in LIST
+                    if let Some(v) = msg.get_u32(0x2C2209) {
+                        p.insert("remote-port".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x2C2206) {
+                        p.insert("local-role".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_bool(0x2C201E) {
+                        p.insert("multihop".into(), if v { "yes" } else { "no" }.into());
+                    }
+                    if let Some(v) = msg.get_bool(0x2C2204) {
+                        p.insert("connect".into(), if v { "yes" } else { "no" }.into());
+                    }
+                    if let Some(v) = msg.get_bool(0x2C2205) {
+                        p.insert("listen".into(), if v { "yes" } else { "no" }.into());
+                    }
+                    if let Some(v) = msg.get_u32(0x2C2016) {
+                        p.insert("hold-time".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x2C2015) {
+                        p.insert("keepalive-time".into(), v.to_string());
+                    }
+                    if let Some(la) = msg.get_msg(0x2C2201).and_then(decode_addr_submsg) {
+                        p.insert("local-address".into(), la);
                     }
                     if let Some(v) = msg.get_text(0x2C202A) {
                         p.insert("input-filter".into(), v);

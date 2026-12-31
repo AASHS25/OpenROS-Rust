@@ -841,7 +841,7 @@ impl<B: SystemBackend> Engine<B> {
                     || menu_path.starts_with("interface/list")
                     || matches!(
                         menu_path.as_str(),
-                        "interface/bridge/filter" | "interface/bridge/nat"
+                        "interface/bridge/filter" | "interface/bridge/nat" | "queue/simple"
                     );
                 let is_routing_related =
                     menu_path.starts_with("routing/") || menu_path.starts_with("mpls/");
@@ -922,6 +922,40 @@ impl<B: SystemBackend> Engine<B> {
                         return Err(
                             "refused: DHCPv6 client (prefix delegation) daemon is not yet implemented".into(),
                         );
+                    }
+                    // [D-09] Refuse unenforced PCQ per-client rate & burst-limit shaping parameters
+                    if menu_path == "queue/type"
+                        && kv_chk.get("kind").map(String::as_str) == Some("pcq")
+                        && kv_chk
+                            .get("pcq-rate")
+                            .map(|s| s.trim())
+                            .is_some_and(|s| !s.is_empty() && s != "0")
+                    {
+                        return Err(
+                            "refused: PCQ per-client rate shaping is not yet implemented in Linux tc backend; use per-client simple queues or cake/fq_codel".into(),
+                        );
+                    }
+                    if matches!(menu_path.as_str(), "queue/simple" | "queue/tree") {
+                        for bk in ["burst-limit", "burst-threshold", "burst-time"] {
+                            if let Some(val) = kv_chk.get(bk) {
+                                let t = val.trim();
+                                if !t.is_empty() && !matches!(t, "0" | "0/0" | "0s" | "0s/0s") {
+                                    return Err(format!(
+                                        "refused: '{bk}' burst shaping is not yet implemented in tc backend"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    // [E-09] Refuse RSTP/MSTP bridge protocol-mode when explicitly requested
+                    // (Linux kernel bridge only supports none or 802.1D stp without rstpd/mstpd)
+                    if menu_path == "interface/bridge"
+                        && let Some(pm) = kv_chk.get("protocol-mode")
+                        && matches!(pm.to_ascii_lowercase().as_str(), "rstp" | "mstp")
+                    {
+                        return Err(format!(
+                            "refused: bridge protocol-mode '{pm}' is not active (Linux kernel bridge only supports 'none' or 'stp')"
+                        ));
                     }
                     // [F-34] Refuse unenforced User Manager quota/validity properties
                     if matches!(
@@ -1006,6 +1040,32 @@ impl<B: SystemBackend> Engine<B> {
                 if is_mutation {
                     let is_live_backend = self.backend.backend_name() != "mock";
                     if is_firewall_related {
+                        // [D-19] Reject overlapping CGNAT PBA (public_ip, port_range) profiles
+                        if menu_path == openros_firewall::cgnat::CGNAT_PBA_TABLE {
+                            let snap_now = self.backend.snapshot();
+                            let profs: Vec<openros_firewall::cgnat::CgnatPbaProfile> = snap_now
+                                .generic_tables
+                                .get(openros_firewall::cgnat::CGNAT_PBA_TABLE)
+                                .map(|rows| {
+                                    rows.iter()
+                                        .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let pools: BTreeMap<String, String> = snap_now
+                                .pools
+                                .iter()
+                                .map(|p| (p.name.clone(), p.ranges.clone()))
+                                .collect();
+                            if let Err(cgnat_err) =
+                                openros_firewall::cgnat::validate_no_overlap(&profs, &pools)
+                            {
+                                if let Some(snap) = before {
+                                    let _ = self.backend.restore(snap);
+                                }
+                                return Err(cgnat_err);
+                            }
+                        }
                         let fw_res = if is_live_backend {
                             openros_firewall::apply_nftables(&self.backend.snapshot())
                         } else {
@@ -6759,6 +6819,51 @@ impl<B: SystemBackend> Engine<B> {
                 fields.entry("disabled".into()).or_insert_with(|| "no".into());
                 let id = self.backend.add_generic("queue/simple", fields)?;
                 Ok(ret_output(id))
+            }
+            ("queue/simple", "move") => {
+                // [D-10] Reorder Simple Queue entries (`move <index|id> destination=<pos>`)
+                let mut rows = self.backend.list_generic("queue/simple");
+                if rows.is_empty() {
+                    return Err("no simple queues to move".into());
+                }
+                let src_tok = positional
+                    .first()
+                    .or_else(|| kv.get("numbers"))
+                    .ok_or("missing queue index or id")?;
+                let src_idx = if let Ok(n) = src_tok.parse::<usize>() {
+                    if n >= rows.len() {
+                        return Err(format!("queue index {n} out of range"));
+                    }
+                    n
+                } else {
+                    rows.iter()
+                        .position(|r| {
+                            r.get(".id").map(String::as_str) == Some(src_tok.as_str())
+                                || r.get("name").map(String::as_str) == Some(src_tok.as_str())
+                        })
+                        .ok_or_else(|| format!("queue '{src_tok}' not found"))?
+                };
+                let dst_str = kv
+                    .get("destination")
+                    .or_else(|| positional.get(1))
+                    .ok_or("missing parameter 'destination'")?;
+                let dst_idx: usize = dst_str
+                    .parse()
+                    .map_err(|_| format!("invalid destination '{dst_str}'"))?;
+                let item = rows.remove(src_idx);
+                let insert_at = dst_idx.min(rows.len());
+                rows.insert(insert_at, item);
+                // Rewrite queue/simple table in the new order
+                for r in self.backend.list_generic("queue/simple") {
+                    if let Some(id) = r.get(".id") {
+                        let _ = self.backend.remove_generic("queue/simple", id);
+                    }
+                }
+                for mut r in rows {
+                    r.remove(".id");
+                    let _ = self.backend.add_generic("queue/simple", r)?;
+                }
+                Ok(CommandOutput::empty())
             }
             ("queue/tree", "add") => {
                 let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();

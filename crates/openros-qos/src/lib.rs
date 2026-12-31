@@ -284,7 +284,8 @@ fn normalize_cidr(raw: &str) -> Option<(String, bool)> {
     None
 }
 
-fn packet_mark_to_fwmark(mark: &str) -> u32 {
+/// [D-07] Deterministic non-zero 32-bit FNV-1a fwmark matching `openros_firewall::mark_hash_u32`.
+pub fn packet_mark_to_fwmark(mark: &str) -> u32 {
     if let Ok(n) = mark.trim().parse::<u32>()
         && n > 0
     {
@@ -296,13 +297,17 @@ fn packet_mark_to_fwmark(mark: &str) -> u32 {
     {
         return n;
     }
-    // Stable FNV-1a 24-bit non-zero mark matching firewall packet marks
     let mut h: u32 = 0x811c_9dc5;
     for b in mark.trim().as_bytes() {
         h ^= u32::from(*b);
         h = h.wrapping_mul(0x0100_0193);
     }
-    (h & 0x00FF_FFFF).max(1)
+    if h == 0 { 1 } else { h }
+}
+
+/// [D-05] Deterministic pre-NAT fwmark for Simple Queue upload shaping across masquerade.
+pub fn simple_queue_upload_fwmark(idx: usize) -> u32 {
+    0x7100_0000 | (simple_queue_class_ids(idx).1 as u32)
 }
 
 /// Render a `tc -batch -` script configuring HTB classes, leaf qdiscs, and `u32`/`fw` filters
@@ -460,6 +465,13 @@ pub fn render_tc_batch(
                             "filter replace dev {iface} protocol {proto} parent 7100: prio {filter_prio} u32 match {ip_kw} src {cidr}{extra_dst} flowid 7100:{cid_up:x}"
                         ));
                         filter_prio = filter_prio.saturating_add(1);
+                        // [D-05] Also match pre-NAT fwmark set in nftables mangle_prerouting so upload
+                        // shaping still works on WAN egress after srcnat/masquerade rewrites src IP.
+                        let up_fw = simple_queue_upload_fwmark(idx);
+                        lines.push(format!(
+                            "filter replace dev {iface} protocol {proto} parent 7100: prio {filter_prio} handle {up_fw} fw flowid 7100:{cid_up:x}"
+                        ));
+                        filter_prio = filter_prio.saturating_add(1);
                         any_rule = true;
                     }
                 }
@@ -467,13 +479,51 @@ pub fn render_tc_batch(
         }
     }
 
+    // [D-08] Build full HTB parent/child hierarchy for Queue Tree entries
+    let name_to_idx: std::collections::BTreeMap<&str, usize> = tree
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| !q.disabled && !q.name.is_empty())
+        .map(|(i, q)| (q.name.as_str(), i))
+        .collect();
+    let resolve_root = |start_idx: usize| -> Option<(String, usize)> {
+        let mut cur = start_idx;
+        let mut depth = 0usize;
+        while depth <= tree.len() {
+            let p = tree[cur].parent.as_str();
+            if p == iface || p == "global" {
+                return Some((p.to_string(), depth));
+            }
+            if let Some(&pidx) = name_to_idx.get(p) {
+                if pidx == cur {
+                    return None;
+                }
+                cur = pidx;
+                depth += 1;
+            } else {
+                return None;
+            }
+        }
+        None
+    };
+    let mut active_tree: Vec<(usize, usize)> = Vec::new();
+    let mut has_children: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     for (t_idx, q) in tree.iter().enumerate() {
         if q.disabled {
             continue;
         }
-        if q.parent != iface && q.parent != "global" {
-            continue;
+        if let Some((_, depth)) = resolve_root(t_idx) {
+            active_tree.push((t_idx, depth));
+            if let Some(&pidx) = name_to_idx.get(q.parent.as_str()) {
+                has_children.insert(pidx);
+            }
         }
+    }
+    // Emit parents before children (ascending depth)
+    active_tree.sort_by_key(|&(idx, depth)| (depth, idx));
+
+    for (t_idx, _depth) in active_tree {
+        let q = &tree[t_idx];
         if !(1..=8).contains(&q.priority) {
             return Err(format!(
                 "tree queue '{}' priority {} out of range",
@@ -492,18 +542,25 @@ pub fn render_tc_batch(
         let ceil = ceil.max(1_000);
         let rate = if lat > 0 { lat.min(ceil) } else { ceil }.max(1_000);
         let cid = tree_queue_class_id(t_idx);
+        let parent_class = if let Some(&pidx) = name_to_idx.get(q.parent.as_str()) {
+            format!("7100:{:x}", tree_queue_class_id(pidx))
+        } else {
+            "7100:1".to_string()
+        };
         let leaf = all_types
             .iter()
             .find(|t| t.name == q.queue_type)
             .map(render_leaf_qdisc)
             .unwrap_or_else(|| "sfq perturb 5".to_string());
         lines.push(format!(
-            "class replace dev {iface} parent 7100:1 classid 7100:{cid:x} htb rate {rate}bit ceil {ceil}bit prio {}",
+            "class replace dev {iface} parent {parent_class} classid 7100:{cid:x} htb rate {rate}bit ceil {ceil}bit prio {}",
             q.priority
         ));
-        lines.push(format!(
-            "qdisc replace dev {iface} parent 7100:{cid:x} handle {cid:x}: {leaf}"
-        ));
+        if !has_children.contains(&t_idx) {
+            lines.push(format!(
+                "qdisc replace dev {iface} parent 7100:{cid:x} handle {cid:x}: {leaf}"
+            ));
+        }
         if !q.packet_mark.trim().is_empty() {
             for mark in q.packet_mark.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let fw = packet_mark_to_fwmark(mark);
@@ -512,7 +569,7 @@ pub fn render_tc_batch(
                 ));
                 filter_prio = filter_prio.saturating_add(1);
             }
-        } else if q.parent == iface {
+        } else if q.parent == iface && !has_children.contains(&t_idx) {
             lines.push(format!(
                 "filter replace dev {iface} protocol ip parent 7100: prio {filter_prio} u32 match u32 0 0 flowid 7100:{cid:x}"
             ));

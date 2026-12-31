@@ -1328,6 +1328,15 @@ pub(crate) fn handle_hotspot_user_profiles<B: SystemBackend>(
                 "session-timeout".into(),
                 msg.get_u32(0x02).unwrap_or(0).to_string(),
             );
+            if let Some(v) = msg.get_u32(0x03) {
+                row.insert("idle-timeout".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_u32(0x0E) {
+                row.insert("keepalive-timeout".into(), v.to_string());
+            }
+            if let Some(v) = msg.get_u32(0x20) {
+                row.insert("mac-cookie-timeout".into(), v.to_string());
+            }
             row.insert(
                 "shared-users".into(),
                 msg.get_u32(0x0F).unwrap_or(1).to_string(),
@@ -1365,6 +1374,16 @@ pub(crate) fn handle_hotspot_user_profiles<B: SystemBackend>(
                     }
                     if let Some(v) = msg.get_u32(0x02) {
                         p.insert("session-timeout".into(), v.to_string());
+                    }
+                    // [C-13] Persist idle-timeout, keepalive-timeout, mac-cookie-timeout on STD_SET
+                    if let Some(v) = msg.get_u32(0x03) {
+                        p.insert("idle-timeout".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x0E) {
+                        p.insert("keepalive-timeout".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x20) {
+                        p.insert("mac-cookie-timeout".into(), v.to_string());
                     }
                     if let Some(v) = msg.get_u32(0x0F) {
                         p.insert("shared-users".into(), v.to_string());

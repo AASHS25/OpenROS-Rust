@@ -3275,14 +3275,37 @@ pub(crate) fn handle_ipv6_nd_interfaces<B: SystemBackend>(
                     if let Some(v) = msg.get_u32(0x04) {
                         p.insert("ra-interval-max".into(), v.to_string());
                     }
+                    // [C-13] Persist ra-delay, reachable-time, retransmit-interval, advertise-mac-address,
+                    // ra-preference, advertise-dns on STD_SET
+                    if let Some(v) = msg.get_u32(0x05) {
+                        p.insert("ra-delay".into(), v.to_string());
+                    }
                     if let Some(v) = msg.get_u32(0x06) {
                         p.insert("mtu".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x07) {
+                        p.insert("reachable-time".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x08) {
+                        p.insert("retransmit-interval".into(), v.to_string());
                     }
                     if let Some(v) = msg.get_u32(0x09) {
                         p.insert("hop-limit".into(), v.to_string());
                     }
                     if let Some(v) = msg.get_u32(0x0A) {
                         p.insert("ra-lifetime".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_bool(0x0B) {
+                        p.insert(
+                            "advertise-mac-address".into(),
+                            if v { "yes" } else { "no" }.into(),
+                        );
+                    }
+                    if let Some(v) = msg.get_u32(0x10) {
+                        p.insert("ra-preference".into(), v.to_string());
+                    }
+                    if let Some(v) = msg.get_u32(0x12) {
+                        p.insert("advertise-dns".into(), v.to_string());
                     }
                     if let Some(v) = msg.get_bool(0x0D) {
                         p.insert(

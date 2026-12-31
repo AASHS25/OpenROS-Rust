@@ -1359,11 +1359,12 @@ pub fn handle_http_request<B: SystemBackend>(
                 .iter()
                 .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
                 .collect();
+            // [D-18] Read named `/ip/pool` from typed pool storage (not generic table)
             let pools: BTreeMap<String, String> = g
                 .backend()
-                .list_generic("ip/pool")
+                .list_pools()
                 .into_iter()
-                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .map(|p| (p.name, p.ranges))
                 .collect();
             let ifaces: Vec<String> = g
                 .backend()
@@ -1399,14 +1400,18 @@ pub fn handle_http_request<B: SystemBackend>(
                 .iter()
                 .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
                 .collect();
+            // [D-18] Read named `/ip/pool` from typed pool storage (not generic table)
             let pools: BTreeMap<String, String> = g
                 .backend()
-                .list_generic("ip/pool")
+                .list_pools()
                 .into_iter()
-                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .map(|p| (p.name, p.ranges))
                 .collect();
             (g.files_dir() == std::path::Path::new("/rw/files"), profs, pools)
         };
+        if let Err(e) = openros_firewall::cgnat::validate_no_overlap(&profiles, &pools) {
+            return HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e}));
+        }
         return match openros_firewall::cgnat::apply_cgnat_pba(&profiles, &pools, live) {
             Ok(nft) => HttpResponse::json(
                 200,
@@ -1445,11 +1450,12 @@ pub fn handle_http_request<B: SystemBackend>(
                 .iter()
                 .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
                 .collect();
+            // [D-18] Read named `/ip/pool` from typed pool storage (not generic table)
             let pools: BTreeMap<String, String> = g
                 .backend()
-                .list_generic("ip/pool")
+                .list_pools()
                 .into_iter()
-                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .map(|p| (p.name, p.ranges))
                 .collect();
             (profs, pools)
         };
@@ -1486,11 +1492,12 @@ pub fn handle_http_request<B: SystemBackend>(
                 .iter()
                 .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
                 .collect();
+            // [D-18] Read named `/ip/pool` from typed pool storage (not generic table)
             let pools: BTreeMap<String, String> = g
                 .backend()
-                .list_generic("ip/pool")
+                .list_pools()
                 .into_iter()
-                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .map(|p| (p.name, p.ranges))
                 .collect();
             (profs, pools)
         };
@@ -1518,11 +1525,12 @@ pub fn handle_http_request<B: SystemBackend>(
                 .iter()
                 .map(openros_firewall::cgnat::CgnatPbaProfile::from_row)
                 .collect();
+            // [D-18] Read named `/ip/pool` from typed pool storage (not generic table)
             let pools: BTreeMap<String, String> = g
                 .backend()
-                .list_generic("ip/pool")
+                .list_pools()
                 .into_iter()
-                .filter_map(|r| Some((r.get("name")?.clone(), r.get("ranges")?.clone())))
+                .map(|p| (p.name, p.ranges))
                 .collect();
             (profs, pools)
         };

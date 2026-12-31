@@ -1138,7 +1138,7 @@ pub mod native {
                         pvid: 1,
                         frame_types: "admit-all".into(),
                         ingress_filtering: true,
-                        protocol_mode: "rstp".into(),
+                        protocol_mode: "none".into(),
                         igmp_snooping: false,
                         disabled: iface.disabled,
                         comment: String::new(),
@@ -1870,8 +1870,14 @@ pub mod native {
             if !old.disabled {
                 self.del_kernel_route_v4(&old.dst_address, &old.gateway);
             }
-            if !new_dis {
-                self.add_kernel_route_v4(&new_dst, &new_gw, new_dist)?;
+            if !new_dis
+                && let Err(err) = self.add_kernel_route_v4(&new_dst, &new_gw, new_dist)
+            {
+                // [E-04] Roll back to the previous kernel route if the replacement fails
+                if !old.disabled {
+                    let _ = self.add_kernel_route_v4(&old.dst_address, &old.gateway, old.distance);
+                }
+                return Err(err);
             }
             let _ = self
                 .shadow
@@ -2027,6 +2033,8 @@ pub mod native {
             };
             let gw_ip = Ipv6Addr::from_str(&gateway)
                 .map_err(|_| format!("invalid IPv6 gateway '{gateway}'"))?;
+            // [E-06] Honor `distance` as IPv6 route metric/priority so failover routes coexist
+            let metric = u32::from(distance.max(1));
             let handle = self.handle.clone();
             self.run_nl(async move {
                 handle
@@ -2035,7 +2043,7 @@ pub mod native {
                     .v6()
                     .destination_prefix(dst_ip, prefix)
                     .gateway(gw_ip)
-                    .replace()
+                    .priority(metric)
                     .execute()
                     .await
                     .map_err(|e| format!("netlink IPv6 route add failed: {e}"))
@@ -2050,14 +2058,21 @@ pub mod native {
                 if let Some((IpAddr::V6(dst_ip), prefix)) =
                     openros_model::Value::parse_cidr(&rec.dst_address)
                 {
+                    let want_gw = Ipv6Addr::from_str(&rec.gateway).ok();
+                    let want_metric = u32::from(rec.distance.max(1));
                     let handle = self.handle.clone();
                     let _ = self.run_nl(async move {
                         let mut routes = handle.route().get(IpVersion::V6).execute();
                         while let Ok(Some(msg)) = routes.try_next().await {
-                            let matches = msg.header.destination_prefix_length == prefix
+                            let dst_ok = msg.header.destination_prefix_length == prefix
                                 && (prefix == 0
                                     || msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(RouteAddress::Inet6(ip)) if *ip == dst_ip)));
-                            if matches {
+                            let gw_ok = want_gw.is_none_or(|g| {
+                                msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Gateway(RouteAddress::Inet6(ip)) if *ip == g))
+                            });
+                            let prio_ok = msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Priority(p) if *p == want_metric))
+                                || !msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Priority(_)));
+                            if dst_ok && gw_ok && prio_ok {
                                 let _ = handle.route().del(msg).execute().await;
                                 break;
                             }
@@ -2073,6 +2088,45 @@ pub mod native {
             id_or_index: &str,
             disabled: bool,
         ) -> Result<(), String> {
+            // [E-06] Actually remove/re-install IPv6 route in kernel when toggled
+            let existing = self.shadow.list_ipv6_routes();
+            let idx = MockBackend::resolve_index_pub(&existing, id_or_index, |r| &r.id)?;
+            let rec = existing[idx].clone();
+            if let Some((IpAddr::V6(dst_ip), prefix)) =
+                openros_model::Value::parse_cidr(&rec.dst_address)
+                && let Ok(gw_ip) = Ipv6Addr::from_str(&rec.gateway)
+            {
+                let metric = u32::from(rec.distance.max(1));
+                let handle = self.handle.clone();
+                if disabled {
+                    let _ = self.run_nl(async move {
+                        let mut routes = handle.route().get(IpVersion::V6).execute();
+                        while let Ok(Some(msg)) = routes.try_next().await {
+                            let dst_ok = msg.header.destination_prefix_length == prefix
+                                && (prefix == 0
+                                    || msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(RouteAddress::Inet6(ip)) if *ip == dst_ip)));
+                            let gw_ok = msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Gateway(RouteAddress::Inet6(ip)) if *ip == gw_ip));
+                            if dst_ok && gw_ok {
+                                let _ = handle.route().del(msg).execute().await;
+                                break;
+                            }
+                        }
+                    });
+                } else {
+                    self.run_nl(async move {
+                        handle
+                            .route()
+                            .add()
+                            .v6()
+                            .destination_prefix(dst_ip, prefix)
+                            .gateway(gw_ip)
+                            .priority(metric)
+                            .execute()
+                            .await
+                            .map_err(|e| format!("netlink IPv6 route enable failed: {e}"))
+                    })?;
+                }
+            }
             self.shadow.set_ipv6_route_disabled(id_or_index, disabled)
         }
 

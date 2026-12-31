@@ -1280,7 +1280,8 @@ pub const MENUS: &[MenuSpec] = &[
             "disabled",
         ],
         verbs: &[
-            "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
+            "print", "add", "set", "move", "remove", "enable", "disable", "comment", "find",
+            "export",
         ],
         description: "Simple traffic shaping queues (Linux tc)",
     },

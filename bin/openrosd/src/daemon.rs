@@ -2014,9 +2014,30 @@ pub fn run_unified_daemon(
                         let (Some(name), Some(iface)) = (r.get("name"), r.get("interface")) else {
                             continue;
                         };
+                        // [D-20] Parse RouterOS unit suffixes (e.g., 10M, 500k, 1G) on threshold
                         let thr: u64 = r
                             .get("threshold")
-                            .and_then(|s| s.parse().ok())
+                            .map(|s| {
+                                let t = s.trim();
+                                if let Ok(v) = t.parse::<u64>() {
+                                    return v;
+                                }
+                                let (num_s, mult) = if let Some(p) = t.strip_suffix(['G', 'g']) {
+                                    (p, 1_000_000_000u64)
+                                } else if let Some(p) = t.strip_suffix(['M', 'm']) {
+                                    (p, 1_000_000u64)
+                                } else if let Some(p) = t.strip_suffix(['K', 'k']) {
+                                    (p, 1_000u64)
+                                } else {
+                                    (t, 1u64)
+                                };
+                                num_s
+                                    .trim()
+                                    .parse::<u64>()
+                                    .map(|n| n.saturating_mul(mult))
+                                    .unwrap_or(1_000_000)
+                            })
+                            .filter(|&v| v > 0)
                             .unwrap_or(1_000_000);
                         let trig = if r.get("trigger").map(String::as_str) == Some("below") {
                             openros_ebpf::TriggerMode::Below
@@ -2042,11 +2063,26 @@ pub fn run_unified_daemon(
                             openros_ebpf::TrafficMonitor::new(name.clone(), iface.clone(), thr, trig)
                         });
                         if mon.observe(bps) {
+                            let on_event = r.get("on-event").cloned().unwrap_or_default();
                             let mut g = eng.lock().expect("engine mutex poisoned");
                             g.record_log(
                                 "info",
                                 format!("traffic-monitor '{name}' triggered on {iface} ({bps} bps)"),
                             );
+                            // [D-20] Execute configured `on-event` script/command when threshold triggers
+                            if !on_event.trim().is_empty() {
+                                let mut vm = openros_script::ScriptVm::default();
+                                let mut ctx = Vec::new();
+                                for stmt in on_event
+                                    .split([';', '\n'])
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let _ = openros_script::execute_cli_line(
+                                        &mut vm, &mut g, &mut ctx, stmt, "admin",
+                                    );
+                                }
+                            }
                         }
                     }
                 }

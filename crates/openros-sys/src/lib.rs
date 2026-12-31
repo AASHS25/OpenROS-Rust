@@ -126,7 +126,7 @@ fn default_true() -> bool {
 }
 
 fn default_protocol_mode() -> String {
-    "rstp".into()
+    "none".into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
