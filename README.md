@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.5.19-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.7.5-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -20,7 +20,17 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (v0.5.x Milestone)
+## What's New (`v0.6.x`–`v0.7.5`)
+
+- **Comprehensive Security & Stability Hardening (`v0.7.0`–`v0.7.5` — Batches 1–7, 8 Critical + 66 High Audit Findings Resolved)**:
+  - **RBAC & Management Plane**: Enforced per-command `Policy::Write` / `Policy::Policy` across CLI/SSH/IPC, WinBox 4, WebFig/REST, and RouterOS Binary API (strict read-only allowlist); redacted passwords/secrets/PSKs from `/log`; locked `config.json` to `0600`; fixed `:` passwords in `AuthStore`; dynamic `/ip service` listener lifecycle (`winbox`, `www`, `www-ssl`, `api`, `api-ssl`, `ssh`) with unified `address=` CIDR ACL enforcement across all management listeners; fixed `scp -O` relative paths into `/rw/files` and pure-Rust `sha2::Sha256` verification on package downloads.
+  - **WinBox 4 & WebFig Reliability**: Eliminated `IP → Addresses` deadlock (`[B-01]`), added multi-chunk streaming & cursor paging for 512+ WinBox rows (`[B-02]`), aligned WinBox IPv4/IPv6 firewall action codes (`0..=42`) & rejected unsupported matchers (Layer7, etc.), fixed WebFig user edit password wipe (`[P-01]`), diff-only WebFig modal saves (`[P-03]`), DNS Settings & Routes forms (`[P-04]`/`[P-05]`), and non-blocking `/ping` & `/traceroute` (`[H-15]`).
+  - **Firewall, Routing & Persistence**: Strict firewall parameter allowlist (`[D-02]`), `disabled=yes` respected across firewall/NAT/ARP/IPv6/DHCP-client/DNS-static/interfaces on add & reboot, `place-before=` support, IPv6 empty table flush (`[D-11]`), `next_id` preservation on reboot (`[K-06]`), interface rename persistence & Netlink boot replay (`[E-10]`), blackhole/ECMP routes, policy routing `lookup-only-in-table`, BIRD 3 filter/AS-prepend, OSPF/LDP teardown, and data-only `.orospkg` `manifest.env` parsing in PID 1 (`[Q-01]`).
+  - **VPN, PPP, DNS, SNMP, Container & Cloud-Init**: IPsec initiator/responder PSK IDs (`[F-01]`), full ESP proposal mapping & boot auto-load (`[F-02]`/`[F-03]`), WireGuard disjoint `allowed-address` & `listen-port` validation + `XmYs` keepalive parser, diff-based PPP/VPN reloads (zero active session drops on `/ppp secret add`), OpenVPN `push "topology subnet"`, `accel-ppp` `A.B.C.D-H` pool formatting & `accel-cmd -H 127.0.0.1`, DHCP client `use-peer-dns` live sync, DHCPv6 `ff02::1:2` multicast join, per-community SNMP `addresses=` ACL, `crun` PID isolation & WebFig container env/mounts, sequential Cloud-Init NIC mapping & password rotation, unified `/rw/files/certs` lookup, and `/ip settings` + `/ipv6 settings` boot replay.
+- **Native 2-Way L2 RoMON (`v0.6.0`–`v0.6.5`)**:
+  - Added full **RoMON** (`EtherType 0x88BF`) discovery & ping interoperable with MikroTik RouterOS (WinBox 4 `[127, 1/2/4]`, WebFig **Tools → RoMON**, REST `/rest/tool/romon/discover`, CLI `/tool romon`) backed by static musl raw-frame helpers (`/sbin/openros-romon-tx` & `/sbin/openros-romon-rx`).
+
+## Earlier Milestones (`v0.5.x`)
 
 - **Full WinBox 4 & WebFig IPsec, Layer7, Discovery Settings, Live DNS Cache, Fast Log & SSH SFTP/SCP (`v0.5.12`–`v0.5.19`)**:
   - Added full **IP → IPsec** support across all 12 WinBox 4 `[85, *]` tabs (`Policies`, `Peers`, `Identities`, `Profiles`, `Proposals`, `Groups`, `Mode Configs`, `Active Peers`, `Installed SAs`, `Keys`, `Settings`, `Statistics`) and 10 WebFig tabs, with strongSwan `swanctl` sync and shared RouterOS built-in presets (`IPsec`, `Hotspot`, `Logging`) synced across WinBox, WebFig, REST, and CLI.
@@ -113,7 +123,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.5.19)
+├── Cargo.toml                    # Cargo workspace (v0.7.5)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend
@@ -199,7 +209,7 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
 
 <table>
   <tr>
-    <td align="center" width="33%">
+    <td align="center" width="25%">
       <a href="https://idve.cloud" target="_blank">
         <img src="sponsor/idve.png" alt="IDVE Cloud" height="60" />
       </a>
@@ -207,7 +217,7 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>IDVE</strong><br />
       <a href="https://idve.cloud">idve.cloud</a>
     </td>
-    <td align="center" width="33%">
+    <td align="center" width="25%">
       <a href="https://idbsd.com" target="_blank">
         <img src="sponsor/indobsd.png" alt="IndoBSD" height="60" />
       </a>
@@ -215,7 +225,7 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>IndoBSD</strong><br />
       <a href="https://idbsd.com">idbsd.com</a> &middot; <a href="https://indobsd.id">indobsd.id</a>
     </td>
-    <td align="center" width="33%">
+    <td align="center" width="25%">
       <a href="https://nocs-system.com" target="_blank">
         <img src="sponsor/noc-system.png" alt="NOCS System" height="72" />
       </a>
@@ -223,15 +233,15 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>NOCS</strong><br />
       <a href="https://nocs-system.com">nocs-system.com</a>
     </td>
-  </tr>
-  <tr>
-    <td align="center" width="33%">
+    <td align="center" width="25%">
       <img src="sponsor/x86.png" alt="X86 True Performance" height="60" />
       <br />
       <strong>X86</strong><br />
       True Performance
     </td>
-    <td align="center" width="33%">
+  </tr>
+  <tr>
+    <td align="center" width="25%">
       <a href="https://leleradius.com/" target="_blank">
         <img src="sponsor/leleradius.png" alt="LeleRadius" height="50" />
       </a>
@@ -239,13 +249,29 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>LeleRadius</strong><br />
       <a href="https://leleradius.com/">leleradius.com</a>
     </td>
-    <td align="center" width="33%">
+    <td align="center" width="25%">
       <a href="https://netadmin.jasafix.com/" target="_blank">
         <img src="sponsor/netadmin-jasafix.png" alt="NetAdmin by JasaFix" height="60" />
       </a>
       <br />
       <strong>NetAdmin by JasaFix</strong><br />
       <a href="https://netadmin.jasafix.com/">netadmin.jasafix.com</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://maxcloud.id" target="_blank">
+        <img src="sponsor/maxcloud.png" alt="Maxcloud" height="44" />
+      </a>
+      <br />
+      <strong>Maxcloud</strong><br />
+      <a href="https://maxcloud.id">maxcloud.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://gugik.id" target="_blank">
+        <img src="sponsor/gugik.png" alt="Gugik" height="44" />
+      </a>
+      <br />
+      <strong>Gugik</strong><br />
+      <a href="https://gugik.id">gugik.id</a>
     </td>
   </tr>
 </table>

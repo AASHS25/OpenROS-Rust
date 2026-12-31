@@ -10372,7 +10372,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         let (local_ip, remote_ranges, _pool, dns, _enc) =
             resolve_ppp_profile_network(snap, def_prof);
         let cert_name = srv.get("certificate").map(String::as_str).unwrap_or("none");
-        let (cert_path, key_path) = resolve_vpn_cert_paths(cert_name);
+        let (cert_path, key_path) = resolve_vpn_cert_paths_checked(cert_name)?;
         let netmask_bits: u32 = srv
             .get("netmask")
             .and_then(|s| s.parse().ok())
@@ -10442,9 +10442,35 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
     Ok(())
 }
 
+/// [J-01] Resolve certificate/key paths, checking `/rw/files/certs` (where `/certificate sign`
+/// writes) first, and returning an error if an explicitly named certificate does not exist.
+pub fn resolve_vpn_cert_paths_checked(cert_name: &str) -> Result<(String, String), String> {
+    if !cert_name.is_empty() && cert_name != "none" {
+        for base in [
+            "/rw/files/certs",
+            "/rw/etc/openros/certs",
+            "/etc/openros/certs",
+        ] {
+            let c = format!("{base}/{cert_name}.crt");
+            let k = format!("{base}/{cert_name}.key");
+            if std::path::Path::new(&c).exists() && std::path::Path::new(&k).exists() {
+                return Ok((c, k));
+            }
+        }
+        return Err(format!(
+            "certificate '{cert_name}' not found in /rw/files/certs or /rw/etc/openros/certs"
+        ));
+    }
+    Ok(resolve_vpn_cert_paths("none"))
+}
+
 pub fn resolve_vpn_cert_paths(cert_name: &str) -> (String, String) {
     if !cert_name.is_empty() && cert_name != "none" {
-        for base in ["/rw/etc/openros/certs", "/etc/openros/certs"] {
+        for base in [
+            "/rw/files/certs",
+            "/rw/etc/openros/certs",
+            "/etc/openros/certs",
+        ] {
             let c = format!("{base}/{cert_name}.crt");
             let k = format!("{base}/{cert_name}.key");
             if std::path::Path::new(&c).exists() && std::path::Path::new(&k).exists() {
@@ -10464,6 +10490,48 @@ pub fn resolve_vpn_cert_paths(cert_name: &str) -> (String, String) {
         "/etc/openros/webfig.crt".into(),
         "/etc/openros/webfig.key".into(),
     )
+}
+
+/// [J-03] Re-apply saved `/ip/settings` and `/ipv6/settings` sysctls on boot/daemon startup.
+pub fn apply_ip_and_ipv6_settings_from_snapshot(snap: &openros_sys::StateSnapshot) {
+    if let Some(row) = snap.generic_tables.get("ip/settings").and_then(|v| v.first()) {
+        if let Some(v) = row.get("ip-forward").and_then(|s| Value::parse_bool(s)) {
+            let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", if v { "1\n" } else { "0\n" });
+        }
+        if let Some(v) = row.get("rp-filter") {
+            let num = match v.as_str() {
+                "strict" | "1" => "1\n",
+                "loose" | "2" => "2\n",
+                _ => "0\n",
+            };
+            let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/rp_filter", num);
+        }
+        if let Some(v) = row.get("tcp-syncookies").and_then(|s| Value::parse_bool(s)) {
+            let _ = std::fs::write("/proc/sys/net/ipv4/tcp_syncookies", if v { "1\n" } else { "0\n" });
+        }
+        if let Some(v) = row.get("send-redirects").and_then(|s| Value::parse_bool(s)) {
+            let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/send_redirects", if v { "1\n" } else { "0\n" });
+        }
+        if let Some(v) = row.get("accept-redirects").and_then(|s| Value::parse_bool(s)) {
+            let _ = std::fs::write("/proc/sys/net/ipv4/conf/all/accept_redirects", if v { "1\n" } else { "0\n" });
+        }
+    }
+    if let Some(row) = snap.generic_tables.get("ipv6/settings").and_then(|v| v.first()) {
+        if let Some(v) = row.get("forward").and_then(|s| Value::parse_bool(s)) {
+            let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", if v { "1\n" } else { "0\n" });
+        }
+        if let Some(v) = row.get("accept-router-advertisements") {
+            let num = match v.as_str() {
+                "no" | "0" => "0\n",
+                "yes" | "2" => "2\n",
+                _ => "1\n",
+            };
+            let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/accept_ra", num);
+        }
+        if let Some(v) = row.get("disable-ipv6").and_then(|s| Value::parse_bool(s)) {
+            let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/disable_ipv6", if v { "1\n" } else { "0\n" });
+        }
+    }
 }
 
 fn read_iface_runtime_stats(iface: &str) -> (u64, u64, String) {

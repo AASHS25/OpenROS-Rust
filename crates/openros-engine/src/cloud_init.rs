@@ -774,11 +774,13 @@ fn parse_network_config_v2(text: &str, out: &mut CloudInitConfig) {
     }
 }
 
-/// Map a Cloud-Init interface name (`eth0`, `ens18`, etc.) or MAC address to a live OpenROS interface (`ether1`, ...).
-pub fn map_cloud_iface(
+/// [I-10] Map a Cloud-Init interface name (`eth0`, `ens18`, etc.) or MAC address to a live OpenROS
+/// interface (`ether1`, ...), preferring an unused `ether*` interface when no exact name/MAC matches.
+pub fn map_cloud_iface_with_used(
     cloud_name: &str,
     mac: Option<&str>,
     live_ifaces: &[(String, String)],
+    used_ifaces: &std::collections::BTreeSet<String>,
 ) -> String {
     if let Some(want_mac) = mac {
         let want = want_mac.trim().to_lowercase();
@@ -801,6 +803,22 @@ pub fn map_cloud_iface(
             return target;
         }
     }
+    // Prefer the first unused `ether*` interface so sequential Netplan NICs (ens18, ens19, ...)
+    // map to ether1, ether2, ... instead of all colliding on ether1.
+    if let Some(unused_ether) = live_ifaces
+        .iter()
+        .find(|(n, _)| n.starts_with("ether") && !used_ifaces.contains(n))
+        .map(|(n, _)| n.clone())
+    {
+        return unused_ether;
+    }
+    if let Some(unused_non_lo) = live_ifaces
+        .iter()
+        .find(|(n, _)| n != "lo" && !used_ifaces.contains(n))
+        .map(|(n, _)| n.clone())
+    {
+        return unused_non_lo;
+    }
     if let Some(first_ether) = live_ifaces
         .iter()
         .find(|(n, _)| n.starts_with("ether"))
@@ -813,6 +831,20 @@ pub fn map_cloud_iface(
         .find(|(n, _)| n != "lo")
         .map(|(n, _)| n.clone())
         .unwrap_or_else(|| "ether1".into())
+}
+
+/// Map a Cloud-Init interface name (`eth0`, `ens18`, etc.) or MAC address to a live OpenROS interface (`ether1`, ...).
+pub fn map_cloud_iface(
+    cloud_name: &str,
+    mac: Option<&str>,
+    live_ifaces: &[(String, String)],
+) -> String {
+    map_cloud_iface_with_used(
+        cloud_name,
+        mac,
+        live_ifaces,
+        &std::collections::BTreeSet::new(),
+    )
 }
 
 fn find_cloud_init_devices() -> Vec<String> {
@@ -968,18 +1000,30 @@ fn upsert_cloud_user(
     // Ensure built-in `admin` exists in the `user` table and is never left passwordless
     // when Cloud-Init configured a password for a custom user.
     let existing_rows = engine.backend().list_generic("user");
+    let prev_custom_pw = existing_rows
+        .iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(name))
+        .and_then(|r| r.get("password"))
+        .map(String::as_str)
+        .unwrap_or("");
     if name != "admin" {
         if let Some(admin_row) = existing_rows
             .iter()
             .find(|r| r.get("name").map(String::as_str) == Some("admin"))
         {
             let cur_admin_pw = admin_row.get("password").map(String::as_str).unwrap_or("");
-            if cur_admin_pw.is_empty()
+            let admin_from_cloud_init = cur_admin_pw.is_empty()
+                || (!prev_custom_pw.is_empty() && cur_admin_pw == prev_custom_pw)
+                || admin_row.get("comment").map(String::as_str) == Some("cloud-init synced");
+            // [I-09] Rotate `admin` password along with custom cloud-init user when `admin`
+            // inherited its password from cloud-init.
+            if admin_from_cloud_init
                 && let Some(pw) = password.filter(|s| !s.is_empty())
                 && let Some(aid) = admin_row.get(".id")
             {
                 let mut patch = BTreeMap::new();
                 patch.insert("password".into(), pw.to_string());
+                patch.insert("comment".into(), "cloud-init synced".into());
                 let _ = engine.set_generic_entry("user", aid, patch);
             }
         } else {
@@ -988,7 +1032,7 @@ fn upsert_cloud_user(
             admin_row.insert("group".into(), "full".into());
             admin_row.insert("password".into(), password.unwrap_or("").to_string());
             admin_row.insert("disabled".into(), "no".into());
-            admin_row.insert("comment".into(), "system default user".into());
+            admin_row.insert("comment".into(), "cloud-init synced".into());
             let _ = engine.add_generic_entry("user", admin_row);
         }
     }
@@ -1141,12 +1185,15 @@ pub fn apply_cloud_init_and_default_dhcp(
                 }
             }
 
+            let mut used_ifaces = std::collections::BTreeSet::new();
             for nic in &cfg.nics {
-                let target_iface = map_cloud_iface(
+                let target_iface = map_cloud_iface_with_used(
                     &nic.name,
                     nic.mac_address.as_deref(),
                     &live_ifaces,
+                    &used_ifaces,
                 );
+                used_ifaces.insert(target_iface.clone());
                 if !nic.addresses.is_empty() {
                     // Static IP requested: disable/remove any DHCP client on this interface
                     let existing_dhcp: Vec<String> = engine

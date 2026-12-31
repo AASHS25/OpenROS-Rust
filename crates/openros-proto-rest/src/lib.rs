@@ -845,6 +845,51 @@ pub fn handle_http_request<B: SystemBackend>(
             row.get("root-dir").map(String::as_str).unwrap_or(""),
         );
         let cfg_row = guard.backend().list_generic("container/config").into_iter().next().unwrap_or_default();
+        // [I-03] Load matching container/envs and container/mounts (same as WinBox path)
+        let envlist_name = row.get("envlist").map(String::as_str).unwrap_or("").trim();
+        let envs: Vec<(String, String)> = if !envlist_name.is_empty() {
+            guard
+                .backend()
+                .list_generic("container/envs")
+                .into_iter()
+                .filter(|e| e.get("name").map(String::as_str) == Some(envlist_name))
+                .filter_map(|e| {
+                    let k = e.get("key")?.trim().to_string();
+                    let v = e.get("value").cloned().unwrap_or_default();
+                    if k.is_empty() { None } else { Some((k, v)) }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mount_names: Vec<&str> = row
+            .get("mounts")
+            .map(|s| s.split(',').map(str::trim).filter(|m| !m.is_empty()).collect())
+            .unwrap_or_default();
+        let mounts: Vec<(String, String, bool)> = if !mount_names.is_empty() {
+            guard
+                .backend()
+                .list_generic("container/mounts")
+                .into_iter()
+                .filter(|m| {
+                    m.get("name")
+                        .map(String::as_str)
+                        .is_some_and(|n| mount_names.contains(&n))
+                })
+                .filter_map(|m| {
+                    let src = m.get("src")?.trim().to_string();
+                    let dst = m.get("dst")?.trim().to_string();
+                    let ro = m.get("read-only").map(String::as_str) == Some("yes");
+                    if src.is_empty() || dst.is_empty() {
+                        None
+                    } else {
+                        Some((src, dst, ro))
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let spec = openros_engine::container::ContainerSpec {
             name: name.clone(),
             remote_image: row.get("remote-image").cloned().unwrap_or_default(),
@@ -854,8 +899,8 @@ pub fn handle_http_request<B: SystemBackend>(
             cmd: row.get("cmd").cloned().unwrap_or_default(),
             hostname: row.get("hostname").cloned().unwrap_or_else(|| name.clone()),
             start_on_boot: row.get("start-on-boot").map(String::as_str) == Some("yes"),
-            envs: Vec::new(),
-            mounts: Vec::new(),
+            envs,
+            mounts,
             registry_user: cfg_row.get("username").cloned().unwrap_or_default(),
             registry_pass: cfg_row.get("password").cloned().unwrap_or_default(),
         };

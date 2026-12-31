@@ -40,9 +40,9 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 
 ### Instalasi Cloud Image (`.qcow2` + Cloud-Init — Proxmox VE / IDVE / KVM)
 
-OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.5.9-x86_64.qcow2`, Hybrid BIOS + UEFI, dilengkapi **QEMU Guest Agent** dan auto-resize partisi `/rw`):
+OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.7.5-x86_64.qcow2`, Hybrid BIOS + UEFI, dilengkapi **QEMU Guest Agent** dan auto-resize partisi `/rw`):
 
-1. Unduh `openros-rust-0.5.9-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
+1. Unduh `openros-rust-0.7.5-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
 2. Pasang drive **Cloud-Init (`cidata` / `config-2`)** dan atur hostname, user, password, SSH public key, serta konfigurasi IP statis / DHCP (mendukung Cloud-Init v1 maupun Netplan v2). Jika tidak ada konfigurasi IP, DHCP Client otomatis aktif di `ether1`.
 3. Boot VM — akses SSH (menggunakan password maupun SSH key) dan WebFig langsung aktif sesuai parameter Cloud-Init.
 4. **Catatan Login WinBox 4 pada Cloud-Init (`$6$` hash)**:
@@ -231,7 +231,7 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 /system package update install
 
 # Upgrade offline: upload .orospkg via SCP/SFTP ke /files/ (atau WinBox/WebFig Files)
-# scp openros-rust-0.5.19-x86_64.orospkg admin@<IP-ROUTER>:/files/
+# scp openros-rust-0.7.5-x86_64.orospkg admin@<IP-ROUTER>:/files/
 /system package upgrade
 /system reboot
 
@@ -310,8 +310,13 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system
 
 ---
 
-## 11. Security Hardening, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.5.9)
+## 11. Security Hardening, RoMON, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.7.5)
 
+- **Audit Security & Stability Hardening (`v0.7.0`–`v0.7.5`)**:
+  - **RBAC & Management Plane**: Penegakan `Policy::Write` dan `Policy::Policy` terpusat pada CLI/SSH/IPC, WinBox 4, WebFig/REST, dan RouterOS Binary API; penyamaran otomatis password/secret/PSK pada `/log`; hak akses `0600` untuk `config.json`; pengelolaan listener dinamis `/ip service` (`winbox`, `www`, `www-ssl`, `api`, `api-ssl`, `ssh`) beserta filter CIDR `address=` di semua layanan; verifikasi SHA-256 murni Rust untuk unduhan `.orospkg`; serta `scp -O` otomatis ke `/rw/files`.
+  - **Firewall, Routing & VPN**: Allowlist ketat parameter firewall & dukungan `place-before=`, konsistensi `disabled=yes` pada seluruh tabel, rute blackhole & ECMP, policy routing `lookup-only-in-table`, perbaikan IPsec initiator/responder PSK + proposal + auto-load boot, validasi WireGuard `allowed-address`/`listen-port`, diff-based reload PPP/VPN tanpa memutus sesi aktif, OpenVPN `push "topology subnet"`, format pool `accel-ppp` (`A.B.C.D-H`) & `accel-cmd -H 127.0.0.1`, DHCPv6 multicast `ff02::1:2`, ACL `addresses=` per community SNMP, dan `/ping` non-blocking.
+- **L2 RoMON (`v0.6.x`)**:
+  - Mendukung **RoMON** (`EtherType 0x88BF`) dua arah untuk discovery & ping antar router MikroTik/OpenROS melalui WinBox 4 (**Tools → RoMON**), WebFig, REST (`/rest/tool/romon/discover`), dan CLI (`/tool romon set enabled=yes id=...`).
 - **Public-IP Hardening (`v0.5.0`–`v0.5.9`)**:
   - Akun `root` SSH terkunci permanen (`/sbin/nologin` + Dropbear `-w`); blank password (`-B`) otomatis dimatikan begitu password `admin` diset.
   - Shell escape (`!cmd` / `sh`) dimatikan secara default (opt-in hanya via `/rw/etc/openros/allow-shell-escape`); gunakan perintah native live-stream PTY: `/ping`, `/traceroute`, `/tool iperf3 <host> [time=10] [parallel=4]`.

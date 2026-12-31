@@ -753,7 +753,12 @@ fn exec_crun_start(spec: &ContainerSpec) -> Result<(), String> {
         .try_clone()
         .map_err(|e| format!("clone container.log handle: {e}"))?;
 
-    let pid_file = format!("{CRUN_ROOT}/{cname}.pid");
+    // [I-02] Store PID files outside `CRUN_ROOT` (`/run/crun`) because `crun --root /run/crun list`
+    // treats every entry inside `CRUN_ROOT` as a container directory and fails on `*.pid` files.
+    let pid_dir = "/run/openros-crun-pids";
+    let _ = fs::create_dir_all(pid_dir);
+    let _ = fs::remove_file(format!("{CRUN_ROOT}/{cname}.pid"));
+    let pid_file = format!("{pid_dir}/{cname}.pid");
     let status = Command::new(crun)
         .args([
             "--root",

@@ -426,11 +426,11 @@ pub fn apply_accel_ppp(snap: &StateSnapshot) -> Result<bool, String> {
         return Ok(true);
     }
 
-    // If accel-pppd is already running, reload gracefully via accel-cmd without dropping subscribers!
+    // [F-41] Always pass `-H 127.0.0.1` so accel-cmd works even without /etc/hosts
     if is_accel_running()
         && Path::new(ACCEL_CMD_BIN).exists()
         && Command::new(ACCEL_CMD_BIN)
-            .args(["reload"])
+            .args(["-H", "127.0.0.1", "reload"])
             .status()
             .is_ok_and(|s| s.success())
     {
@@ -530,6 +530,8 @@ pub fn list_accel_sessions() -> Vec<PppActiveSession> {
     }
     let Ok(out) = Command::new(ACCEL_CMD_BIN)
         .args([
+            "-H",
+            "127.0.0.1",
             "show",
             "sessions",
             "ifname,username,calling-sid,ip,rate-limit,type,state,uptime",
@@ -555,9 +557,9 @@ pub fn terminate_accel_session(selector: &str) -> Result<(), String> {
     }
     let clean = selector.strip_prefix("*ACCEL_").unwrap_or(selector);
     let args = if clean.starts_with("ppp") {
-        vec!["terminate", "if", clean]
+        vec!["-H", "127.0.0.1", "terminate", "if", clean]
     } else {
-        vec!["terminate", "username", clean]
+        vec!["-H", "127.0.0.1", "terminate", "username", clean]
     };
     let out = Command::new(ACCEL_CMD_BIN)
         .args(&args)
@@ -575,8 +577,10 @@ pub fn run_accel_cmd(args: &[&str]) -> Result<String, String> {
     if !Path::new(ACCEL_CMD_BIN).exists() {
         return Err("accel-cmd not installed".into());
     }
+    let mut full_args = vec!["-H", "127.0.0.1"];
+    full_args.extend_from_slice(args);
     let out = Command::new(ACCEL_CMD_BIN)
-        .args(args)
+        .args(&full_args)
         .output()
         .map_err(|e| format!("failed to run accel-cmd: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();

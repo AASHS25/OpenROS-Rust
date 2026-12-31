@@ -172,6 +172,26 @@ pub async fn serve_udp(
     max_packets: Option<usize>,
 ) -> std::io::Result<()> {
     let sock = UdpSocket::bind(bind_addr).await?;
+    // [G-14] Join IPv6 All_DHCP_Relay_Agents_and_Servers multicast group (ff02::1:2)
+    // on all active Linux interfaces so real DHCPv6 SOLICIT packets are received.
+    if bind_addr.is_ipv6() {
+        let mcast = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
+        let _ = sock.join_multicast_v6(&mcast, 0);
+        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                if name == "lo" {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read_to_string(ent.path().join("ifindex"))
+                    && let Ok(ifidx) = raw.trim().parse::<u32>()
+                    && ifidx > 0
+                {
+                    let _ = sock.join_multicast_v6(&mcast, ifidx);
+                }
+            }
+        }
+    }
     let mut buf = [0u8; 1500];
     let mut handled = 0usize;
     loop {

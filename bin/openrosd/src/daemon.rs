@@ -587,18 +587,36 @@ fn sync_runtime_services(rt: &SharedRuntime) {
             .and_then(|r| r.get("note"))
             .cloned()
             .unwrap_or_default();
-        let mut communities: Vec<String> = snap
-            .generic_tables
-            .get("snmp/community")
-            .map(|rows| {
-                rows.iter()
-                    .filter(|r| r.get("disabled").map(String::as_str) != Some("yes"))
-                    .filter_map(|r| r.get("name").cloned())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if communities.is_empty() {
+        let comm_rows = snap.generic_tables.get("snmp/community");
+        let mut communities: Vec<String> = Vec::new();
+        let mut community_addresses: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(rows) = comm_rows
+            && !rows.is_empty()
+        {
+            for r in rows {
+                if r.get("disabled").map(String::as_str) == Some("yes") {
+                    continue;
+                }
+                if let Some(name) = r.get("name").filter(|s| !s.is_empty()) {
+                    communities.push(name.clone());
+                    let cidrs: Vec<String> = r
+                        .get("addresses")
+                        .map(|s| {
+                            s.split(',')
+                                .map(str::trim)
+                                .filter(|c| !c.is_empty() && *c != "0.0.0.0/0" && *c != "::/0")
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !cidrs.is_empty() {
+                        community_addresses.insert(name.clone(), cidrs);
+                    }
+                }
+            }
+        } else {
+            // [G-18] Only fall back to "public" when no communities are configured at all;
+            // disabling all configured communities must leave `communities` empty.
             communities.push("public".into());
         }
         let aliases = collect_iface_aliases(&snap);
@@ -614,6 +632,7 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         st.enabled = enabled;
         st.live_linux_metrics = true;
         st.communities = communities;
+        st.community_addresses = community_addresses;
         st.sys_name = snap.identity.clone();
         st.sys_contact = contact;
         st.sys_location = location;
@@ -1253,9 +1272,11 @@ pub fn run_unified_daemon(
     engine: Engine<Box<dyn SystemBackend>>,
     socket_path: &Path,
 ) -> Result<(), String> {
-    // Apply firewall rules, QoS, IPsec, and VPN/PPP services on daemon startup
+    // Apply firewall rules, IP/IPv6 sysctl settings, QoS, IPsec, and VPN/PPP services on daemon startup
     {
         let boot_snap = engine.backend().snapshot();
+        // [J-03] Re-apply saved /ip/settings and /ipv6/settings sysctls on boot
+        openros_engine::apply_ip_and_ipv6_settings_from_snapshot(&boot_snap);
         let _ = openros_firewall::apply_nftables(&boot_snap);
         // [D-06] Re-apply Simple Queue / Queue Tree via unified QoS compiler at boot
         let _ = openros_engine::apply_qos_from_snapshot(&boot_snap);
@@ -1335,24 +1356,44 @@ pub fn run_unified_daemon(
                     let g = shared_rec.engine.lock().expect("engine mutex poisoned");
                     g.revision()
                 };
+                let mut last_resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+                let mut tick = 0u32;
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
+                    tick = tick.wrapping_add(1);
                     let cur_rev = {
                         let g = shared_rec.engine.lock().expect("engine mutex poisoned");
                         g.revision()
                     };
-                    if cur_rev != last_rev {
+                    // [G-08] Detect DHCP client `use-peer-dns` updates to /etc/resolv.conf
+                    let resolv_changed = if tick % 8 == 0 {
+                        let cur_resolv =
+                            std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+                        if cur_resolv != last_resolv {
+                            last_resolv = cur_resolv;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if cur_rev != last_rev || resolv_changed {
                         sync_runtime_services(&shared_rec);
-                        reconcile_tcp_listeners(
-                            &shared_rec,
-                            &tls_rec,
-                            &mut winbox_slot,
-                            &mut www_slot,
-                            &mut www_ssl_slot,
-                            &mut api_slot,
-                            &mut api_ssl_slot,
-                        );
-                        last_rev = cur_rev;
+                        if cur_rev != last_rev {
+                            reconcile_tcp_listeners(
+                                &shared_rec,
+                                &tls_rec,
+                                &mut winbox_slot,
+                                &mut www_slot,
+                                &mut www_ssl_slot,
+                                &mut api_slot,
+                                &mut api_ssl_slot,
+                            );
+                            last_rev = cur_rev;
+                        }
+                        last_resolv =
+                            std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
                     }
                 }
             });
@@ -2059,6 +2100,88 @@ fn is_read_only_cli_line(line: &str) -> bool {
     !has_mutating
 }
 
+/// [H-15] Execute `/ping` or `/tool traceroute` outside the engine mutex so concurrent
+/// management sessions and DNS queries are never blocked.
+fn run_nonblocking_ping_or_trace(line: &str) -> Result<String, String> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    if toks.is_empty() {
+        return Err("empty command".into());
+    }
+    let (is_trace, rest) = match toks.first().copied() {
+        Some("/ping" | "ping" | "/tool/ping") => (false, &toks[1..]),
+        Some("/tool/traceroute") => (true, &toks[1..]),
+        Some("/tool") if toks.get(1) == Some(&"ping") => (false, &toks[2..]),
+        Some("/tool") if toks.get(1) == Some(&"traceroute") => (true, &toks[2..]),
+        _ => return Err("not a ping/traceroute command".into()),
+    };
+    let mut host: Option<String> = None;
+    let mut count: u32 = 4;
+    let mut size: Option<u32> = None;
+    let mut iface: Option<String> = None;
+    let mut max_hops: u32 = 15;
+    for &t in rest {
+        if let Some((k, v)) = t.split_once('=') {
+            let v = v.trim_matches('"');
+            match k {
+                "address" => host = Some(v.to_string()),
+                "count" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        count = n.clamp(1, 20);
+                    }
+                }
+                "size" => size = v.parse::<u32>().ok(),
+                "interface" | "src-address" => iface = Some(v.to_string()),
+                "max-hops" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        max_hops = n.clamp(1, 30);
+                    }
+                }
+                _ => {}
+            }
+        } else if host.is_none() {
+            host = Some(t.trim_matches('"').to_string());
+        }
+    }
+    let host = host.ok_or_else(|| {
+        if is_trace {
+            "usage: /tool traceroute <address> [max-hops=15]".to_string()
+        } else {
+            "usage: /ping <address> [count=4]".to_string()
+        }
+    })?;
+    let output = if is_trace {
+        let mut cmd = std::process::Command::new("traceroute");
+        cmd.args(["-n", "-w", "2", "-q", "1", "-m", &max_hops.to_string()]);
+        if let Some(ref i) = iface {
+            cmd.args(["-i", i]);
+        }
+        cmd.arg(&host)
+            .output()
+            .map_err(|e| format!("failed to run traceroute: {e}"))?
+    } else {
+        let deadline = (count * 2 + 2).min(30);
+        let mut cmd = std::process::Command::new("ping");
+        cmd.args(["-c", &count.to_string(), "-W", "2", "-w", &deadline.to_string()]);
+        if let Some(sz) = size {
+            cmd.args(["-s", &sz.clamp(16, 1472).to_string()]);
+        }
+        if let Some(ref i) = iface {
+            cmd.args(["-I", i]);
+        }
+        cmd.arg(&host)
+            .output()
+            .map_err(|e| format!("failed to run ping: {e}"))?
+    };
+    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+    if !output.stderr.is_empty() {
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    if text.is_empty() {
+        text = format!("{} {host}: no response\n", if is_trace { "traceroute" } else { "ping" });
+    }
+    Ok(text)
+}
+
 async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRuntime>) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
@@ -2163,6 +2286,55 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                             .collect(),
                     }
                 } else {
+                // [H-15] Run blocking external ping/traceroute outside the engine mutex so
+                // concurrent CLI, REST, WinBox, and DNS queries never freeze.
+                let trimmed_cmd = req.line.trim();
+                let is_ping_or_trace = trimmed_cmd.starts_with("/ping ")
+                    || trimmed_cmd.starts_with("ping ")
+                    || trimmed_cmd.starts_with("/tool/ping ")
+                    || trimmed_cmd.starts_with("/tool ping ")
+                    || trimmed_cmd.starts_with("/tool/traceroute ")
+                    || trimmed_cmd.starts_with("/tool traceroute ");
+                if is_ping_or_trace {
+                    let cmd_owned = trimmed_cmd.to_string();
+                    let res = tokio::task::spawn_blocking(move || {
+                        run_nonblocking_ping_or_trace(&cmd_owned)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                    let eng = shared.engine.lock().expect("engine mutex poisoned");
+                    let prompt = eng.prompt_for_context(&req.actor, &session_ctx);
+                    let safe_mode = eng.safe_mode_active();
+                    let backend = format!("{} (unified daemon)", eng.backend().backend_name());
+                    let ifaces = eng
+                        .backend()
+                        .list_interfaces()
+                        .into_iter()
+                        .map(|i| i.name)
+                        .collect();
+                    match res {
+                        Ok(text) => IpcResponse {
+                            ok: true,
+                            text,
+                            error: String::new(),
+                            prompt,
+                            backend,
+                            safe_mode,
+                            context: session_ctx.clone(),
+                            interfaces: ifaces,
+                        },
+                        Err(e) => IpcResponse {
+                            ok: false,
+                            text: String::new(),
+                            error: e,
+                            prompt,
+                            backend,
+                            safe_mode,
+                            context: session_ctx.clone(),
+                            interfaces: ifaces,
+                        },
+                    }
+                } else {
                 let mut eng = shared.engine.lock().expect("engine mutex poisoned");
                 let prev_rev = eng.revision();
                 let res =
@@ -2200,6 +2372,7 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                         context: session_ctx.clone(),
                         interfaces: ifaces,
                     },
+                }
                 }
                 }
             }

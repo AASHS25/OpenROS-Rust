@@ -78,6 +78,8 @@ pub struct SnmpState {
     pub enabled: bool,
     pub live_linux_metrics: bool,
     pub communities: Vec<String>,
+    /// [G-17] Optional per-community allowed client IP/CIDR list (empty = allow all).
+    pub community_addresses: std::collections::BTreeMap<String, Vec<String>>,
     pub sys_name: String,
     pub sys_descr: String,
     pub sys_contact: String,
@@ -114,6 +116,7 @@ impl Default for SnmpState {
             enabled: false,
             live_linux_metrics: false,
             communities: vec!["public".into()],
+            community_addresses: std::collections::BTreeMap::new(),
             sys_name: "OpenROS".into(),
             sys_descr: format!(
                 "RouterOS OpenROS-Rust {} (Linux 7.3 LTS)",
@@ -1294,8 +1297,71 @@ fn encode_vb(oid: &[u32], val: &SnmpVal) -> Vec<u8> {
     ber_tlv(0x30, &vb)
 }
 
+fn snmp_peer_matches_cidr(peer: std::net::IpAddr, cidr: &str) -> bool {
+    let cidr = cidr.trim();
+    if cidr.is_empty() || cidr == "0.0.0.0/0" || cidr == "::/0" {
+        return true;
+    }
+    let peer = match peer {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        other => other,
+    };
+    let (net_s, pfx_opt) = match cidr.split_once('/') {
+        Some((n, p)) => (n.trim(), Some(p.trim())),
+        None => (cidr, None),
+    };
+    let Ok(net_ip) = net_s.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match (peer, net_ip) {
+        (std::net::IpAddr::V4(p4), std::net::IpAddr::V4(n4)) => {
+            let pfx: u32 = match pfx_opt {
+                Some(ps) => match ps.parse::<u32>() {
+                    Ok(v) if v <= 32 => v,
+                    _ => return false,
+                },
+                None => 32,
+            };
+            let mask = if pfx == 0 {
+                0u32
+            } else {
+                u32::MAX.checked_shl(32 - pfx).unwrap_or(0)
+            };
+            (u32::from(p4) & mask) == (u32::from(n4) & mask)
+        }
+        (std::net::IpAddr::V6(p6), std::net::IpAddr::V6(n6)) => {
+            let pfx: u32 = match pfx_opt {
+                Some(ps) => match ps.parse::<u32>() {
+                    Ok(v) if v <= 128 => v,
+                    _ => return false,
+                },
+                None => 128,
+            };
+            let mask = if pfx == 0 {
+                0u128
+            } else {
+                u128::MAX.checked_shl(128 - pfx).unwrap_or(0)
+            };
+            (u128::from(p6) & mask) == (u128::from(n6) & mask)
+        }
+        _ => false,
+    }
+}
+
 /// Process a single SNMPv1/v2c UDP request packet and return the encoded GetResponse packet.
 pub fn handle_snmp_packet(req: &[u8], state: &SnmpState) -> Option<Vec<u8>> {
+    handle_snmp_packet_from(req, state, None)
+}
+
+/// Process a single SNMPv1/v2c UDP request packet with source IP ACL enforcement (`[G-17]`).
+pub fn handle_snmp_packet_from(
+    req: &[u8],
+    state: &SnmpState,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Option<Vec<u8>> {
     if !state.enabled {
         return None;
     }
@@ -1319,6 +1385,14 @@ pub fn handle_snmp_packet(req: &[u8], state: &SnmpState) -> Option<Vec<u8>> {
     }
     let community = std::str::from_utf8(comm_body).ok()?;
     if !state.communities.iter().any(|c| c == community) {
+        return None;
+    }
+    if let Some(ip) = peer_ip
+        && !ip.is_loopback()
+        && let Some(allowed) = state.community_addresses.get(community)
+        && !allowed.is_empty()
+        && !allowed.iter().any(|c| snmp_peer_matches_cidr(ip, c))
+    {
         return None;
     }
     let (pdu_tag, pdu_body) = read_tlv(seq_body, &mut spos)?;
@@ -1565,7 +1639,7 @@ pub async fn serve_udp(
             }
             st.clone()
         };
-        if let Some(resp) = handle_snmp_packet(&buf[..n], &snap) {
+        if let Some(resp) = handle_snmp_packet_from(&buf[..n], &snap, Some(peer.ip())) {
             let _ = sock.send_to(&resp, peer).await;
         }
         handled += 1;
