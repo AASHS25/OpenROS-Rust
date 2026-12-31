@@ -8,10 +8,11 @@
 
 **OpenROS-Rust** is a high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly). It is inspired by and compatible with [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS), and includes adapted schema data and a disk-creation script under the MIT License (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
-> **Website & Dokumentasi Resmi**
+> **Website, Dokumentasi & Companion App**
 > - **Website**: https://dionipe.github.io/OpenROS-Rust
 > - **Dokumentasi / User Guide (Online)**: https://dionipe.github.io/OpenROS-Rust/docs.html
 > - **User Guide (Markdown)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+> - **OpenROS Desk (Pure Rust GUI Client)**: https://github.com/dionipe/OpenROS-Desk
 > - **Releases (ISO, `.qcow2` & `.orospkg`)**: https://github.com/dionipe/OpenROS-Rust/releases/latest
 
 ## Goals
