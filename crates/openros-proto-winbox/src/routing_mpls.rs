@@ -376,7 +376,7 @@ pub(crate) fn handle_bgp_instances<B: SystemBackend>(
             sync_frr_if_live(&g);
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -594,7 +594,7 @@ pub(crate) fn handle_bgp_templates<B: SystemBackend>(
             sync_frr_if_live(&g);
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -889,7 +889,7 @@ pub(crate) fn handle_bgp_connections<B: SystemBackend>(
             sync_frr_if_live(&g);
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -956,7 +956,7 @@ pub(crate) fn handle_bgp_sessions<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -1078,7 +1078,7 @@ pub(crate) fn handle_bgp_vpn<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -1237,7 +1237,7 @@ pub(crate) fn handle_routing_filter_rules<B: SystemBackend>(
             sync_frr_if_live(&g);
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -1455,7 +1455,7 @@ pub(crate) fn handle_mpls_ldp_instances<B: SystemBackend>(
             sync_frr_if_live(&g);
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -1627,7 +1627,7 @@ pub(crate) fn handle_mpls_ldp_interfaces<B: SystemBackend>(
             sync_frr_if_live(&g);
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -1740,7 +1740,7 @@ pub(crate) fn handle_mpls_ldp_neighbors<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -1863,7 +1863,7 @@ pub(crate) fn handle_mpls_ldp_filters<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -2002,7 +2002,7 @@ pub(crate) fn handle_mpls_interfaces<B: SystemBackend>(
             sync_frr_if_live(&g);
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -2094,7 +2094,7 @@ pub(crate) fn handle_mpls_mappings<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }
 
@@ -2204,6 +2204,6 @@ pub(crate) fn handle_mpls_mangle<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => crate::windows::fallback_reply(msg, cmd),
     }
 }

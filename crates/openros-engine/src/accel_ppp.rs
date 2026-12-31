@@ -177,7 +177,7 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
             .unwrap_or_else(|| "openros-radius-secret".into());
         rad_servers.push(("127.0.0.1".into(), um_secret, 1812, 1813));
     }
-    let radius_active = use_radius || !rad_servers.is_empty();
+    let radius_active = use_radius;
 
     let first_srv = servers.first().copied();
     let def_prof = first_srv
@@ -353,7 +353,18 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
         conf.push_str("\n[radius]\n");
         conf.push_str("dictionary=/usr/share/accel-ppp/radius/dictionary\n");
         conf.push_str(&format!("nas-identifier={}\n", snap.identity));
-        conf.push_str(&format!("nas-ip-address={local_ip}\n"));
+        // [T-06] Only bind `nas-ip-address` when `local_ip` is actually assigned to a local
+        // interface on this router; otherwise let the kernel choose the real outgoing source IP.
+        let local_ip_assigned = snap.addresses.iter().any(|a| {
+            !a.disabled
+                && a.address
+                    .split('/')
+                    .next()
+                    .is_some_and(|ip| ip.trim().parse::<Ipv4Addr>().ok() == Some(local_ip))
+        });
+        if local_ip_assigned {
+            conf.push_str(&format!("nas-ip-address={local_ip}\n"));
+        }
         for (addr, sec, ap, cp) in &rad_servers {
             conf.push_str(&format!(
                 "server={addr},{sec},auth-port={ap},acct-port={cp},req-limit=50,fail-timeout=0,max-fail=10,weight=1\n"

@@ -25,6 +25,46 @@ fn escape_q(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// [C-06] Never silently return "ok" for unhandled mutating WinBox commands.
+pub(crate) fn fallback_reply(msg: &M2Message, cmd: u32) -> M2Message {
+    if matches!(
+        cmd,
+        STD_ADD | STD_SET | STD_REMOVE | STD_MOVE | STD_ITEM_SET
+    ) {
+        error_reply(msg, ERR_UNSUPPORTED, "operation not supported by this window")
+    } else {
+        base_reply(msg)
+    }
+}
+
+fn reject_with_to_code(s: &str) -> Option<u32> {
+    match s {
+        "icmp-network-unreachable" => Some(0),
+        "icmp-host-unreachable" => Some(1),
+        "icmp-protocol-unreachable" => Some(2),
+        "icmp-port-unreachable" => Some(3),
+        "icmp-net-prohibited" => Some(4),
+        "icmp-host-prohibited" => Some(5),
+        "tcp-reset" => Some(6),
+        "icmp-admin-prohibited" => Some(7),
+        _ => None,
+    }
+}
+
+fn code_to_reject_with(c: u32) -> &'static str {
+    match c {
+        0 => "icmp-network-unreachable",
+        1 => "icmp-host-unreachable",
+        2 => "icmp-protocol-unreachable",
+        3 => "icmp-port-unreachable",
+        4 => "icmp-net-prohibited",
+        5 => "icmp-host-prohibited",
+        6 => "tcp-reset",
+        7 => "icmp-admin-prohibited",
+        _ => "icmp-port-unreachable",
+    }
+}
+
 fn action_to_code(action: &str) -> Option<u32> {
     match action {
         "accept" => Some(0),
@@ -467,7 +507,7 @@ pub(crate) fn handle_firewall_layer7<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -757,7 +797,7 @@ pub(crate) fn handle_bridge_settings<B: SystemBackend>(
             encode_ct(&mut rep, &ct);
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -1031,6 +1071,11 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         if let Some(lp) = r.params.get("log-prefix") {
             o.add_string(0x2D, lp);
         }
+        if let Some(rw) = r.params.get("reject-with")
+            && let Some(code) = reject_with_to_code(rw)
+        {
+            o.add_u32(0x53, code);
+        }
         o.add_bool(STD_DISABLED, r.disabled);
         if !r.comment.is_empty() {
             o.add_string(STD_COMMENT, &r.comment);
@@ -1062,6 +1107,7 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
                     | 0x29
                     | 0x2D
                     | 0x32..=0x35
+                    | 0x53
                     | 0x59
                     | 0x5A
                     | 0x62
@@ -1247,8 +1293,15 @@ pub(crate) fn handle_firewall<B: SystemBackend>(
         if let Some(log_b) = msg.get_bool(0x80) {
             parts.push(format!("log={}", if log_b { "yes" } else { "no" }));
         }
-        if let Some(lp) = msg.get_text(0x2D).filter(|s| !s.is_empty()) {
-            parts.push(format!("log-prefix=\"{}\"", escape_q(&lp)));
+        if let Some(rw_code) = msg.get_u32(0x53) {
+            parts.push(format!("reject-with={}", code_to_reject_with(rw_code)));
+        }
+        if let Some(lp) = msg.get_text(0x2D) {
+            if lp.is_empty() {
+                parts.push("log-prefix=".into());
+            } else {
+                parts.push(format!("log-prefix=\"{}\"", escape_q(&lp)));
+            }
         }
         Ok(())
     };
@@ -4077,7 +4130,7 @@ pub(crate) fn handle_dns_settings<B: SystemBackend>(
         }
         STD_LIST => list_reply(msg, Vec::new()),
         STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -4378,28 +4431,102 @@ pub(crate) fn handle_scheduler<B: SystemBackend>(
             }
             list_reply(msg, objs)
         }
-        STD_REMOVE => {
-            let Some(id) = msg.get_u32(STD_ID) else {
+        STD_ADD => {
+            let name = msg
+                .get_text(STD_NAME)
+                .or_else(|| msg.get_text(0x66))
+                .unwrap_or_else(|| "schedule1".into());
+            let mut parts = vec![format!("name=\"{}\"", escape_q(&name))];
+            if let Some(ev) = msg.get_text(0x12D).filter(|s| !s.is_empty()) {
+                parts.push(format!("on-event=\"{}\"", escape_q(&ev)));
+            }
+            if let Some(iv) = msg.get_u32(0x12E).filter(|&v| v > 0) {
+                parts.push(format!("interval={iv}s"));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            match guard.execute(
+                &format!("/system scheduler add {}", parts.join(" ")),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
                 return error_reply(msg, ERR_NO_ITEM, "Missing scheduler id");
-            };
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let rows = guard.backend().list_generic("system/scheduler");
-            let Some(row) = rows
-                .iter()
-                .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
-            else {
-                return error_reply(msg, ERR_NO_ITEM, "Schedule not found");
-            };
-            let rid = row.get(".id").cloned().unwrap_or_default();
-            if let Err(e) =
-                guard.execute(&format!("/system scheduler remove {rid}"), &session.username)
-            {
-                return error_reply(msg, ERR_FAILED, &e);
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Schedule not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(name) = msg.get_text(STD_NAME).or_else(|| msg.get_text(0x66)) {
+                    parts.push(format!("name=\"{}\"", escape_q(&name)));
+                }
+                if let Some(ev) = msg.get_text(0x12D) {
+                    parts.push(format!("on-event=\"{}\"", escape_q(&ev)));
+                }
+                if let Some(iv) = msg.get_u32(0x12E) {
+                    parts.push(format!("interval={iv}s"));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = guard.execute(
+                        &format!("/system scheduler set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            if ids.is_empty() {
+                return error_reply(msg, ERR_NO_ITEM, "Missing scheduler id");
+            }
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let rows = guard.backend().list_generic("system/scheduler");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Schedule not found");
+                };
+                if let Err(e) =
+                    guard.execute(&format!("/system scheduler remove {rid}"), &session.username)
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
             }
             base_reply(msg)
         }
         STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -4682,7 +4809,7 @@ pub(crate) fn handle_logging_actions<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -4792,7 +4919,77 @@ pub(crate) fn handle_logging_rules<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
-        _ => base_reply(msg),
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("system/logging");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s).saturating_add(10) == id || stable_obj_id(s) == id)
+                        .then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Logging rule not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(arr) = msg.get_u32_array(0x01) {
+                    let topics = arr
+                        .iter()
+                        .filter_map(|tid| {
+                            if *tid == 0 {
+                                Some("all")
+                            } else {
+                                ROUTEROS_LOG_TOPICS
+                                    .iter()
+                                    .find(|(k, _)| k == tid)
+                                    .map(|(_, n)| *n)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if !topics.is_empty() {
+                        parts.push(format!("topics={topics}"));
+                    }
+                }
+                if let Some(pfx) = msg.get_text(0x03) {
+                    parts.push(format!("prefix=\"{}\"", escape_q(&pfx)));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = g.execute(
+                        &format!("/system logging set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("system/logging");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s).saturating_add(10) == id || stable_obj_id(s) == id)
+                        .then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Logging rule not found");
+                };
+                if let Err(e) = g.execute(
+                    &format!("/system logging remove {rid}"),
+                    &session.username,
+                ) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -4861,7 +5058,7 @@ pub(crate) fn handle_dns_cache<B: SystemBackend>(
             let _ = g.execute("/ip dns cache flush", &session.username);
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -5031,7 +5228,7 @@ pub(crate) fn handle_dns_adlist<B: SystemBackend>(
             let _ = g.execute("/ip dns adlist reload", &session.username);
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -5122,6 +5319,52 @@ pub(crate) fn handle_dns_forwarders<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ip/dns/forwarders");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "DNS forwarder not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(name) = msg.get_text(STD_NAME) {
+                    parts.push(format!("name=\"{}\"", escape_q(&name)));
+                }
+                let mut srvs = Vec::new();
+                for (k, v) in &msg.fields {
+                    if *k == 0x03
+                        && let crate::m2::M2Value::MsgArray(arr) = v
+                    {
+                        for item in arr {
+                            if let Some(u) = item.get_u32(0xFEFF20) {
+                                srvs.push(le_u32_to_ipv4(u).to_string());
+                            } else if let Some(s) = item.get_text(0xFEFF26) {
+                                srvs.push(s);
+                            }
+                        }
+                    }
+                }
+                if !srvs.is_empty() {
+                    parts.push(format!("dns-servers=\"{}\"", srvs.join(",")));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = g.execute(
+                        &format!("/ip dns forwarders set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
         STD_REMOVE => {
             let ids = msg.get_target_ids();
             let mut g = engine.lock().expect("engine mutex poisoned");
@@ -5143,7 +5386,7 @@ pub(crate) fn handle_dns_forwarders<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -5250,7 +5493,7 @@ pub(crate) fn handle_files<B: SystemBackend>(
             base_reply(msg)
         }
         STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -5866,7 +6109,7 @@ pub(crate) fn handle_wireguard_peers<B: SystemBackend>(
             rep
         }
         STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -6507,7 +6750,7 @@ pub(crate) fn handle_simple_queues<B: SystemBackend>(
             rep.add_u32(0x02, 0);
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -6809,7 +7052,7 @@ pub(crate) fn handle_queue_types<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -7138,7 +7381,7 @@ pub(crate) fn handle_queue_tree<B: SystemBackend>(
             rep.add_u32(0x02, 0);
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -7286,7 +7529,7 @@ pub(crate) fn handle_ntp_client<B: SystemBackend>(
         1 => base_reply(msg), // Reset Drift
         STD_LIST => list_reply(msg, Vec::new()),
         STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -7369,7 +7612,7 @@ pub(crate) fn handle_ntp_servers<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -7475,7 +7718,7 @@ pub(crate) fn handle_disks<B: SystemBackend>(
             rep
         }
         STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -7787,7 +8030,7 @@ pub(crate) fn handle_resources_rps<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -7844,7 +8087,7 @@ pub(crate) fn handle_bgp_connections<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -7897,7 +8140,7 @@ pub(crate) fn handle_routing_filters<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -7982,7 +8225,59 @@ pub(crate) fn handle_routing_tables<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
-        _ => base_reply(msg),
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("routing/table");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Routing table not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(name) = msg.get_text(STD_NAME) {
+                    parts.push(format!("name=\"{}\"", escape_q(&name)));
+                }
+                if let Some(fib) = msg.get_bool(0x02) {
+                    parts.push(format!("fib={}", if fib { "yes" } else { "no" }));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = g.execute(
+                        &format!("/routing table set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("routing/table");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Routing table not found");
+                };
+                if let Err(e) = g.execute(
+                    &format!("/routing table remove {rid}"),
+                    &session.username,
+                ) {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -8265,7 +8560,7 @@ pub(crate) fn handle_torch<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -8388,21 +8683,93 @@ pub(crate) fn handle_routing_rules<B: SystemBackend>(
             }
             list_reply(msg, objs)
         }
-        STD_REMOVE => {
-            if let Some(id) = msg.get_u32(STD_ID) {
-                let mut g = engine.lock().expect("engine mutex poisoned");
-                let rows = g.backend().list_generic("routing/rule");
-                if let Some(row) = rows
-                    .iter()
-                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
-                    && let Some(rid) = row.get(".id").cloned()
+        STD_ADD => {
+            let mut parts = Vec::new();
+            let act = match msg.get_u32(0x07).unwrap_or(0) {
+                1 => "drop",
+                2 => "unreachable",
+                3 => "lookup-only-in-table",
+                _ => "lookup",
+            };
+            parts.push(format!("action={act}"));
+            if let Some(tbl) = msg.get_text(STD_NAME).filter(|s| !s.is_empty()) {
+                parts.push(format!("table=\"{}\"", escape_q(&tbl)));
+            }
+            if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+            }
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            match g.execute(
+                &format!("/routing rule add {}", parts.join(" ")),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("routing/rule");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Routing rule not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(act_code) = msg.get_u32(0x07) {
+                    let act = match act_code {
+                        1 => "drop",
+                        2 => "unreachable",
+                        3 => "lookup-only-in-table",
+                        _ => "lookup",
+                    };
+                    parts.push(format!("action={act}"));
+                }
+                if let Some(tbl) = msg.get_text(STD_NAME) {
+                    parts.push(format!("table=\"{}\"", escape_q(&tbl)));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = g.execute(
+                        &format!("/routing rule set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
                 {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("routing/rule");
+            for &id in &ids {
+                if let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) {
                     let _ = g.execute(&format!("/routing rule remove {rid}"), &session.username);
                 }
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -8821,7 +9188,7 @@ pub(crate) fn handle_bridge_vlans<B: SystemBackend>(
             rep
         }
         STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -9210,7 +9577,7 @@ pub(crate) fn handle_ipv6_firewall_table<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -9358,7 +9725,7 @@ pub(crate) fn handle_system_clock<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -9416,7 +9783,7 @@ pub(crate) fn handle_system_note<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -9521,7 +9888,7 @@ pub(crate) fn handle_system_watchdog<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -9591,7 +9958,7 @@ pub(crate) fn handle_snmp_settings<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -9659,6 +10026,35 @@ pub(crate) fn handle_snmp_communities<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("snmp/community");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "SNMP community not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(name) = msg.get_text(0x05) {
+                    parts.push(format!("name=\"{}\"", escape_q(&name)));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = g.execute(
+                        &format!("/snmp community set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
         STD_REMOVE => {
             let ids = msg.get_target_ids();
             let mut g = engine.lock().expect("engine mutex poisoned");
@@ -9680,7 +10076,7 @@ pub(crate) fn handle_snmp_communities<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -10004,7 +10400,7 @@ pub(crate) fn handle_certificates<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -10162,6 +10558,47 @@ pub(crate) fn handle_netwatch<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("tool/netwatch");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Netwatch entry not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(host) = extract_tool_target(msg, 0x0A) {
+                    parts.push(format!("host={host}"));
+                }
+                if let Some(n) = msg.get_text(STD_NAME) {
+                    parts.push(format!("name=\"{}\"", escape_q(&n)));
+                }
+                if let Some(p) = msg.get_u32(0x32).filter(|&p| p > 0) {
+                    parts.push(format!("port={p}"));
+                }
+                if let Some(up) = msg.get_text(0x19) {
+                    parts.push(format!("up-script=\"{}\"", escape_q(&up)));
+                }
+                if let Some(dn) = msg.get_text(0x1A) {
+                    parts.push(format!("down-script=\"{}\"", escape_q(&dn)));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = g.execute(
+                        &format!("/tool netwatch set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
+                {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
         STD_REMOVE => {
             let ids = msg.get_target_ids();
             let mut g = engine.lock().expect("engine mutex poisoned");
@@ -10183,7 +10620,7 @@ pub(crate) fn handle_netwatch<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -10461,7 +10898,7 @@ pub(crate) fn handle_ping_tool(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -10683,7 +11120,7 @@ pub(crate) fn handle_traceroute_tool(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -10722,15 +11159,76 @@ pub(crate) fn handle_ipv6_address_lists<B: SystemBackend>(
             }
             list_reply(msg, objs)
         }
-        STD_REMOVE => {
-            if let Some(id) = msg.get_u32(STD_ID) {
-                let mut g = engine.lock().expect("engine mutex poisoned");
-                let rows = g.backend().list_generic("ipv6/firewall/address-list");
-                if let Some(row) = rows
-                    .iter()
-                    .find(|r| r.get(".id").map(|s| stable_obj_id(s) == id).unwrap_or(false))
-                    && let Some(rid) = row.get(".id").cloned()
+        STD_ADD => {
+            let Some(list) = msg.get_text(0x00FE_0010).filter(|s| !s.is_empty()) else {
+                return error_reply(msg, ERR_FAILED, "Missing list name");
+            };
+            let Some(addr) = msg.get_text(0x01).filter(|s| !s.is_empty()) else {
+                return error_reply(msg, ERR_FAILED, "Missing IPv6 address");
+            };
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            match g.execute(
+                &format!(
+                    "/ipv6 firewall address-list add list=\"{}\" address={addr}",
+                    escape_q(&list)
+                ),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_SET => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ipv6/firewall/address-list");
+            for &id in &ids {
+                let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) else {
+                    return error_reply(msg, ERR_NO_ITEM, "IPv6 address-list entry not found");
+                };
+                let mut parts = Vec::new();
+                if let Some(list) = msg.get_text(0x00FE_0010) {
+                    parts.push(format!("list=\"{}\"", escape_q(&list)));
+                }
+                if let Some(addr) = msg.get_text(0x01) {
+                    parts.push(format!("address={addr}"));
+                }
+                if let Some(dis) = msg.get_bool(STD_DISABLED) {
+                    parts.push(format!("disabled={}", if dis { "yes" } else { "no" }));
+                }
+                if !parts.is_empty()
+                    && let Err(e) = g.execute(
+                        &format!("/ipv6 firewall address-list set {rid} {}", parts.join(" ")),
+                        &session.username,
+                    )
                 {
+                    return error_reply(msg, ERR_FAILED, &e);
+                }
+            }
+            base_reply(msg)
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let rows = g.backend().list_generic("ipv6/firewall/address-list");
+            for &id in &ids {
+                if let Some(rid) = rows.iter().find_map(|r| {
+                    let s = r.get(".id")?;
+                    (stable_obj_id(s) == id).then(|| s.clone())
+                }) {
                     let _ = g.execute(
                         &format!("/ipv6 firewall address-list remove {rid}"),
                         &session.username,
@@ -10739,7 +11237,7 @@ pub(crate) fn handle_ipv6_address_lists<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -10937,7 +11435,7 @@ pub(crate) fn handle_ip_pools<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -10990,7 +11488,7 @@ pub(crate) fn handle_ip_pool_used<B: SystemBackend>(
             rep.add_bool(STD_FINISHED, true);
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -11477,7 +11975,7 @@ pub(crate) fn handle_ppp_profiles<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -11716,7 +12214,7 @@ pub(crate) fn handle_ppp_secrets<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -11810,7 +12308,7 @@ pub(crate) fn handle_ppp_active<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -11863,7 +12361,7 @@ pub(crate) fn handle_ppp_aaa<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -11962,7 +12460,7 @@ pub(crate) fn handle_pptp_server<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -12114,7 +12612,7 @@ pub(crate) fn handle_l2tp_server<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -12223,7 +12721,7 @@ pub(crate) fn handle_l2tp_secrets<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -12397,7 +12895,7 @@ pub(crate) fn handle_sstp_server<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -12622,7 +13120,7 @@ pub(crate) fn handle_ovpn_servers<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -12710,7 +13208,7 @@ verb 3\n"
             rep.add_bool(STD_FINISHED, true);
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -12767,7 +13265,7 @@ pub(crate) fn handle_pppoe_scan<B: SystemBackend>(
             rep.add_bool(STD_FINISHED, true);
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -13011,7 +13509,7 @@ pub(crate) fn handle_pppoe_servers<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -13128,7 +13626,7 @@ pub(crate) fn handle_system_packages<B: SystemBackend>(
             rep
         }
         STD_CANCEL => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -13320,7 +13818,7 @@ pub(crate) fn handle_system_package_update<B: SystemBackend>(
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -13557,7 +14055,7 @@ pub(crate) fn handle_speed_test(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -13623,7 +14121,7 @@ pub(crate) fn handle_btest_server<B: SystemBackend>(
             base_reply(msg)
         }
         STD_LIST => list_reply(msg, Vec::new()),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -13835,7 +14333,7 @@ pub(crate) fn handle_traffic_monitor<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -13931,7 +14429,7 @@ pub(crate) fn handle_traffic_generator<B: SystemBackend>(
             rep
         }
         7 => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -13986,7 +14484,7 @@ pub(crate) fn handle_email<B: SystemBackend>(
             }
             let tls_code = match row.get("tls").map(String::as_str) {
                 Some("yes") => 1,
-                Some("start-tls") => 2,
+                Some("start-tls" | "starttls") => 2,
                 _ => 0,
             };
             rep.add_u32(0x0D, tls_code);
@@ -14099,7 +14597,7 @@ pub(crate) fn handle_email<B: SystemBackend>(
                 .or_else(|| saved.get("port").and_then(|s| s.parse().ok()))
                 .unwrap_or(match tls {
                     "yes" => 465,
-                    "start-tls" => 587,
+                    "start-tls" | "starttls" => 587,
                     _ => 25,
                 });
             let from = msg
@@ -14153,7 +14651,7 @@ pub(crate) fn handle_email<B: SystemBackend>(
                     args.push(rcpt.trim().to_string());
                 }
             }
-            if tls == "start-tls" {
+            if matches!(tls, "start-tls" | "starttls") {
                 args.push("--ssl-reqd".into());
             }
             if !cert_verify {
@@ -14228,7 +14726,7 @@ pub(crate) fn handle_email<B: SystemBackend>(
                 }
             }
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -14395,7 +14893,7 @@ pub(crate) fn handle_traffic_flow_settings<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -14580,7 +15078,7 @@ pub(crate) fn handle_traffic_flow_targets<B: SystemBackend>(
             }
             rep
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -14692,7 +15190,7 @@ pub(crate) fn handle_packet_sniffer_settings<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -14752,7 +15250,7 @@ pub(crate) fn handle_upnp_settings<B: SystemBackend>(
             base_reply(msg)
         }
         STD_LIST => list_reply(msg, Vec::new()),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -14957,7 +15455,7 @@ pub(crate) fn handle_graphing_interface_rules<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -15140,7 +15638,7 @@ pub(crate) fn handle_graphing_queue_rules<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -15271,7 +15769,7 @@ pub(crate) fn handle_graphing_resource_rules<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -15331,7 +15829,7 @@ pub(crate) fn handle_graphing_settings<B: SystemBackend>(
             base_reply(msg)
         }
         STD_LIST => list_reply(msg, Vec::new()),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -15424,7 +15922,7 @@ pub(crate) fn handle_graphing_interface_graphs<B: SystemBackend>(
             }
         }
         STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -15489,7 +15987,7 @@ pub(crate) fn handle_graphing_queue_graphs<B: SystemBackend>(
             }
         }
         STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -15584,7 +16082,7 @@ pub(crate) fn handle_graphing_resource_graphs<B: SystemBackend>(
             }
         }
         STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -15839,7 +16337,7 @@ pub(crate) fn handle_romon_settings_and_ping<B: SystemBackend>(
             let _ = g.set_generic_singleton("tool/romon", fields);
             read_settings(&g)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 
@@ -16044,7 +16542,7 @@ pub(crate) fn handle_romon_ports<B: SystemBackend>(
             }
             base_reply(msg)
         }
-        _ => base_reply(msg),
+        _ => fallback_reply(msg, cmd),
     }
 }
 

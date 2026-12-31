@@ -977,10 +977,12 @@ impl<B: SystemBackend> Engine<B> {
                             &self.backend.snapshot().generic_tables,
                         );
                     }
-                    if is_live_backend
-                        && is_ipsec_related
-                        && let Err(ipsec_err) =
-                            apply_swanctl_from_tables(&self.backend.snapshot().generic_tables)
+                    if is_ipsec_related
+                        && let Err(ipsec_err) = if is_live_backend {
+                            apply_swanctl_from_snapshot(&self.backend.snapshot())
+                        } else {
+                            validate_ipsec_tables(&self.backend.snapshot())
+                        }
                     {
                         if let Some(snap) = before {
                             let _ = self.backend.restore(snap);
@@ -2931,32 +2933,91 @@ impl<B: SystemBackend> Engine<B> {
                     .or_else(|| saved.get("server"))
                     .filter(|s| !s.is_empty())
                     .ok_or("missing SMTP server (set via /tool e-mail set server=...)")?;
-                let port = saved.get("port").map(String::as_str).unwrap_or("25");
-                let from = saved
+                let tls_raw = kv
+                    .get("tls")
+                    .or_else(|| kv.get("start-tls"))
+                    .or_else(|| saved.get("tls"))
+                    .or_else(|| saved.get("start-tls"))
+                    .map(String::as_str)
+                    .unwrap_or("no");
+                let tls_mode = match tls_raw {
+                    "" | "no" | "false" => "no",
+                    "yes" | "tls-only" | "true" => "yes",
+                    "start-tls" | "starttls" => "start-tls",
+                    other => {
+                        return Err(format!(
+                            "unsupported tls mode '{other}' (expected no, yes, or start-tls)"
+                        ));
+                    }
+                };
+                let port = kv
+                    .get("port")
+                    .or_else(|| saved.get("port"))
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str)
+                    .unwrap_or(match tls_mode {
+                        "yes" => "465",
+                        "start-tls" => "587",
+                        _ => "25",
+                    });
+                let from = kv
                     .get("from")
+                    .or_else(|| saved.get("from"))
                     .filter(|s| !s.is_empty())
                     .map(String::as_str)
                     .unwrap_or("openros@localhost");
+                let user = kv
+                    .get("user")
+                    .or_else(|| saved.get("user"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let password = kv
+                    .get("password")
+                    .or_else(|| saved.get("password"))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let cert_verify = kv
+                    .get("cert-verify")
+                    .or_else(|| saved.get("cert-verify"))
+                    .map(String::as_str)
+                    == Some("yes");
                 if self.backend.backend_name() == "mock" {
                     return Ok(CommandOutput::message(format!(
-                        "Simulated e-mail to {to} via {server}:{port}\n"
+                        "Simulated e-mail to {to} via {server}:{port} (tls={tls_mode})\n"
                     )));
                 }
                 let mail_payload = format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{body}\r\n");
                 let tmp = "/run/openros-mail.eml";
                 let _ = std::fs::write(tmp, mail_payload);
+                let scheme = if tls_mode == "yes" { "smtps" } else { "smtp" };
+                let mut args = vec![
+                    "-sS".to_string(),
+                    "--connect-timeout".into(),
+                    "15".into(),
+                    "--max-time".into(),
+                    "30".into(),
+                    "--url".into(),
+                    format!("{scheme}://{server}:{port}"),
+                    "--mail-from".into(),
+                    from.into(),
+                    "--mail-rcpt".into(),
+                    to.into(),
+                ];
+                if tls_mode == "start-tls" {
+                    // [R-03] Require STARTTLS before any AUTH credentials are sent
+                    args.push("--ssl-reqd".into());
+                }
+                if !cert_verify {
+                    args.push("-k".into());
+                }
+                if !user.is_empty() {
+                    args.push("--user".into());
+                    args.push(format!("{user}:{password}"));
+                }
+                args.push("--upload-file".into());
+                args.push(tmp.into());
                 let out = std::process::Command::new("curl")
-                    .args([
-                        "-sS",
-                        "--url",
-                        &format!("smtp://{server}:{port}"),
-                        "--mail-from",
-                        from,
-                        "--mail-rcpt",
-                        to,
-                        "--upload-file",
-                        tmp,
-                    ])
+                    .args(&args)
                     .output()
                     .map_err(|e| format!("failed to send email: {e}"))?;
                 let _ = std::fs::remove_file(tmp);
@@ -9399,14 +9460,48 @@ fn read_kernel_bridge_mdb() -> Vec<BTreeMap<String, String>> {
     rows
 }
 
+pub fn validate_ipsec_tables(snap: &openros_sys::StateSnapshot) -> Result<String, String> {
+    let is_disabled = |row: &BTreeMap<String, String>| {
+        matches!(row.get("disabled").map(String::as_str), Some("yes" | "true"))
+    };
+    if let Some(id_rows) = snap.generic_tables.get("ip/ipsec/identity") {
+        for id_row in id_rows.iter().filter(|r| !is_disabled(r)) {
+            if let Some(am) = id_row
+                .get("auth-method")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                && am != "pre-shared-key"
+            {
+                let peer = id_row.get("peer").map(String::as_str).unwrap_or("?");
+                return Err(format!(
+                    "IPsec peer '{peer}' uses unsupported auth-method '{am}' (only pre-shared-key is supported)"
+                ));
+            }
+        }
+    }
+    Ok(String::new())
+}
+
 pub fn apply_swanctl_from_tables(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+) -> Result<String, String> {
+    apply_swanctl_from_tables_and_pools(tables, &[])
+}
+
+pub fn apply_swanctl_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<String, String> {
+    apply_swanctl_from_tables_and_pools(&snap.generic_tables, &snap.pools)
+}
+
+pub fn apply_swanctl_from_tables_and_pools(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    ip_pools: &[openros_sys::IpPoolRecord],
 ) -> Result<String, String> {
     let peer_rows = tables.get("ip/ipsec/peer").cloned().unwrap_or_default();
     let id_rows = tables.get("ip/ipsec/identity").cloned().unwrap_or_default();
     let pol_rows = tables.get("ip/ipsec/policy").cloned().unwrap_or_default();
     let prof_rows = tables.get("ip/ipsec/profile").cloned().unwrap_or_default();
     let prop_rows = tables.get("ip/ipsec/proposal").cloned().unwrap_or_default();
+    let mc_rows = tables.get("ip/ipsec/mode-config").cloned().unwrap_or_default();
 
     let is_disabled = |row: &BTreeMap<String, String>| {
         matches!(row.get("disabled").map(String::as_str), Some("yes" | "true"))
@@ -9464,6 +9559,7 @@ pub fn apply_swanctl_from_tables(
     };
 
     let mut peers = Vec::new();
+    let mut rendered_pools: Vec<(String, String)> = Vec::new();
     let mut inactive_peer_names = Vec::new();
     for r in &peer_rows {
         let name = r.get("name").cloned().unwrap_or_else(|| "peer1".into());
@@ -9486,6 +9582,19 @@ pub fn apply_swanctl_from_tables(
         let active_id = id_rows
             .iter()
             .find(|i| i.get("peer").map(String::as_str) == Some(name.as_str()) && !is_disabled(i));
+        // [T-02] & [T-03] Reject unsupported auth-methods (e.g., pre-shared-key-xauth, digital-signature,
+        // rsa-signature, eap) instead of silently downgrading to PSK-only or a public default PSK.
+        if let Some(id_row) = active_id
+            && let Some(am) = id_row
+                .get("auth-method")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            && am != "pre-shared-key"
+        {
+            return Err(format!(
+                "IPsec peer '{name}' uses unsupported auth-method '{am}' (only pre-shared-key is supported)"
+            ));
+        }
         let psk = active_id
             .and_then(|i| i.get("secret").cloned())
             .or_else(|| r.get("secret").cloned())
@@ -9500,6 +9609,52 @@ pub fn apply_swanctl_from_tables(
                 "IPsec peer '{name}' pre-shared key must be at least 12 characters"
             ));
         }
+
+        // [T-01] Resolve Mode Config virtual IP pool (if configured on the active identity)
+        let mut peer_pools = Vec::new();
+        if let Some(mc_name) = active_id
+            .and_then(|i| i.get("mode-config"))
+            .map(String::as_str)
+            .filter(|s| !s.is_empty() && *s != "request-only")
+        {
+            let mc = mc_rows
+                .iter()
+                .find(|m| m.get("name").map(String::as_str) == Some(mc_name))
+                .ok_or_else(|| {
+                    format!("IPsec peer '{name}' references unknown mode-config '{mc_name}'")
+                })?;
+            let addrs = if let Some(pool_name) = mc
+                .get("address-pool")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty() && *s != "none")
+            {
+                ip_pools
+                    .iter()
+                    .find(|p| p.name == pool_name)
+                    .map(|p| p.ranges.clone())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "IPsec mode-config '{mc_name}' references unknown or empty ip pool '{pool_name}'"
+                        )
+                    })?
+            } else if let Some(addr) = mc
+                .get("address")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                addr.to_string()
+            } else {
+                return Err(format!(
+                    "IPsec mode-config '{mc_name}' has neither address-pool nor address configured"
+                ));
+            };
+            if !rendered_pools.iter().any(|(n, _)| n == mc_name) {
+                rendered_pools.push((mc_name.to_string(), addrs));
+            }
+            peer_pools.push(mc_name.to_string());
+        }
+        let passive = matches!(r.get("passive").map(String::as_str), Some("yes" | "true"));
 
         // [N-03] & [N-05] Collect ALL active policies for this peer; if policies exist but all are disabled, skip peer
         let all_peer_pols: Vec<&BTreeMap<String, String>> = pol_rows
@@ -9592,11 +9747,13 @@ pub fn apply_swanctl_from_tables(
             local_ts: first_local,
             remote_ts: first_remote,
             children,
+            pools: peer_pools,
+            passive,
             disabled: false,
         });
     }
 
-    let conf = openros_vpn::render_swanctl_config(&peers)?;
+    let conf = openros_vpn::render_swanctl_config_with_pools(&peers, &rendered_pools)?;
     let _ = std::fs::write("/run/openros-swanctl.conf", &conf);
     let swan_dir = std::path::Path::new("/etc/swanctl/conf.d");
     if swan_dir.exists() {

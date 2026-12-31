@@ -1295,7 +1295,7 @@ pub fn run_unified_daemon(
                 }
                 std::thread::sleep(Duration::from_millis(300));
             }
-            let _ = openros_engine::apply_swanctl_from_tables(&boot_snap.generic_tables);
+            let _ = openros_engine::apply_swanctl_from_snapshot(&boot_snap);
         }
     }
 

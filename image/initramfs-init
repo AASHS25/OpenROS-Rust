@@ -10,6 +10,12 @@ set -e
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# [K-02] Ensure /dev/fd and stdio symlinks exist so tools like `nft -f -`
+# (which open /dev/stdin on Ubuntu 24.04+ nftables builds) work on every host.
+ln -sf /proc/self/fd /dev/fd
+ln -sf /proc/self/fd/0 /dev/stdin
+ln -sf /proc/self/fd/1 /dev/stdout
+ln -sf /proc/self/fd/2 /dev/stderr
 mkdir -p /mnt/iso /mnt/ro /mnt/rw /mnt/overlay /mnt/newroot /mnt/pkgs /run /tmp
 mount -t tmpfs -o mode=0755 tmpfs /run
 mount -t tmpfs -o size=64M tmpfs /tmp
