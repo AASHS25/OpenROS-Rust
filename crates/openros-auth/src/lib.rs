@@ -5,6 +5,8 @@
 //! - Supports policies: `read`, `write`, `api`, `winbox`, `web`, `rest-api`, `ssh`, `sensitive`,
 //!   `password`, `policy`, `reboot`, `local`, `test`.
 
+pub mod winbox_srp;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -152,6 +154,42 @@ pub fn hash_password_with_salt(password: &str, salt: &[u8]) -> String {
         hex_encode(salt),
         hex_encode(&dk)
     )
+}
+
+/// Hash a password with PBKDF2-HMAC-SHA256 using a fresh random 16-byte salt.
+pub fn hash_password(password: &str) -> String {
+    let mut salt = [0u8; 16];
+    winbox_srp::fill_random(&mut salt);
+    hash_password_with_salt(password, &salt)
+}
+
+/// Returns true if `raw` is already an irreversible stored password hash (`pbkdf2_sha256$...`
+/// or Linux `crypt(3)` such as `$6$...`).
+pub fn is_stored_password_hash(raw: &str) -> bool {
+    raw.starts_with("pbkdf2_sha256$") || is_crypt_hash(raw)
+}
+
+/// Convert a user-supplied password into `(stored_password_hash, optional_winbox_verifier)` so
+/// plaintext passwords are never persisted at rest.
+///
+/// - If `raw_password` is already a stored hash (`pbkdf2_sha256$...` or `$6$...`), it is preserved
+///   verbatim and no verifier can be derived (`None`).
+/// - If `raw_password` is plaintext (including empty), returns a salted PBKDF2 hash (or empty for
+///   blank password compatibility) plus an irreversible EC-SRP5 verifier for WinBox 3/4 login.
+pub fn prepare_user_credentials(username: &str, raw_password: &str) -> (String, Option<String>) {
+    if is_stored_password_hash(raw_password) {
+        (raw_password.to_string(), None)
+    } else if raw_password.is_empty() {
+        (
+            String::new(),
+            Some(winbox_srp::encode_winbox_verifier(username, "")),
+        )
+    } else {
+        (
+            hash_password(raw_password),
+            Some(winbox_srp::encode_winbox_verifier(username, raw_password)),
+        )
+    }
 }
 
 /// Returns true if `raw` is already a standard Linux `crypt(3)` hash (`$6$`, `$5$`, `$1$`, `$2*`, `$y$`),
@@ -675,7 +713,7 @@ impl AuthStore {
         if password.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
             return Err("password cannot contain NUL or newline".into());
         }
-        let password_hash = if is_crypt_hash(password) {
+        let password_hash = if is_stored_password_hash(password) {
             password.to_string()
         } else {
             let salt = derive_salt(name);

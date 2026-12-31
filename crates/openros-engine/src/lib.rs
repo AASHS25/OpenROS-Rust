@@ -218,8 +218,12 @@ impl<B: SystemBackend> Engine<B> {
     pub fn add_generic_entry(
         &mut self,
         table: &str,
-        fields: BTreeMap<String, String>,
+        mut fields: BTreeMap<String, String>,
     ) -> Result<String, String> {
+        if table == "user" {
+            let uname = fields.get("name").cloned().unwrap_or_default();
+            protect_user_credentials(&uname, &mut fields);
+        }
         let id = self.backend.add_generic(table, fields)?;
         self.bump_revision();
         self.persist_if_enabled()?;
@@ -230,12 +234,54 @@ impl<B: SystemBackend> Engine<B> {
         &mut self,
         table: &str,
         id: &str,
-        fields: BTreeMap<String, String>,
+        mut fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
+        if table == "user" && fields.contains_key("password") {
+            let uname = fields.get("name").cloned().unwrap_or_else(|| {
+                self.backend
+                    .list_generic("user")
+                    .into_iter()
+                    .find(|r| r.get(".id").map(String::as_str) == Some(id))
+                    .and_then(|r| r.get("name").cloned())
+                    .unwrap_or_default()
+            });
+            protect_user_credentials(&uname, &mut fields);
+        }
         self.backend.set_generic(table, id, fields)?;
         self.bump_revision();
         self.persist_if_enabled()?;
         Ok(())
+    }
+
+    /// Migrate any legacy plaintext passwords in the `user` table to salted PBKDF2 hashes
+    /// plus irreversible WinBox EC-SRP5 verifiers (`winbox-verifier`). Returns the number
+    /// of user rows migrated.
+    pub fn migrate_plaintext_user_passwords(&mut self) -> usize {
+        let rows = self.backend.list_generic("user");
+        let mut migrated = 0usize;
+        for r in rows {
+            let Some(id) = r.get(".id") else {
+                continue;
+            };
+            let Some(pw) = r.get("password") else {
+                continue;
+            };
+            if pw.is_empty() || openros_auth::is_stored_password_hash(pw) {
+                continue;
+            }
+            let uname = r.get("name").map(String::as_str).unwrap_or("");
+            let mut patch = BTreeMap::new();
+            patch.insert("password".into(), pw.clone());
+            protect_user_credentials(uname, &mut patch);
+            if self.backend.set_generic("user", id, patch).is_ok() {
+                migrated += 1;
+            }
+        }
+        if migrated > 0 {
+            self.bump_revision();
+            let _ = self.persist_if_enabled();
+        }
+        migrated
     }
 
     pub fn remove_generic_entry(&mut self, table: &str, id: &str) -> Result<(), String> {
@@ -2466,6 +2512,36 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 Ok(CommandOutput::empty())
             }
+            ("system/license", "print") => {
+                let software_id = system_software_id();
+                let license = "MIT License";
+                let product = "OpenROS-Rust";
+                let version = env!("CARGO_PKG_VERSION");
+                let copyright = "Copyright (c) 2026 OpenROS-Rust contributors";
+                let upstream_ref = "PawanOsman/OpenROS (MIT License)";
+                let license_file = "/usr/share/doc/openros/LICENSE";
+                let notices_file = "/usr/share/doc/openros/THIRD_PARTY_NOTICES.md";
+                let notice = "Independent open-source software; not affiliated with MikroTik.";
+                let mut row = BTreeMap::new();
+                row.insert("software-id".into(), software_id.clone());
+                row.insert("license".into(), license.into());
+                row.insert("product".into(), product.into());
+                row.insert("version".into(), version.into());
+                row.insert("copyright".into(), copyright.into());
+                row.insert("upstream-reference".into(), upstream_ref.into());
+                row.insert("license-file".into(), license_file.into());
+                row.insert("third-party-notices".into(), notices_file.into());
+                row.insert("notice".into(), notice.into());
+                Ok(CommandOutput {
+                    text: format!(
+                        "          software-id: {software_id}\n              license: {license}\n              product: {product}\n              version: {version}\n            copyright: {copyright}\n   upstream-reference: {upstream_ref}\n         license-file: {license_file}\n  third-party-notices: {notices_file}\n               notice: {notice}\n"
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("system/license", "export") => Ok(CommandOutput::message(
+                "# OpenROS-Rust is open-source software under the MIT License (no license key required).\n# See /usr/share/doc/openros/LICENSE and /usr/share/doc/openros/THIRD_PARTY_NOTICES.md.\n",
+            )),
             ("system/note", "print") => {
                 let saved = self
                     .backend
@@ -7086,6 +7162,7 @@ impl<B: SystemBackend> Engine<B> {
                     ));
                     let mut sanitized = r.clone();
                     sanitized.remove("password");
+                    sanitized.remove("winbox-verifier");
                     rows.push(sanitized);
                 }
                 Ok(CommandOutput {
@@ -7116,12 +7193,13 @@ impl<B: SystemBackend> Engine<B> {
                     return Err(format!("user '{name}' already exists"));
                 }
                 let mut fields = BTreeMap::new();
-                fields.insert("name".into(), name);
+                fields.insert("name".into(), name.clone());
                 fields.insert("group".into(), group);
                 fields.insert(
                     "password".into(),
                     kv.get("password").cloned().unwrap_or_default(),
                 );
+                protect_user_credentials(&name, &mut fields);
                 fields.insert(
                     "disabled".into(),
                     if kv
@@ -7162,7 +7240,20 @@ impl<B: SystemBackend> Engine<B> {
                     updates.insert("disabled".into(), if b { "yes" } else { "no" }.into());
                 }
                 for t in targets {
-                    self.backend.set_generic("user", &t, updates.clone())?;
+                    let mut row_updates = updates.clone();
+                    if row_updates.contains_key("password") {
+                        let uname = row_updates.get("name").cloned().unwrap_or_else(|| {
+                            rows.iter()
+                                .find(|r| {
+                                    r.get(".id").map(String::as_str) == Some(t.as_str())
+                                        || r.get("name").map(String::as_str) == Some(t.as_str())
+                                })
+                                .and_then(|r| r.get("name").cloned())
+                                .unwrap_or_default()
+                        });
+                        protect_user_credentials(&uname, &mut row_updates);
+                    }
+                    self.backend.set_generic("user", &t, row_updates)?;
                 }
                 Ok(CommandOutput::empty())
             }
@@ -9577,7 +9668,8 @@ impl<B: SystemBackend> Engine<B> {
                         .filter(|(k, v)| {
                             !k.starts_with('.')
                                 && !v.is_empty()
-                                && !(tbl == "user" && k.as_str() == "password")
+                                && !(tbl == "user"
+                                    && matches!(k.as_str(), "password" | "winbox-verifier"))
                         })
                         .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                         .collect();
@@ -10050,7 +10142,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "dying-gasp",
             "add-dns-entries",
         ],
-        "user" => &["password"],
+        "user" => &["password", "winbox-verifier"],
         "queue/simple" => &[
             "name",
             "target",
@@ -13470,6 +13562,81 @@ pub fn service_allows_peer(
     cidrs.iter().any(|c| peer_ip_matches_cidr(peer, c))
 }
 
+pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
+    if let Some(raw_pw) = fields.get("password").cloned() {
+        let (stored_hash, verifier_opt) = openros_auth::prepare_user_credentials(username, &raw_pw);
+        fields.insert("password".into(), stored_hash);
+        if let Some(verifier) = verifier_opt {
+            fields.insert("winbox-verifier".into(), verifier);
+        }
+    }
+}
+
+fn system_software_id() -> String {
+    const PERSIST_PATH: &str = "/rw/etc/openros/software-id";
+    if let Ok(saved) = std::fs::read_to_string(PERSIST_PATH) {
+        let trimmed = saved.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let raw = std::fs::read_to_string("/etc/machine-id")
+        .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
+        .unwrap_or_default();
+    let hex: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let id = if hex.len() == 8 {
+        format!("OROS-{}-{}", &hex[0..4], &hex[4..8])
+    } else {
+        // Fallback: derive a deterministic ID from the first non-loopback NIC MAC, else /dev/urandom
+        let mut seed: Vec<u8> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n != "lo")
+                .collect();
+            names.sort();
+            for n in names {
+                if let Ok(mac) = std::fs::read_to_string(format!("/sys/class/net/{n}/address")) {
+                    let m = mac.trim();
+                    if !m.is_empty() && m != "00:00:00:00:00:00" {
+                        seed.extend_from_slice(m.as_bytes());
+                        break;
+                    }
+                }
+            }
+        }
+        if seed.is_empty() {
+            use std::io::Read;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                let mut buf = [0u8; 8];
+                if f.read_exact(&mut buf).is_ok() {
+                    seed.extend_from_slice(&buf);
+                }
+            }
+        }
+        if seed.is_empty() {
+            "OROS-0000-0000".to_string()
+        } else {
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(&seed);
+            format!(
+                "OROS-{:02X}{:02X}-{:02X}{:02X}",
+                digest[0], digest[1], digest[2], digest[3]
+            )
+        }
+    };
+    if id != "OROS-0000-0000" && std::path::Path::new("/rw/etc/openros").is_dir() {
+        let _ = std::fs::write(PERSIST_PATH, format!("{id}\n"));
+    }
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13971,5 +14138,86 @@ mod tests {
         assert!(upd_out.text.contains("channel: testing"));
 
         let _ = std::fs::remove_dir_all(&tmp_files);
+    }
+
+    #[test]
+    fn system_license_print_reports_mit_license_and_software_id() {
+        let mut engine = Engine::new(MockBackend::new());
+        let out = engine.execute("/system license print", "admin").unwrap();
+        assert_eq!(out.rows.len(), 1);
+        let row = &out.rows[0];
+        let sid = row.get("software-id").expect("software-id present");
+        assert!(sid.starts_with("OROS-") && sid.len() == 14, "{sid}");
+        assert_eq!(row.get("license").map(String::as_str), Some("MIT License"));
+        assert_eq!(row.get("product").map(String::as_str), Some("OpenROS-Rust"));
+        assert_eq!(
+            row.get("upstream-reference").map(String::as_str),
+            Some("PawanOsman/OpenROS (MIT License)")
+        );
+        assert!(out.text.contains("/usr/share/doc/openros/LICENSE"));
+        assert!(
+            out.text
+                .contains("/usr/share/doc/openros/THIRD_PARTY_NOTICES.md")
+        );
+        let exp = engine.execute("/system license export", "admin").unwrap();
+        assert!(exp.text.contains("MIT License"));
+    }
+
+    #[test]
+    fn user_add_and_set_hash_password_and_store_winbox_verifier_without_plaintext() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/user add name=alice group=full password=AliceSecret!23",
+                "admin",
+            )
+            .unwrap();
+        let rows = engine.backend().list_generic("user");
+        let alice = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("alice"))
+            .unwrap();
+        let stored_pw = alice.get("password").unwrap();
+        assert!(
+            stored_pw.starts_with("pbkdf2_sha256$"),
+            "expected PBKDF2 hash, got: {stored_pw}"
+        );
+        assert!(!stored_pw.contains("AliceSecret!23"));
+        assert!(openros_auth::verify_password("AliceSecret!23", stored_pw));
+        assert!(
+            alice
+                .get("winbox-verifier")
+                .and_then(|v| openros_auth::winbox_srp::decode_winbox_verifier(v))
+                .is_some()
+        );
+
+        // /user print and /export must omit both password and winbox-verifier
+        let printed = engine.execute("/user print", "admin").unwrap();
+        assert!(!printed.text.contains("pbkdf2_sha256"));
+        assert!(!printed.rows[0].contains_key("password"));
+        assert!(!printed.rows[0].contains_key("winbox-verifier"));
+        let exported = engine.execute("/export", "admin").unwrap();
+        assert!(!exported.text.contains("winbox-verifier"));
+        assert!(!exported.text.contains("AliceSecret!23"));
+
+        // Migrating a legacy plaintext row replaces plaintext with PBKDF2 + verifier
+        let mut legacy = BTreeMap::new();
+        legacy.insert("name".into(), "legacy".into());
+        legacy.insert("group".into(), "read".into());
+        legacy.insert("password".into(), "OldPlain99".into());
+        engine.backend_mut().add_generic("user", legacy).unwrap();
+        assert_eq!(engine.migrate_plaintext_user_passwords(), 1);
+        let legacy_after = engine
+            .backend()
+            .list_generic("user")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("legacy"))
+            .unwrap();
+        assert!(legacy_after["password"].starts_with("pbkdf2_sha256$"));
+        assert!(openros_auth::verify_password(
+            "OldPlain99",
+            &legacy_after["password"]
+        ));
+        assert!(legacy_after.contains_key("winbox-verifier"));
     }
 }

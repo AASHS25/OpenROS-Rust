@@ -80,6 +80,10 @@ impl WinboxCredentials {
     }
 
     /// Synchronize WinBox EC-SRP5 accounts from the live `/user` table.
+    ///
+    /// Prefers the stored irreversible `winbox-verifier` (`<salt_hex>:<x_gamma_hex>`) so plaintext
+    /// passwords never need to be stored on disk. Falls back to deriving from `password` only for
+    /// legacy unhashed/empty entries (never hashing `$6$` or `pbkdf2_sha256$` strings).
     pub fn sync_from_users(&mut self, user_rows: &[BTreeMap<String, String>]) {
         if user_rows.is_empty() {
             return;
@@ -92,15 +96,24 @@ impl WinboxCredentials {
             let Some(name) = u.get("name") else {
                 continue;
             };
+            if let Some(verifier) = u.get("winbox-verifier")
+                && let Some((salt, xg)) = openros_auth::winbox_srp::decode_winbox_verifier(verifier)
+            {
+                next.insert(name.clone(), (salt, xg));
+                continue;
+            }
             let pass = u.get("password").map(String::as_str).unwrap_or("");
+            if openros_auth::is_stored_password_hash(pass) {
+                // One-way password hash without a WinBox verifier yet; do not treat the hash
+                // string itself as the user's password.
+                continue;
+            }
             let mut salt = [0u8; 16];
             fill_random(&mut salt);
             let xg = make_validator(name, pass, &salt);
             next.insert(name.clone(), (salt, xg));
         }
-        if !next.is_empty() {
-            self.accounts = next;
-        }
+        self.accounts = next;
     }
 }
 
@@ -1792,15 +1805,28 @@ fn dispatch_message<B: SystemBackend>(
         )],
         ([127, 4], _) => vec![windows::handle_romon_discovery(session, msg, cmd, engine)],
         // Graceful empty responses for subscriptions, gets & auxiliary item/list windows
-        (_, STD_SUBSCRIBE | STD_UNSUBSCRIBE | STD_ITEM_GET | STD_GET) => {
+        (p, STD_SUBSCRIBE | STD_UNSUBSCRIBE | STD_ITEM_GET | STD_GET) => {
+            if cmd != STD_UNSUBSCRIBE && !p.is_empty() {
+                eprintln!("winbox: unhandled to={p:?} cmd=0x{cmd:x}");
+            }
             vec![base_reply(msg)]
         }
-        (_, STD_LIST) => vec![list_reply(msg, Vec::new())],
-        _ => vec![error_reply(
-            msg,
-            ERR_UNSUPPORTED,
-            "Unsupported management command",
-        )],
+        (p, STD_LIST) => {
+            if !p.is_empty() {
+                eprintln!("winbox: unhandled list to={p:?}");
+            }
+            vec![list_reply(msg, Vec::new())]
+        }
+        (p, c) => {
+            if !p.is_empty() {
+                eprintln!("winbox: unsupported to={p:?} cmd=0x{c:x}");
+            }
+            vec![error_reply(
+                msg,
+                ERR_UNSUPPORTED,
+                "Unsupported management command",
+            )]
+        }
     }
 }
 
@@ -8540,5 +8566,36 @@ mod tests {
         );
         let model = ask(vec![24, 2], STD_ITEM_GET).get_text(0x2C).unwrap();
         assert!(model.contains(env!("CARGO_PKG_VERSION")), "{model}");
+    }
+
+    #[test]
+    fn winbox_sync_uses_verifier_and_skips_unverified_crypt_hash() {
+        let mut creds = WinboxCredentials::with_admin_password("");
+        let verifier = openros_auth::winbox_srp::encode_winbox_verifier("alice", "AlicePass!9");
+        let (exp_salt, exp_xg) =
+            openros_auth::winbox_srp::decode_winbox_verifier(&verifier).unwrap();
+
+        let mut alice = BTreeMap::new();
+        alice.insert("name".into(), "alice".into());
+        alice.insert(
+            "password".into(),
+            openros_auth::hash_password("AlicePass!9"),
+        );
+        alice.insert("winbox-verifier".into(), verifier);
+
+        let mut bob = BTreeMap::new();
+        bob.insert("name".into(), "bob".into());
+        bob.insert(
+            "password".into(),
+            "$6$rounds=4096$testsalt$7T7zDYN/7i9k9DrQ5ozs5WYJ4KP0TH/jHwOYU4Yl5idWOMGsBCuHn/IYroZ0YrbiEpzDQ54Z8oPe/sdM0Hs7x0".into(),
+        );
+
+        creds.sync_from_users(&[alice, bob]);
+        assert_eq!(creds.lookup("alice"), Some((exp_salt, exp_xg)));
+        assert_eq!(
+            creds.lookup("bob"),
+            None,
+            "hash without winbox-verifier must not be treated as plaintext password"
+        );
     }
 }

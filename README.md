@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.8.1-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.8.2-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly). It is inspired by and compatible with [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS), and includes adapted schema data and a disk-creation script under the MIT License (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
@@ -20,7 +20,13 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.8.1`)
+## What's New (`v0.6.x`–`v0.8.2`)
+
+- **No Plaintext Passwords At-Rest & Honest `/system/license` (`v0.8.2`, Package-Only — Issue [#17](https://github.com/dionipe/OpenROS-Rust/issues/17))**:
+  - **PBKDF2 + EC-SRP5 Verifier**: `/user add`, `/user set`, Cloud-Init, WinBox, and startup migration now persist only salted `pbkdf2_sha256$...` hashes (or preserve `$6$` Cloud-Init crypt hashes verbatim) plus an irreversible `winbox-verifier` (`<salt_hex>:<x_gamma_hex>`) for WinBox 3/4 EC-SRP5 login — **zero plaintext passwords on disk**.
+  - **No `$6$` Downgrade on WebFig/REST Login**: First WebFig/REST login of a Cloud-Init `$6$` user now writes only `winbox-verifier` while leaving the `$6$` hash intact (both `password` and `winbox-verifier` are omitted from `/user print`, `/export`, and REST responses).
+  - **`/system/license` (CLI, REST & WebFig)**: Honest MIT License & attribution view with a persistent unique installation `software-id` (`OROS-XXXX-XXXX` stored in `/rw/etc/openros/software-id`).
+  - Temporary `winbox: unhandled` trace logging in `openros-proto-winbox` to capture the exact `SYS_TO` path for WinBox 4's `License` dialog.
 
 - **License Compliance & TLS Dependency Cleanup (`v0.8.1`)**:
   - **MIT Notices Bundled in Release Images (Issue [#16](https://github.com/dionipe/OpenROS-Rust/issues/16))**: Added root [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (preserving `PawanOsman/OpenROS` MIT copyright & attribution), restored upstream header in `tools/create-data-disk.sh`, clarified `schema.rs` attribution, and bundled both notices into `/usr/share/doc/openros/` inside every `ISO`, `.qcow2`, and `.orospkg`.
@@ -153,7 +159,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.8.1)
+├── Cargo.toml                    # Cargo workspace (v0.8.2)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend
