@@ -303,7 +303,14 @@ pub fn render_swanctl_config(peers: &[IpsecPeer]) -> Result<String, String> {
     out.push_str("}\nsecrets {\n");
     for p in peers.iter().filter(|p| !p.disabled) {
         out.push_str(&format!("  ike-{} {{\n", p.name));
-        out.push_str(&format!("    id = {}\n", p.remote_address));
+        // [F-01] Include both remote and local/%any IDs so strongSwan matches the PSK
+        // both when initiating and when responding to IKEv2 peers.
+        out.push_str(&format!("    id-1 = {}\n", p.remote_address));
+        if !p.local_address.is_empty() {
+            out.push_str(&format!("    id-2 = {}\n", p.local_address));
+        } else {
+            out.push_str("    id-2 = %any\n");
+        }
         out.push_str(&format!(
             "    secret = \"{}\"\n",
             p.psk.replace('"', "\\\"")

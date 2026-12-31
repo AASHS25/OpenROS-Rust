@@ -4389,6 +4389,66 @@ impl SystemBackend for MockBackend {
         table: &str,
         mut fields: BTreeMap<String, String>,
     ) -> Result<String, String> {
+        // [F-07] Reject duplicate WireGuard listen-port across active interfaces
+        if table == "interface/wireguard"
+            && fields.get("disabled").map(String::as_str) != Some("yes")
+        {
+            let new_port = fields
+                .get("listen-port")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty() && *s != "0")
+                .unwrap_or("13231");
+            if let Some(existing) = self.generic_tables.get(table) {
+                for r in existing {
+                    if r.get("disabled").map(String::as_str) == Some("yes") {
+                        continue;
+                    }
+                    let port = r
+                        .get("listen-port")
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty() && *s != "0")
+                        .unwrap_or("13231");
+                    if port == new_port {
+                        let other = r.get("name").map(String::as_str).unwrap_or("?");
+                        return Err(format!(
+                            "wireguard listen-port {new_port} is already in use by interface '{other}'"
+                        ));
+                    }
+                }
+            }
+        }
+        // [F-06] Reject duplicate/overlapping allowed-address across active WireGuard peers on the same interface
+        if table == "interface/wireguard/peers"
+            && fields.get("disabled").map(String::as_str) != Some("yes")
+            && let (Some(iface), Some(allowed)) =
+                (fields.get("interface"), fields.get("allowed-address"))
+        {
+            let new_cidrs: Vec<&str> = allowed
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(existing) = self.generic_tables.get(table) {
+                for r in existing {
+                    if r.get("disabled").map(String::as_str) == Some("yes")
+                        || r.get("interface").map(String::as_str) != Some(iface.as_str())
+                    {
+                        continue;
+                    }
+                    let existing_cidrs = r
+                        .get("allowed-address")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    for ec in existing_cidrs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if new_cidrs.iter().any(|nc| *nc == ec) {
+                            return Err(format!(
+                                "wireguard allowed-address '{ec}' is already assigned to another peer on '{iface}'"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let id = self.alloc_id();
         fields.insert(".id".into(), id.clone());
         fields.entry("disabled".into()).or_insert_with(|| "no".into());
@@ -4421,6 +4481,72 @@ impl SystemBackend for MockBackend {
             && rows[idx].get("name").map(String::as_str) != Some(new_name.as_str())
         {
             return Err("cannot rename default PPP profile".into());
+        }
+        // [F-07] Validate listen-port uniqueness on wireguard set
+        if table == "interface/wireguard" {
+            let mut candidate = rows[idx].clone();
+            for (k, v) in &fields {
+                candidate.insert(k.clone(), v.clone());
+            }
+            if candidate.get("disabled").map(String::as_str) != Some("yes") {
+                let new_port = candidate
+                    .get("listen-port")
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty() && *s != "0")
+                    .unwrap_or("13231");
+                for (i, r) in rows.iter().enumerate() {
+                    if i == idx || r.get("disabled").map(String::as_str) == Some("yes") {
+                        continue;
+                    }
+                    let port = r
+                        .get("listen-port")
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty() && *s != "0")
+                        .unwrap_or("13231");
+                    if port == new_port {
+                        let other = r.get("name").map(String::as_str).unwrap_or("?");
+                        return Err(format!(
+                            "wireguard listen-port {new_port} is already in use by interface '{other}'"
+                        ));
+                    }
+                }
+            }
+        }
+        // [F-06] Validate allowed-address uniqueness on wireguard peer set
+        if table == "interface/wireguard/peers" {
+            let mut candidate = rows[idx].clone();
+            for (k, v) in &fields {
+                candidate.insert(k.clone(), v.clone());
+            }
+            if candidate.get("disabled").map(String::as_str) != Some("yes")
+                && let (Some(iface), Some(allowed)) =
+                    (candidate.get("interface"), candidate.get("allowed-address"))
+            {
+                let new_cidrs: Vec<&str> = allowed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for (i, r) in rows.iter().enumerate() {
+                    if i == idx
+                        || r.get("disabled").map(String::as_str) == Some("yes")
+                        || r.get("interface").map(String::as_str) != Some(iface.as_str())
+                    {
+                        continue;
+                    }
+                    let existing_cidrs = r
+                        .get("allowed-address")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    for ec in existing_cidrs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if new_cidrs.iter().any(|nc| *nc == ec) {
+                            return Err(format!(
+                                "wireguard allowed-address '{ec}' is already assigned to another peer on '{iface}'"
+                            ));
+                        }
+                    }
+                }
+            }
         }
         for (k, v) in fields {
             if k != ".id" {

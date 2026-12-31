@@ -283,20 +283,57 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
         conf.push_str("dns2=8.8.8.8\n");
     }
 
+    // [F-15] Format IPv4 ranges as `A.B.C.D-H` (splitting across /24 boundaries) as required
+    // by accel-ppp's `ippool` module.
+    fn format_accel_range(start: Ipv4Addr, end: Ipv4Addr) -> Vec<String> {
+        let mut s = u32::from(start);
+        let e = u32::from(end);
+        if s > e {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        while s <= e {
+            let net24_end = (s & 0xFFFF_FF00) | 0xFF;
+            let seg_end = e.min(net24_end);
+            let s_ip = Ipv4Addr::from(s);
+            let end_oct = (seg_end & 0xFF) as u8;
+            if s == seg_end {
+                out.push(s_ip.to_string());
+            } else {
+                out.push(format!("{s_ip}-{end_oct}"));
+            }
+            if seg_end == u32::MAX {
+                break;
+            }
+            s = seg_end + 1;
+        }
+        out
+    }
+
     conf.push_str("\n[ip-pool]\n");
     conf.push_str(&format!("gw-ip-address={local_ip}\n"));
     if !remote_ranges.is_empty() {
-        for (s, e) in &remote_ranges {
-            conf.push_str(&format!("{s}-{e}\n"));
+        for &(s, e) in &remote_ranges {
+            for seg in format_accel_range(s, e) {
+                conf.push_str(&format!("{seg}\n"));
+            }
         }
     } else {
-        conf.push_str("10.255.252.10-10.255.252.250\n");
+        conf.push_str("10.255.252.10-250\n");
     }
     // Also expose all named `/ip/pool` pools so RADIUS Framed-Pool works seamlessly!
     for p in &snap.pools {
         if !p.name.is_empty() && !p.ranges.is_empty() {
             for part in p.ranges.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                conf.push_str(&format!("{part},name={}\n", p.name));
+                if let Some((a, b)) = part.split_once('-')
+                    && let (Ok(sa), Ok(sb)) = (a.trim().parse::<Ipv4Addr>(), b.trim().parse::<Ipv4Addr>())
+                {
+                    for seg in format_accel_range(sa, sb) {
+                        conf.push_str(&format!("{seg},name={}\n", p.name));
+                    }
+                } else {
+                    conf.push_str(&format!("{part},name={}\n", p.name));
+                }
             }
         }
     }
@@ -645,7 +682,7 @@ mod tests {
         assert!(conf.contains("interface=ether2"));
         assert!(conf.contains("single-session=replace"));
         assert!(conf.contains("gw-ip-address=100.64.0.1"));
-        assert!(conf.contains("100.64.0.2-100.64.0.254,name=pppoe-pool"));
+        assert!(conf.contains("100.64.0.2-254,name=pppoe-pool"));
         assert!(conf.contains("radius\n"));
         assert!(conf.contains("dae-server=0.0.0.0:3799"));
         assert!(conf.contains("vendor=Mikrotik") && conf.contains("attr=Mikrotik-Rate-Limit"));

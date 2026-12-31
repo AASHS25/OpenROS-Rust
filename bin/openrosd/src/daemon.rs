@@ -1253,11 +1253,29 @@ pub fn run_unified_daemon(
     engine: Engine<Box<dyn SystemBackend>>,
     socket_path: &Path,
 ) -> Result<(), String> {
-    // Apply firewall rules and VPN/PPP services on daemon startup
+    // Apply firewall rules, QoS, IPsec, and VPN/PPP services on daemon startup
     {
         let boot_snap = engine.backend().snapshot();
         let _ = openros_firewall::apply_nftables(&boot_snap);
+        // [D-06] Re-apply Simple Queue / Queue Tree via unified QoS compiler at boot
+        let _ = openros_engine::apply_qos_from_snapshot(&boot_snap);
         let _ = openros_engine::apply_vpn_and_ppp_from_snapshot(&boot_snap);
+        // [F-03] Apply IPsec swanctl.conf on boot (retry briefly if charon VICI socket is still coming up)
+        if boot_snap
+            .generic_tables
+            .get("ip/ipsec/peer")
+            .is_some_and(|v| !v.is_empty())
+        {
+            for _ in 0..10 {
+                if std::path::Path::new("/var/run/charon.vici").exists()
+                    || std::path::Path::new("/run/charon.vici").exists()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let _ = openros_engine::apply_swanctl_from_tables(&boot_snap.generic_tables);
+        }
     }
 
     let shared = Arc::new(SharedRuntime {

@@ -9167,7 +9167,7 @@ fn read_kernel_bridge_mdb() -> Vec<BTreeMap<String, String>> {
     rows
 }
 
-fn apply_swanctl_from_tables(
+pub fn apply_swanctl_from_tables(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
 ) -> Result<String, String> {
     let peer_rows = tables.get("ip/ipsec/peer").cloned().unwrap_or_default();
@@ -9180,31 +9180,52 @@ fn apply_swanctl_from_tables(
         matches!(row.get("disabled").map(String::as_str), Some("yes" | "true"))
     };
 
+    // [F-02] Resolve ESP proposal from policy's named proposal (defaulting to "default"),
+    // honoring enc-algorithms, auth-algorithms, and pfs-group.
     let resolve_esp_prop = |pol: &BTreeMap<String, String>| -> String {
-        pol.get("proposal")
+        let pname = pol
+            .get("proposal")
             .map(String::as_str)
-            .and_then(|pname| {
-                prop_rows
-                    .iter()
-                    .find(|pr| pr.get("name").map(String::as_str) == Some(pname))
-            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        prop_rows
+            .iter()
+            .find(|pr| pr.get("name").map(String::as_str) == Some(pname))
             .map(|pr| {
-                let enc = pr
+                let auth = pr
+                    .get("auth-algorithms")
+                    .and_then(|s| s.split(',').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "null")
+                    .unwrap_or("sha256");
+                let enc_raw = pr
                     .get("enc-algorithms")
                     .and_then(|s| s.split(',').next())
-                    .map(|s| match s.trim() {
-                        "aes-256-gcm" => "aes256gcm16".to_string(),
-                        "aes-128-gcm" => "aes128gcm16".to_string(),
-                        "aes-256-cbc" => "aes256-sha256".to_string(),
-                        "aes-128-cbc" => "aes128-sha256".to_string(),
-                        other => other.replace('-', ""),
-                    })
-                    .unwrap_or_else(|| "aes256gcm16".into());
-                let pfs = pr.get("pfs-group").map(String::as_str).unwrap_or("modp2048");
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("aes-256-gcm");
+                let enc_with_auth = match enc_raw {
+                    "aes-256-gcm" => "aes256gcm16".to_string(),
+                    "aes-192-gcm" => "aes192gcm16".to_string(),
+                    "aes-128-gcm" => "aes128gcm16".to_string(),
+                    "aes-256-cbc" | "aes-256" => format!("aes256-{auth}"),
+                    "aes-192-cbc" | "aes-192" => format!("aes192-{auth}"),
+                    "aes-128-cbc" | "aes-128" => format!("aes128-{auth}"),
+                    "aes-256-ctr" => format!("aes256ctr-{auth}"),
+                    "aes-128-ctr" => format!("aes128ctr-{auth}"),
+                    "chacha20poly1305" => "chacha20poly1305".to_string(),
+                    other => format!("{}-{auth}", other.replace('-', "")),
+                };
+                let pfs = pr
+                    .get("pfs-group")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("modp2048");
                 if pfs == "none" {
-                    enc
+                    enc_with_auth
                 } else {
-                    format!("{enc}-{pfs}")
+                    format!("{enc_with_auth}-{pfs}")
                 }
             })
             .unwrap_or_else(|| "aes256gcm16-modp2048".into())
@@ -9348,12 +9369,22 @@ fn apply_swanctl_from_tables(
     let swan_dir = std::path::Path::new("/etc/swanctl/conf.d");
     if swan_dir.exists() {
         let _ = std::fs::write(swan_dir.join("openros.conf"), &conf);
-        let _ = std::process::Command::new("/usr/sbin/swanctl")
+        let vici_ready = std::path::Path::new("/var/run/charon.vici").exists()
+            || std::path::Path::new("/run/charon.vici").exists();
+        if let Ok(out) = std::process::Command::new("/usr/sbin/swanctl")
             .arg("--load-all")
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .output()
+            && !out.status.success()
+            && vici_ready
+        {
+            let msg = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return Err(format!("swanctl --load-all failed: {}", msg.trim()));
+        }
         // [N-03] Terminate active SAs for peers whose peer/identity/policies were disabled
         for dead in &inactive_peer_names {
             let _ = std::process::Command::new("/usr/sbin/swanctl")
@@ -9784,6 +9815,16 @@ pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), 
 /// - PPPoE Server (`pppoe-server`) & PPPoE Client (`pppd`) with IP Pool ranges
 /// - OpenVPN Servers (`openvpn`, TCP/UDP 1194+) with IP Pool ranges & secret auth
 /// - SSTP Server config (`/run/openros-sstp-server.json`, served by native Rust `openros-daemons::sstp`)
+fn pid_file_alive(path: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return false;
+    };
+    pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
 pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
     let tables = &snap.generic_tables;
     let clients = tables
@@ -9798,6 +9839,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
 
     // 1. Write shared chap-secrets & pap-secrets for pppd (PPTP/L2TP/PPPoE/SSTP)
     let mut chap = String::from("# Generated by OpenROS-Rust\n");
+    let mut pppoe_changed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for c in &clients {
         let name = c.get("name").map(String::as_str).unwrap_or("pppoe-out1");
         let iface = c.get("interface").map(String::as_str).unwrap_or("ether1");
@@ -9817,11 +9859,19 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         if peer_dns {
             peer_cfg.push_str("usepeerdns\n");
         }
-        let _ = std::fs::write(format!("/run/openros-pppoe-{name}.peer"), &peer_cfg);
+        let run_peer_path = format!("/run/openros-pppoe-{name}.peer");
+        let prev_peer = std::fs::read_to_string(&run_peer_path).unwrap_or_default();
+        if prev_peer != peer_cfg {
+            pppoe_changed.insert(name.to_string());
+        }
+        let _ = std::fs::write(&run_peer_path, &peer_cfg);
         if std::path::Path::new("/etc/ppp/peers").exists() {
             let _ = std::fs::write(format!("/etc/ppp/peers/openros-{name}"), &peer_cfg);
         }
     }
+    // [F-14] Scope chap-secrets/pap-secrets server column by `/ppp/secret` `service=`
+    // so `service=ovpn`/`sstp` secrets cannot authenticate to PPTP/L2TP, and `pptp`/`l2tp`/`pppoe`
+    // are restricted to their respective pppd `name`.
     for s in &secrets {
         if s.get("disabled").map(String::as_str) == Some("yes") {
             continue;
@@ -9829,6 +9879,15 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         if let Some(u) = s.get("name")
             && !u.is_empty()
         {
+            let svc = s.get("service").map(String::as_str).unwrap_or("any").trim();
+            let server_col = match svc {
+                "" | "any" => "*",
+                "pptp" => "openros-pptp",
+                "l2tp" => "openros-l2tp",
+                "pppoe" => "openros-pppoe",
+                "ovpn" | "sstp" => continue,
+                _ => continue,
+            };
             let p = s.get("password").map(String::as_str).unwrap_or("");
             let remote_raw = s
                 .get("remote-address")
@@ -9841,7 +9900,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             } else {
                 "*"
             };
-            chap.push_str(&format!("\"{u}\" * \"{p}\" {ip_col}\n"));
+            chap.push_str(&format!("\"{u}\" {server_col} \"{p}\" {ip_col}\n"));
         }
     }
     let _ = std::fs::write("/run/openros-chap-secrets", &chap);
@@ -9863,14 +9922,36 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
     }
 
     // 2. PPPoE Clients (pppd)
+    // [F-08] Kill any stale pppd processes for removed/disabled PPPoE clients.
+    // [F-09] Only restart pppd for a client if its peer config changed or process is not running.
+    let active_pppoe_names: std::collections::BTreeSet<String> = clients
+        .iter()
+        .filter(|c| c.get("disabled").map(String::as_str) != Some("yes"))
+        .map(|c| c.get("name").cloned().unwrap_or_else(|| "pppoe-out1".into()))
+        .collect();
+    if let Ok(rd) = std::fs::read_dir("/run") {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if let Some(rest) = fname.strip_prefix("openros-pppoe-")
+                && let Some(cname) = rest.strip_suffix(".pid")
+                && !active_pppoe_names.contains(cname)
+            {
+                kill_pid_file(&format!("/run/{fname}"));
+                let _ = std::fs::remove_file(format!("/run/openros-pppoe-{cname}.peer"));
+                let _ = std::fs::remove_file(format!("/etc/ppp/peers/openros-{cname}"));
+            }
+        }
+    }
     let pppd_bin = std::path::Path::new("/usr/sbin/pppd");
     if pppd_bin.exists() {
         for c in &clients {
             let name = c.get("name").map(String::as_str).unwrap_or("pppoe-out1");
             let disabled = c.get("disabled").map(String::as_str) == Some("yes");
             let pid_file = format!("/run/openros-pppoe-{name}.pid");
-            kill_pid_file(&pid_file);
-            if !disabled {
+            if disabled {
+                kill_pid_file(&pid_file);
+            } else if pppoe_changed.contains(name) || !pid_file_alive(&pid_file) {
+                kill_pid_file(&pid_file);
                 let peer = format!("openros-{name}");
                 spawn_reaped_daemon(pppd_bin, &["call", &peer, "nodetach"], &pid_file);
             }
@@ -9879,7 +9960,6 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
 
     // 3. PPTP Server (pptpd, TCP 1723 + GRE)
     let pptp_pid = "/run/openros-pptpd.pid";
-    kill_pid_file(pptp_pid);
     if let Some(pptp) = tables
         .get("interface/pptp-server/server")
         .and_then(|v| v.first())
@@ -9969,8 +10049,15 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         for d in dns.iter().take(2) {
             opts.push_str(&format!("ms-dns {d}\n"));
         }
+        let prev_pptpd = std::fs::read_to_string("/etc/pptpd.conf").unwrap_or_default();
+        let prev_opts = std::fs::read_to_string("/etc/ppp/options.pptpd").unwrap_or_default();
+        let _ = std::fs::write("/etc/pptpd.conf", &pptpd_conf);
         let _ = std::fs::write("/etc/ppp/options.pptpd", &opts);
-        if enabled {
+        let pptp_changed = prev_pptpd != pptpd_conf || prev_opts != opts;
+        if !enabled {
+            kill_pid_file(pptp_pid);
+        } else if pptp_changed || !pid_file_alive(pptp_pid) {
+            kill_pid_file(pptp_pid);
             let pptpd_bin = std::path::Path::new("/usr/sbin/pptpd");
             if pptpd_bin.exists() {
                 spawn_reaped_daemon(
@@ -9980,11 +10067,12 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
                 );
             }
         }
+    } else {
+        kill_pid_file(pptp_pid);
     }
 
     // 4. L2TP Server (xl2tpd, UDP 1701 + optional strongSwan IPsec PSK)
     let l2tp_pid = "/run/openros-xl2tpd.pid";
-    kill_pid_file(l2tp_pid);
     if let Some(l2tp) = tables
         .get("interface/l2tp-server/server")
         .and_then(|v| v.first())
@@ -10082,7 +10170,11 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         for d in dns.iter().take(2) {
             opts.push_str(&format!("ms-dns {d}\n"));
         }
+        let prev_xl2tpd = std::fs::read_to_string("/etc/xl2tpd/xl2tpd.conf").unwrap_or_default();
+        let prev_l2tp_opts = std::fs::read_to_string("/etc/ppp/options.xl2tpd").unwrap_or_default();
+        let _ = std::fs::write("/etc/xl2tpd/xl2tpd.conf", &xl2tpd_conf);
         let _ = std::fs::write("/etc/ppp/options.xl2tpd", &opts);
+        let l2tp_changed = prev_xl2tpd != xl2tpd_conf || prev_l2tp_opts != opts;
 
         // Optional strongSwan L2TP/IPsec PSK transport profile (numeric proto 17 = UDP)
         let use_ipsec = l2tp.get("use-ipsec").map(String::as_str).unwrap_or("no");
@@ -10108,7 +10200,10 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             }
         }
 
-        if enabled {
+        if !enabled {
+            kill_pid_file(l2tp_pid);
+        } else if l2tp_changed || !pid_file_alive(l2tp_pid) {
+            kill_pid_file(l2tp_pid);
             let xl2tpd_bin = std::path::Path::new("/usr/sbin/xl2tpd");
             if xl2tpd_bin.exists() {
                 spawn_reaped_daemon(
@@ -10118,6 +10213,8 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
                 );
             }
         }
+    } else {
+        kill_pid_file(l2tp_pid);
     }
 
     // 5. PPPoE Servers: prefer carrier-grade Accel-PPP (accel-pppd), fallback to rp-pppoe
@@ -10157,7 +10254,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             let mru = srv.get("max-mru").map(String::as_str).unwrap_or("1480");
             let opt_path = format!("/run/openros-pppoesrv-{idx}.options");
             let mut opts = format!(
-                "require-chap\nrequire-mschap-v2\nmtu {mtu}\nmru {mru}\nlcp-echo-interval 10\nlcp-echo-failure 3\nipparam pppoe\n"
+                "name openros-pppoe\nrequire-chap\nrequire-mschap-v2\nmtu {mtu}\nmru {mru}\nlcp-echo-interval 10\nlcp-echo-failure 3\nipparam pppoe\n"
             );
             for d in dns.iter().take(2) {
                 opts.push_str(&format!("ms-dns {d}\n"));
@@ -10196,14 +10293,8 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
     }
 
     // 6. OpenVPN Servers (openvpn)
-    if let Ok(rd) = std::fs::read_dir("/run") {
-        for ent in rd.flatten() {
-            let fname = ent.file_name().to_string_lossy().to_string();
-            if fname.starts_with("openros-ovpnsrv-") && fname.ends_with(".pid") {
-                kill_pid_file(&format!("/run/{fname}"));
-            }
-        }
-    }
+    // [F-09] Diff-based reload: only restart an OpenVPN instance when its own config changes,
+    // and kill stale instances that were removed or disabled. Auth file updates live without restart!
     let ovpn_bin = std::path::Path::new("/usr/sbin/openvpn");
     // Auth helper script for OpenVPN username/password verification against /ppp/secret
     let mut ovpn_users = String::new();
@@ -10232,6 +10323,8 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         let _ = std::fs::set_permissions(auth_script, std::fs::Permissions::from_mode(0o755));
     }
 
+    let mut active_ovpn_indices: std::collections::BTreeSet<usize> =
+        std::collections::BTreeSet::new();
     for (idx, srv) in tables
         .get("interface/ovpn-server/server")
         .cloned()
@@ -10242,6 +10335,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         if srv.get("disabled").map(String::as_str) == Some("yes") {
             continue;
         }
+        active_ovpn_indices.insert(idx);
         let port = srv.get("port").map(String::as_str).unwrap_or("1194");
         let proto = match srv.get("protocol").map(String::as_str).unwrap_or("tcp") {
             "udp" => "udp",
@@ -10299,8 +10393,10 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             } else {
                 std::net::Ipv4Addr::from((u32::from(s) & mask_u32) + 1)
             };
+            // [F-10] Explicitly push `topology subnet` and `route-gateway` so standard OpenVPN
+            // clients connect and route properly without manually passing `--topology subnet`.
             cfg.push_str(&format!(
-                "mode server\ntls-server\nifconfig {server_ip} {mask_ip}\nifconfig-pool {s} {e} {mask_ip}\n"
+                "mode server\ntls-server\nifconfig {server_ip} {mask_ip}\nifconfig-pool {s} {e} {mask_ip}\npush \"topology subnet\"\npush \"route-gateway {server_ip}\"\n"
             ));
         } else {
             cfg.push_str(&format!("server 10.255.251.0 {mask_ip}\n"));
@@ -10309,10 +10405,27 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             cfg.push_str(&format!("push \"dhcp-option DNS {d}\"\n"));
         }
         let cfg_path = format!("/run/openros-ovpnsrv-{idx}.conf");
+        let prev_cfg = std::fs::read_to_string(&cfg_path).unwrap_or_default();
         let _ = std::fs::write(&cfg_path, &cfg);
-        if ovpn_bin.exists() && std::path::Path::new(&cert_path).exists() {
-            let pid_path = format!("/run/openros-ovpnsrv-{idx}.pid");
+        let pid_path = format!("/run/openros-ovpnsrv-{idx}.pid");
+        if ovpn_bin.exists()
+            && std::path::Path::new(&cert_path).exists()
+            && (prev_cfg != cfg || !pid_file_alive(&pid_path))
+        {
+            kill_pid_file(&pid_path);
             spawn_reaped_daemon(ovpn_bin, &["--config", &cfg_path], &pid_path);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir("/run") {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if let Some(rest) = fname.strip_prefix("openros-ovpnsrv-")
+                && let Some(idx_s) = rest.strip_suffix(".pid")
+                && let Ok(idx) = idx_s.parse::<usize>()
+                && !active_ovpn_indices.contains(&idx)
+            {
+                kill_pid_file(&format!("/run/{fname}"));
+            }
         }
     }
 

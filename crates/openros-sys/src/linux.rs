@@ -2766,7 +2766,13 @@ pub mod native {
             let before = self.shadow.list_generic(table);
             self.shadow.set_generic(table, id_or_index, fields)?;
             let after = self.shadow.list_generic(table);
-            let _ = self.apply_tier3_linux(table, &before, &after);
+            // [M-02] Propagate kernel errors on set_generic and roll back shadow table on failure
+            if let Err(e) = self.apply_tier3_linux(table, &before, &after) {
+                let mut snap = self.shadow.snapshot();
+                snap.generic_tables.insert(table.to_string(), before);
+                let _ = self.shadow.restore(snap);
+                return Err(e);
+            }
             Ok(())
         }
         fn remove_generic(&mut self, table: &str, id_or_index: &str) -> Result<(), String> {
@@ -2923,8 +2929,6 @@ pub mod native {
                 "interface/ipip",
                 "interface/6to4",
                 "interface/bridge/vlan",
-                "queue/simple",
-                "queue/tree",
             ];
             let prev_generics = self.shadow.snapshot().generic_tables;
             let next_generics = snapshot.generic_tables.clone();
@@ -3284,13 +3288,50 @@ pub mod native {
                 args.push("endpoint".into());
                 args.push(ep_fmt);
             }
-            let ka = r
-                .get("persistent-keepalive")
-                .map(|s| s.trim_end_matches('s'))
-                .filter(|s| !s.is_empty())
-                .unwrap_or("0");
+            // [M-02] Parse RouterOS durations like "1m10s", "25s", "1h2m3s", or plain seconds
+            let ka_secs: String = match r.get("persistent-keepalive").map(|s| s.trim()) {
+                None | Some("") | Some("0") | Some("0s") | Some("off") => "0".to_string(),
+                Some(raw) => {
+                    if let Ok(n) = raw.parse::<u32>() {
+                        n.to_string()
+                    } else {
+                        let mut total = 0u32;
+                        let mut cur = 0u32;
+                        let mut had_digit = false;
+                        for ch in raw.chars() {
+                            if let Some(d) = ch.to_digit(10) {
+                                cur = cur.saturating_mul(10).saturating_add(d);
+                                had_digit = true;
+                            } else if had_digit {
+                                let mult = match ch {
+                                    'd' | 'D' => 86400,
+                                    'h' | 'H' => 3600,
+                                    'm' | 'M' => 60,
+                                    's' | 'S' => 1,
+                                    _ => {
+                                        return Err(format!(
+                                            "invalid persistent-keepalive duration '{raw}'"
+                                        ));
+                                    }
+                                };
+                                total = total.saturating_add(cur.saturating_mul(mult));
+                                cur = 0;
+                                had_digit = false;
+                            } else {
+                                return Err(format!(
+                                    "invalid persistent-keepalive duration '{raw}'"
+                                ));
+                            }
+                        }
+                        if had_digit {
+                            total = total.saturating_add(cur);
+                        }
+                        total.to_string()
+                    }
+                }
+            };
             args.push("persistent-keepalive".into());
-            args.push(ka.to_string());
+            args.push(ka_secs);
 
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let res = Self::run_cmd_checked(wg, &refs);
@@ -3298,16 +3339,6 @@ pub mod native {
                 let _ = fs::remove_file(p);
             }
             res
-        }
-
-        fn tc_bin() -> &'static str {
-            if Path::new("/sbin/tc").exists() {
-                "/sbin/tc"
-            } else if Path::new("/usr/sbin/tc").exists() {
-                "/usr/sbin/tc"
-            } else {
-                "tc"
-            }
         }
 
         fn bridge_bin() -> &'static str {
@@ -3375,7 +3406,13 @@ pub mod native {
                         } else {
                             "up"
                         };
-                        Self::run_cmd_best_effort(ip, &["link", "set", "dev", name, state]);
+                        // [F-07] Check `ip link set up` so UDP port conflicts fail loudly instead of marking interface running
+                        if let Err(e) = Self::run_cmd_checked(ip, &["link", "set", "dev", name, state]) {
+                            if created {
+                                Self::run_cmd_best_effort(ip, &["link", "del", "dev", name]);
+                            }
+                            return Err(e);
+                        }
                         // If newly created, re-apply any stored peers targeting this interface
                         if created {
                             let peers = self.list_generic("interface/wireguard/peers");
@@ -3721,95 +3758,10 @@ pub mod native {
                         self.reconcile_bridge_vlans(&br);
                     }
                 }
-                "queue/simple" | "queue/tree" | "queue/type" => {
-                    let tc = Self::tc_bin();
-                    if !Path::new(tc).exists() {
-                        return Ok(());
-                    }
-                    let all_ifaces: Vec<String> = self
-                        .list_interfaces()
-                        .into_iter()
-                        .map(|i| i.name)
-                        .collect();
-                    let simple_rows = self.shadow.list_generic("queue/simple");
-                    let type_rows = self.shadow.list_generic("queue/type");
-                    let mut touched: BTreeSet<String> = BTreeSet::new();
-                    for r in &simple_rows {
-                        if r.get("disabled").map(String::as_str) == Some("yes") {
-                            continue;
-                        }
-                        let target = r.get("target").map(String::as_str).unwrap_or("");
-                        let iface = if all_ifaces.iter().any(|i| i == target) {
-                            target.to_string()
-                        } else if let Some(first) = all_ifaces.first() {
-                            first.clone()
-                        } else {
-                            continue;
-                        };
-                        let max_lim = r.get("max-limit").map(String::as_str).unwrap_or("0/0");
-                        let rate_raw = max_lim.split('/').next().unwrap_or("0").trim();
-                        let q_name = r.get("queue").map(String::as_str).unwrap_or("fq-codel");
-                        let kind = type_rows
-                            .iter()
-                            .find(|qt| qt.get("name").map(String::as_str) == Some(q_name))
-                            .and_then(|qt| qt.get("kind").map(String::as_str))
-                            .unwrap_or(q_name);
-                        let rate_tc = if rate_raw.is_empty() || rate_raw == "0" {
-                            None
-                        } else if rate_raw.ends_with(['k', 'K', 'm', 'M', 'g', 'G']) {
-                            let (n, u) = rate_raw.split_at(rate_raw.len() - 1);
-                            Some(format!("{n}{}bit", u.to_ascii_lowercase()))
-                        } else {
-                            Some(format!("{rate_raw}bit"))
-                        };
-                        match kind {
-                            "cake" => {
-                                if let Some(bw) = rate_tc {
-                                    Self::run_cmd_best_effort(
-                                        tc,
-                                        &["qdisc", "replace", "dev", &iface, "root", "cake", "bandwidth", &bw, "diffserv3"],
-                                    );
-                                } else {
-                                    Self::run_cmd_best_effort(
-                                        tc,
-                                        &["qdisc", "replace", "dev", &iface, "root", "cake", "diffserv3"],
-                                    );
-                                }
-                            }
-                            _ => {
-                                if let Some(bw) = rate_tc {
-                                    Self::run_cmd_best_effort(
-                                        tc,
-                                        &["qdisc", "replace", "dev", &iface, "root", "handle", "1:", "htb", "default", "10"],
-                                    );
-                                    Self::run_cmd_best_effort(
-                                        tc,
-                                        &["class", "replace", "dev", &iface, "parent", "1:", "classid", "1:10", "htb", "rate", &bw],
-                                    );
-                                    Self::run_cmd_best_effort(
-                                        tc,
-                                        &["qdisc", "replace", "dev", &iface, "parent", "1:10", "fq_codel"],
-                                    );
-                                } else {
-                                    Self::run_cmd_best_effort(
-                                        tc,
-                                        &["qdisc", "replace", "dev", &iface, "root", "fq_codel"],
-                                    );
-                                }
-                            }
-                        }
-                        touched.insert(iface);
-                    }
-                    // Clear root qdisc if all simple queues were removed for a previously queued target
-                    for r in before {
-                        if let Some(target) = r.get("target")
-                            && all_ifaces.iter().any(|i| i == target)
-                            && !touched.contains(target)
-                        {
-                            Self::run_cmd_best_effort(tc, &["qdisc", "del", "dev", target, "root"]);
-                        }
-                    }
-                }
+                // [D-06] QoS (`queue/simple`, `queue/tree`, `queue/type`) is applied exclusively by
+                // `openros_engine::apply_qos_from_snapshot` (which uses per-target u32/fwmark filters)
+                // so restore/rollback never overwrites WAN with a filterless root HTB class.
+                "queue/simple" | "queue/tree" | "queue/type" => {}
                 _ => {}
             }
             Ok(())
