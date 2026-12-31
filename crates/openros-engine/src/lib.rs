@@ -8130,8 +8130,28 @@ impl<B: SystemBackend> Engine<B> {
                 let has_sfdisk = std::path::Path::new("/sbin/sfdisk").exists();
                 let has_mkfs_vfat = std::path::Path::new("/sbin/mkfs.vfat").exists();
 
-                let use_full_bootable =
-                    has_boot_src && has_sfdisk && has_mkfs_vfat && disk_bytes >= 180 * 1024 * 1024;
+                // [Q-05] Refuse tiny (< 180 MiB) disks unless caller explicitly passes data-only=yes
+                let data_only = kv
+                    .get("data-only")
+                    .and_then(|s| Value::parse_bool(s))
+                    .unwrap_or(false);
+                if has_boot_src
+                    && has_sfdisk
+                    && has_mkfs_vfat
+                    && disk_bytes > 0
+                    && disk_bytes < 180 * 1024 * 1024
+                    && !data_only
+                {
+                    return Err(format!(
+                        "refused: target disk '{disk}' is {} MiB (< 180 MiB minimum for bootable install); use a larger disk or pass data-only=yes",
+                        disk_bytes / (1024 * 1024)
+                    ));
+                }
+                let use_full_bootable = has_boot_src
+                    && has_sfdisk
+                    && has_mkfs_vfat
+                    && disk_bytes >= 180 * 1024 * 1024
+                    && !data_only;
 
                 let data_dev = if use_full_bootable {
                     let (p1, p2) = if disk.chars().last().is_some_and(|c| c.is_ascii_digit()) {

@@ -795,9 +795,10 @@ const VIEWS = {
         {k:'servers',l:'Servers',placeholder:'1.1.1.1,8.8.8.8'},{k:'allow-remote-requests',l:'Allow Remote Requests',type:'select',opts:['yes','no']}
       ]},
       { id:'static', label:'Static', endpoint:'/rest/ip/dns/static', cols:[
-        {k:'name',l:'Name'},{k:'address',l:'Address'},{k:'ttl',l:'TTL'},{k:'comment',l:'Comment'}
+        {k:'name',l:'Name'},{k:'address',l:'Address'},{k:'comment',l:'Comment'}
       ], fields:[
-        {k:'name',l:'Name',req:true,placeholder:'router.lan'},{k:'address',l:'Address',req:true,placeholder:'192.168.88.1'},{k:'ttl',l:'TTL',def:'1d'},{k:'comment',l:'Comment'}
+        // [P-08] Do not send unsupported default ttl on /ip/dns/static
+        {k:'name',l:'Name',req:true,placeholder:'router.lan'},{k:'address',l:'Address',req:true,placeholder:'192.168.88.1'},{k:'comment',l:'Comment'}
       ]},
       { id:'cache', label:'Cache', endpoint:'/rest/ip/dns/cache', readonly:true, cols:[
         {k:'name',l:'Name'},{k:'type',l:'Type'},{k:'data',l:'Data'},{k:'ttl',l:'TTL'}
@@ -1153,7 +1154,8 @@ const VIEWS = {
   'routing/ospf': {
     title:'OSPF (FRR)', icon:'routing',
     tabs:[
-      { id:'inst', label:'Instances', endpoint:'/rest/routing/ospf/instance', cols:[{k:'name',l:'Name'},{k:'router-id',l:'Router ID'},{k:'version',l:'Version'}], fields:[{k:'name',l:'Name',req:true,def:'default-v2'},{k:'router-id',l:'Router ID',req:true},{k:'version',l:'Version',def:'2'}]},
+      // [P-09] Leave OSPF version optional (defaults server-side to v2) so New/Edit succeed
+      { id:'inst', label:'Instances', endpoint:'/rest/routing/ospf/instance', cols:[{k:'name',l:'Name'},{k:'router-id',l:'Router ID'},{k:'version',l:'Version'}], fields:[{k:'name',l:'Name',req:true,def:'default-v2'},{k:'router-id',l:'Router ID',req:true},{k:'version',l:'Version',placeholder:'2'}]},
       { id:'areas', label:'Areas', endpoint:'/rest/routing/ospf/area', cols:[{k:'name',l:'Name'},{k:'area-id',l:'Area ID'},{k:'instance',l:'Instance'}], fields:[{k:'name',l:'Name',req:true,def:'backbone'},{k:'area-id',l:'Area ID',def:'0.0.0.0'},{k:'instance',l:'Instance',def:'default-v2'}]},
       { id:'tpl', label:'Interface Templates', endpoint:'/rest/routing/ospf/interface-template', cols:[{k:'area',l:'Area'},{k:'interfaces',l:'Interfaces'},{k:'networks',l:'Networks'}], fields:[{k:'area',l:'Area',def:'backbone'},{k:'interfaces',l:'Interfaces',def:'ether1'},{k:'networks',l:'Networks'}]},
       { id:'ospf_neigh', label:'OSPF Neighbors (Live)', kind:'frr_ospf_neighbors' }
@@ -1923,8 +1925,9 @@ function renderGenericTable(cols, isIface){
     if(dyn) flags += '<span class="flag-b D" title="Dynamic">D</span>';
     if(inv) flags += '<span class="flag-b I" title="Invalid">I</span>';
 
-    tbody += `<tr class="data-row ${dis?'disabled-row':''} ${sel?'selected':''}" onclick="onRowClick(event,'${esc(id)}')">`;
-    tbody += `<td class="col-chk" onclick="event.stopPropagation()"><input type="checkbox" ${sel?'checked':''} onchange="toggleSelectRow('${esc(id)}',this.checked)"></td>`;
+    // [P-14] Use data-id attributes + addEventListener instead of inline JS interpolation
+    tbody += `<tr class="data-row ${dis?'disabled-row':''} ${sel?'selected':''}" data-id="${esc(id)}">`;
+    tbody += `<td class="col-chk"><input class="row-chk" type="checkbox" data-id="${esc(id)}" ${sel?'checked':''}></td>`;
     tbody += `<td class="col-flags">${flags}</td>`;
     for(const c of cols){
       const val = r[c.k] ?? '';
@@ -1938,6 +1941,15 @@ function renderGenericTable(cols, isIface){
   }
   tbody += '</tbody>';
   pane.innerHTML = `<table class="ros-table">${thead}${tbody}</table>`;
+  pane.querySelectorAll('tr.data-row').forEach(tr => {
+    tr.addEventListener('click', ev => onRowClick(ev, tr.dataset.id));
+  });
+  pane.querySelectorAll('td.col-chk').forEach(td => {
+    td.addEventListener('click', ev => ev.stopPropagation());
+  });
+  pane.querySelectorAll('input.row-chk').forEach(chk => {
+    chk.addEventListener('change', () => toggleSelectRow(chk.dataset.id, chk.checked));
+  });
 }
 
 function sortBy(col){
@@ -2017,15 +2029,18 @@ function openIfaceModal(row){
     </div>`;
   document.getElementById('modal-ftr').innerHTML = `
     <button class="btn" onclick="closeModal()">Cancel</button>
-    <button class="btn primary" onclick="saveIfaceModal('${esc(row.name)}')">OK</button>`;
+    <button class="btn primary" id="save-iface-btn">OK</button>`;
+  document.getElementById('save-iface-btn').addEventListener('click', () => saveIfaceModal(row.name));
   document.getElementById('modal-bg').classList.add('open');
 }
 
 async function saveIfaceModal(name){
   const mtu = document.getElementById('mf-mtu').value.trim();
   const dis = document.getElementById('mf-dis').value;
+  // [P-13] Send edited interface comment to backend
+  const cmt = document.getElementById('mf-cmt').value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   try{
-    await api('POST', '/rest/exec', { command: `/interface set "${name}" mtu=${mtu} disabled=${dis}` });
+    await api('POST', '/rest/exec', { command: `/interface set "${name}" mtu=${mtu} disabled=${dis} comment="${cmt}"` });
     closeModal();
     toast(`Updated interface ${name}`);
     refreshCurrent();
@@ -2084,9 +2099,11 @@ async function saveFormModal(editId){
     if(f.req && !v.trim()){ toast(`Field "${f.l}" is required`, true); return; }
     // [P-01] Never send empty password fields on edit/create (empty = unchanged)
     if(f.type === 'password' && v === '') continue;
+    // [P-10] Never send empty protocol (or empty unchanged optional fields) on edit/create
+    if(f.k === 'protocol' && v.trim() === '') continue;
     if(editId){
       const origVal = String(orig[f.k] ?? '');
-      if(v !== origVal) body[f.k] = v;
+      if(v !== origVal && !(v === '' && origVal === '')) body[f.k] = v;
     }else if(v !== ''){
       body[f.k] = v;
     }

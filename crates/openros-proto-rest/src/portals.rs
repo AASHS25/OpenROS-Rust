@@ -944,7 +944,11 @@ async function doLogin(){{
       document.getElementById('cust-view').classList.remove('hide');
       document.getElementById('cust-body').innerHTML = `<p><b>Username:</b> ${{d.username}}</p><p><b>Profile:</b> ${{d.profile}}</p><p><b>Shared Users:</b> ${{d.shared_users}}</p><p><b>Comment:</b> ${{d.comment||'-'}}</p>`;
     }}else{{
-      authHdr='Basic '+btoa(u+':'+p);
+      // [P-15] UTF-8 encode credentials before Base64 so non-ASCII passwords authenticate
+      const utf8 = new TextEncoder().encode(u+':'+p);
+      let bin = '';
+      for(const b of utf8) bin += String.fromCharCode(b);
+      authHdr='Basic '+btoa(bin);
       await api('GET','/rest/user-manager/status');
       document.getElementById('login-view').classList.add('hide');
       document.getElementById('admin-view').classList.remove('hide');

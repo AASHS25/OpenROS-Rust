@@ -2283,6 +2283,32 @@ fn handle_keys<B: SystemBackend>(
                 .collect();
             list_reply(msg, objs)
         }
+        STD_ADD => {
+            // [N-08] Persist IPsec key entry instead of returning silent empty reply
+            let name = msg.get_text(STD_NAME).unwrap_or_else(|| "key1".into());
+            let key_size = msg.get_u32(0x01).unwrap_or(2048);
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            match g.execute(
+                &format!(
+                    "/ip ipsec key add name=\"{}\" key-size={key_size}",
+                    escape_q(&name)
+                ),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
         STD_REMOVE => {
             let ids = msg.get_target_ids();
             let mut g = engine.lock().expect("engine mutex poisoned");
