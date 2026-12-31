@@ -601,18 +601,27 @@ pub(crate) fn handle_hotspot_servers<B: SystemBackend>(
                   profs: &[BTreeMap<String, String>]| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, row_obj_id(r, idx));
-        o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("hotspot1"));
+        o.add_string(
+            STD_NAME,
+            r.get("name").map(String::as_str).unwrap_or("hotspot1"),
+        );
         o.add_u32(
             0x01,
             iface_id_from_name(r.get("interface").map(String::as_str).unwrap_or(""), ifaces),
         );
         o.add_u32(
             0x02,
-            pool_id_from_name(r.get("address-pool").map(String::as_str).unwrap_or(""), pools),
+            pool_id_from_name(
+                r.get("address-pool").map(String::as_str).unwrap_or(""),
+                pools,
+            ),
         );
         o.add_u32(
             0x08,
-            srv_profile_id_from_name(r.get("profile").map(String::as_str).unwrap_or("default"), profs),
+            srv_profile_id_from_name(
+                r.get("profile").map(String::as_str).unwrap_or("default"),
+                profs,
+            ),
         );
         o.add_u32(0x06, parse_u32(r, "addresses-per-mac", 2));
         o.add_u32(0x0C, parse_dur_u32(r, "idle-timeout", 300));
@@ -652,9 +661,14 @@ pub(crate) fn handle_hotspot_servers<B: SystemBackend>(
             let ifaces = b.list_interfaces();
             let pools = b.list_pools();
             let profs = b.list_generic(HS_PROFILES);
-            if let Some((i, r)) = rows.iter().enumerate().find(|(i, r)| row_obj_id(r, *i) == id) {
+            if let Some((i, r)) = rows
+                .iter()
+                .enumerate()
+                .find(|(i, r)| row_obj_id(r, *i) == id)
+            {
                 let mut rep = base_reply(msg);
-                rep.fields.extend(encode(r, i, &ifaces, &pools, &profs).fields);
+                rep.fields
+                    .extend(encode(r, i, &ifaces, &pools, &profs).fields);
                 rep
             } else {
                 error_reply(msg, ERR_NO_ITEM, "Hotspot server not found")
@@ -808,7 +822,10 @@ pub(crate) fn handle_hotspot_server_profiles<B: SystemBackend>(
     let encode = |r: &BTreeMap<String, String>, id: u32, is_default: bool| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, id);
-        o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("default"));
+        o.add_string(
+            STD_NAME,
+            r.get("name").map(String::as_str).unwrap_or("default"),
+        );
         if let Some(ip_s) = r.get("hotspot-address")
             && let Ok(ip) = Ipv4Addr::from_str(ip_s.trim())
         {
@@ -817,7 +834,9 @@ pub(crate) fn handle_hotspot_server_profiles<B: SystemBackend>(
         o.add_string(0x79, r.get("dns-name").map(String::as_str).unwrap_or(""));
         o.add_string(
             0x86,
-            r.get("html-directory").map(String::as_str).unwrap_or("hotspot"),
+            r.get("html-directory")
+                .map(String::as_str)
+                .unwrap_or("hotspot"),
         );
         o.add_string(0x88, r.get("rate-limit").map(String::as_str).unwrap_or(""));
         o.add_u32(
@@ -856,7 +875,15 @@ pub(crate) fn handle_hotspot_server_profiles<B: SystemBackend>(
             }
             for (i, r) in rows.iter().enumerate() {
                 let is_def = r.get("name").map(String::as_str) == Some("default");
-                objs.push(encode(r, if is_def { DEFAULT_PROF_ID } else { row_obj_id(r, i) }, is_def));
+                objs.push(encode(
+                    r,
+                    if is_def {
+                        DEFAULT_PROF_ID
+                    } else {
+                        row_obj_id(r, i)
+                    },
+                    is_def,
+                ));
             }
             list_reply(msg, objs)
         }
@@ -876,12 +903,17 @@ pub(crate) fn handle_hotspot_server_profiles<B: SystemBackend>(
                 def.insert("name".into(), "default".into());
                 def.insert("html-directory".into(), "hotspot".into());
                 let mut rep = base_reply(msg);
-                rep.fields.extend(encode(&def, DEFAULT_PROF_ID, true).fields);
+                rep.fields
+                    .extend(encode(&def, DEFAULT_PROF_ID, true).fields);
                 return rep;
             }
             if let Some((_i, r)) = rows.iter().enumerate().find(|(i, r)| {
                 let is_def = r.get("name").map(String::as_str) == Some("default");
-                (if is_def { DEFAULT_PROF_ID } else { row_obj_id(r, *i) }) == id
+                (if is_def {
+                    DEFAULT_PROF_ID
+                } else {
+                    row_obj_id(r, *i)
+                }) == id
             }) {
                 let is_def = r.get("name").map(String::as_str) == Some("default");
                 let mut rep = base_reply(msg);
@@ -947,7 +979,11 @@ pub(crate) fn handle_hotspot_server_profiles<B: SystemBackend>(
             for id in &ids {
                 if let Some(ex) = rows.iter().enumerate().find_map(|(i, r)| {
                     let is_def = r.get("name").map(String::as_str) == Some("default");
-                    let oid = if is_def { DEFAULT_PROF_ID } else { row_obj_id(r, i) };
+                    let oid = if is_def {
+                        DEFAULT_PROF_ID
+                    } else {
+                        row_obj_id(r, i)
+                    };
                     (oid == *id).then_some(r)
                 }) && let Some(raw_id) = ex.get(".id").cloned()
                 {
@@ -1024,7 +1060,10 @@ pub(crate) fn handle_hotspot_users<B: SystemBackend>(
         o.add_u32(STD_ID, row_obj_id(r, idx));
         o.add_u32(
             0x0C,
-            server_id_from_name(r.get("server").map(String::as_str).unwrap_or("all"), servers),
+            server_id_from_name(
+                r.get("server").map(String::as_str).unwrap_or("all"),
+                servers,
+            ),
         );
         o.add_string(0x01, r.get("name").map(String::as_str).unwrap_or(""));
         o.add_string(0x02, r.get("password").map(String::as_str).unwrap_or(""));
@@ -1040,7 +1079,10 @@ pub(crate) fn handle_hotspot_users<B: SystemBackend>(
         }
         o.add_u32(
             0x05,
-            user_profile_id_from_name(r.get("profile").map(String::as_str).unwrap_or("default"), uprofs),
+            user_profile_id_from_name(
+                r.get("profile").map(String::as_str).unwrap_or("default"),
+                uprofs,
+            ),
         );
         if let Some(e) = r.get("email").filter(|s| !s.is_empty()) {
             o.add_string(0x0D, e);
@@ -1084,7 +1126,11 @@ pub(crate) fn handle_hotspot_users<B: SystemBackend>(
             let rows = b.list_generic(HS_USERS);
             let servers = b.list_generic(HS_SERVERS);
             let uprofs = b.list_generic(HS_USER_PROFILES);
-            if let Some((i, r)) = rows.iter().enumerate().find(|(i, r)| row_obj_id(r, *i) == id) {
+            if let Some((i, r)) = rows
+                .iter()
+                .enumerate()
+                .find(|(i, r)| row_obj_id(r, *i) == id)
+            {
                 let mut rep = base_reply(msg);
                 rep.fields.extend(encode(r, i, &servers, &uprofs).fields);
                 rep
@@ -1264,7 +1310,10 @@ pub(crate) fn handle_hotspot_user_profiles<B: SystemBackend>(
         o.add_string(0x01, r.get("name").map(String::as_str).unwrap_or("default"));
         o.add_u32(
             0x13,
-            pool_id_from_name(r.get("address-pool").map(String::as_str).unwrap_or(""), pools),
+            pool_id_from_name(
+                r.get("address-pool").map(String::as_str).unwrap_or(""),
+                pools,
+            ),
         );
         o.add_u32(0x02, parse_dur_u32(r, "session-timeout", 0));
         o.add_u32(0x03, parse_dur_u32(r, "idle-timeout", 0));
@@ -1301,7 +1350,11 @@ pub(crate) fn handle_hotspot_user_profiles<B: SystemBackend>(
                 let is_def = r.get("name").map(String::as_str) == Some("default");
                 objs.push(encode(
                     r,
-                    if is_def { DEFAULT_UPROF_ID } else { row_obj_id(r, i) },
+                    if is_def {
+                        DEFAULT_UPROF_ID
+                    } else {
+                        row_obj_id(r, i)
+                    },
                     is_def,
                     &pools,
                 ));
@@ -1624,7 +1677,8 @@ pub(crate) fn handle_hotspot_ip_bindings<B: SystemBackend>(
                         o.add_raw(0x01, mac.to_vec());
                     }
                     if let Some(ip_s) = r.get("address")
-                        && let Ok(ip) = Ipv4Addr::from_str(ip_s.split('/').next().unwrap_or("").trim())
+                        && let Ok(ip) =
+                            Ipv4Addr::from_str(ip_s.split('/').next().unwrap_or("").trim())
                     {
                         o.add_u32(0x07, ipv4_to_le_u32(ip));
                     }
@@ -1920,7 +1974,10 @@ pub(crate) fn handle_hotspot_walled_garden<B: SystemBackend>(
                 {
                     let mut p = BTreeMap::new();
                     if let Some(v) = msg.get_u32(0xBC6) {
-                        p.insert("action".into(), if v == 1 { "deny" } else { "allow" }.into());
+                        p.insert(
+                            "action".into(),
+                            if v == 1 { "deny" } else { "allow" }.into(),
+                        );
                     }
                     if let Some(v) = msg.get_text(0xBBF) {
                         p.insert("dst-host".into(), v);
@@ -1990,12 +2047,14 @@ pub(crate) fn handle_hotspot_walled_garden_ip<B: SystemBackend>(
                         act_to_code(r.get("action").map(String::as_str).unwrap_or("accept")),
                     );
                     if let Some(src) = r.get("src-address")
-                        && let Ok(ip) = Ipv4Addr::from_str(src.split('/').next().unwrap_or("").trim())
+                        && let Ok(ip) =
+                            Ipv4Addr::from_str(src.split('/').next().unwrap_or("").trim())
                     {
                         o.add_u32(0x32, ipv4_to_le_u32(ip));
                     }
                     if let Some(dst) = r.get("dst-address")
-                        && let Ok(ip) = Ipv4Addr::from_str(dst.split('/').next().unwrap_or("").trim())
+                        && let Ok(ip) =
+                            Ipv4Addr::from_str(dst.split('/').next().unwrap_or("").trim())
                     {
                         o.add_u32(0x34, ipv4_to_le_u32(ip));
                     }
@@ -2039,17 +2098,32 @@ pub(crate) fn handle_hotspot_walled_garden_ip<B: SystemBackend>(
             } else if let Some(ps) = msg.get_text(0x0B).filter(|s| !s.is_empty()) {
                 row.insert("protocol".into(), ps);
             }
-            if let Some(dp) = msg.get_text(0x63).or_else(|| msg.get_text(0x7D4)).filter(|s| !s.is_empty()) {
+            if let Some(dp) = msg
+                .get_text(0x63)
+                .or_else(|| msg.get_text(0x7D4))
+                .filter(|s| !s.is_empty())
+            {
                 row.insert("dst-port".into(), dp);
             } else if let Some(arr) = msg.get_u32_array(0x63)
                 && !arr.is_empty()
             {
-                let ports: Vec<String> = arr.chunks(2).map(|c| {
-                    if c.len() == 2 && c[1] > c[0] { format!("{}-{}", c[0], c[1]) } else { c[0].to_string() }
-                }).collect();
+                let ports: Vec<String> = arr
+                    .chunks(2)
+                    .map(|c| {
+                        if c.len() == 2 && c[1] > c[0] {
+                            format!("{}-{}", c[0], c[1])
+                        } else {
+                            c[0].to_string()
+                        }
+                    })
+                    .collect();
                 row.insert("dst-port".into(), ports.join(","));
             }
-            if let Some(sp) = msg.get_text(0x62).or_else(|| msg.get_text(0x7D3)).filter(|s| !s.is_empty()) {
+            if let Some(sp) = msg
+                .get_text(0x62)
+                .or_else(|| msg.get_text(0x7D3))
+                .filter(|s| !s.is_empty())
+            {
                 row.insert("src-port".into(), sp);
             }
             row.insert(

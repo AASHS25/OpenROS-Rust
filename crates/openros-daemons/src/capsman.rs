@@ -181,7 +181,10 @@ pub fn parse_capwap_control(raw: &[u8]) -> Option<CapwapControlPacket> {
         pos += elen;
         match etype {
             ELEM_WTP_NAME => {
-                wtp_name = String::from_utf8_lossy(val).trim_matches('\0').trim().to_string();
+                wtp_name = String::from_utf8_lossy(val)
+                    .trim_matches('\0')
+                    .trim()
+                    .to_string();
             }
             ELEM_WTP_DESCRIPTOR if val.len() >= 2 => {
                 radios = u32::from(val[0]).max(1);
@@ -310,11 +313,7 @@ impl CapsmanState {
             let mask = !0u32 << (32 - pfx.min(32));
             (u32::from(ip) & mask) == (u32::from(net) & mask)
         };
-        let forbid_all = self
-            .config
-            .forbidden_interfaces
-            .iter()
-            .any(|i| i == "all");
+        let forbid_all = self.config.forbidden_interfaces.iter().any(|i| i == "all");
         if let std::net::IpAddr::V4(peer_v4) = peer.ip() {
             let explicitly_allowed = self
                 .config

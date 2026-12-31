@@ -139,10 +139,7 @@ pub fn expire_sessions<B: openros_sys::SystemBackend>(engine: &mut crate::Engine
                 .find(|r| r.get("name").map(String::as_str) == Some(uname.as_str()))
                 && let Some(uid) = u.remove(".id")
             {
-                let prev = u
-                    .get("uptime")
-                    .map(|s| parse_duration_secs(s))
-                    .unwrap_or(0);
+                let prev = u.get("uptime").map(|s| parse_duration_secs(s)).unwrap_or(0);
                 let new_total = prev.saturating_add(elapsed);
                 u.insert("uptime".into(), format!("{new_total}s"));
                 let _ = engine.backend_mut().set_generic(HS_USERS, &uid, u);
@@ -232,7 +229,9 @@ pub fn list_live_hosts(
                 );
                 m.insert(
                     "server".into(),
-                    a.get("server").cloned().unwrap_or_else(|| "hotspot1".into()),
+                    a.get("server")
+                        .cloned()
+                        .unwrap_or_else(|| "hotspot1".into()),
                 );
                 m.insert("bypassed".into(), "no".into());
                 m
@@ -335,14 +334,13 @@ pub fn authenticate_guest(
             .get("limit-uptime")
             .map(|s| parse_duration_secs(s))
             .unwrap_or(0);
-        let used_uptime = u
-            .get("uptime")
-            .map(|s| parse_duration_secs(s))
-            .unwrap_or(0);
+        let used_uptime = u.get("uptime").map(|s| parse_duration_secs(s)).unwrap_or(0);
         if limit_uptime > 0 && used_uptime >= limit_uptime {
             return Err("User uptime limit reached".into());
         }
-        if let Some(req_ip) = u.get("address").filter(|s| !s.is_empty() && *s != "0.0.0.0")
+        if let Some(req_ip) = u
+            .get("address")
+            .filter(|s| !s.is_empty() && *s != "0.0.0.0")
             && req_ip != client_ip
         {
             return Err("User is restricted to a different IP address".into());

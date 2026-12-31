@@ -165,7 +165,9 @@ pub(crate) fn handle_system_ports(msg: &M2Message, cmd: u32) -> M2Message {
         STD_LIST => list_reply(msg, make_objs()),
         STD_GET => {
             if let Some(want) = msg.get_u32(STD_ID)
-                && let Some(found) = make_objs().into_iter().find(|o| o.get_u32(STD_ID) == Some(want))
+                && let Some(found) = make_objs()
+                    .into_iter()
+                    .find(|o| o.get_u32(STD_ID) == Some(want))
             {
                 let mut rep = base_reply(msg);
                 rep.fields.extend(found.fields);
@@ -447,10 +449,14 @@ fn sync_nut_live(rows: &[BTreeMap<String, String>]) {
     if !Path::new("/usr/sbin/upsd").exists() {
         return;
     }
-    let _ = Command::new("upsdrvctl").args(["-u", "root", "stop"]).status();
+    let _ = Command::new("upsdrvctl")
+        .args(["-u", "root", "stop"])
+        .status();
     pkill_exact("upsd");
     if conf.contains('[') {
-        let _ = Command::new("upsdrvctl").args(["-u", "root", "start"]).status();
+        let _ = Command::new("upsdrvctl")
+            .args(["-u", "root", "start"])
+            .status();
         spawn_detached("/usr/sbin/upsd", &["-u", "root"]);
     }
 }
@@ -506,7 +512,10 @@ fn encode_ups_obj(row: &BTreeMap<String, String>, idx: usize, live: bool) -> M2M
         if let Some(v) = kv.get("battery.charge").and_then(|s| s.parse::<f64>().ok()) {
             o.add_u32(0x0C, v.round() as u32);
         }
-        if let Some(v) = kv.get("battery.voltage").and_then(|s| s.parse::<f64>().ok()) {
+        if let Some(v) = kv
+            .get("battery.voltage")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
             o.add_u32(0x0D, (v * 100.0).round() as u32);
         }
         if let Some(v) = kv.get("input.voltage").and_then(|s| s.parse::<f64>().ok()) {
@@ -518,7 +527,10 @@ fn encode_ups_obj(row: &BTreeMap<String, String>, idx: usize, live: bool) -> M2M
         if let Some(v) = kv.get("ups.load").and_then(|s| s.parse::<f64>().ok()) {
             o.add_u32(0x10, v.round() as u32);
         }
-        if let Some(v) = kv.get("input.frequency").and_then(|s| s.parse::<f64>().ok()) {
+        if let Some(v) = kv
+            .get("input.frequency")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
             o.add_u32(0x11, v.round() as u32);
         }
         if let Some(v) = kv
@@ -527,10 +539,16 @@ fn encode_ups_obj(row: &BTreeMap<String, String>, idx: usize, live: bool) -> M2M
         {
             o.add_u32(0x12, v.round() as u32);
         }
-        if let Some(v) = kv.get("ups.temperature").and_then(|s| s.parse::<f64>().ok()) {
+        if let Some(v) = kv
+            .get("ups.temperature")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
             o.add_u32(0x15, (v * 100.0).round() as u32);
         }
-        if let Some(v) = kv.get("battery.runtime").and_then(|s| s.parse::<f64>().ok()) {
+        if let Some(v) = kv
+            .get("battery.runtime")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
             o.add_u32(0x17, v.round() as u32);
         }
         if let Some(st) = kv.get("ups.status") {
@@ -570,7 +588,10 @@ pub(crate) fn handle_ups<B: SystemBackend>(
         STD_LIST => {
             let (rows, live) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
-                (guard.backend().list_generic(UPS_TABLE), is_live_router(&guard))
+                (
+                    guard.backend().list_generic(UPS_TABLE),
+                    is_live_router(&guard),
+                )
             };
             let objs: Vec<M2Message> = rows
                 .iter()
@@ -585,7 +606,10 @@ pub(crate) fn handle_ups<B: SystemBackend>(
             };
             let (rows, live) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
-                (guard.backend().list_generic(UPS_TABLE), is_live_router(&guard))
+                (
+                    guard.backend().list_generic(UPS_TABLE),
+                    is_live_router(&guard),
+                )
             };
             let Some((idx, row)) = rows
                 .iter()
@@ -608,7 +632,10 @@ pub(crate) fn handle_ups<B: SystemBackend>(
                 .unwrap_or_else(|| format!("ups{}", count + 1));
             let mut row = BTreeMap::new();
             row.insert("name".into(), name);
-            row.insert("port-id".into(), msg.get_u32(0x1A).unwrap_or(100).to_string());
+            row.insert(
+                "port-id".into(),
+                msg.get_u32(0x1A).unwrap_or(100).to_string(),
+            );
             row.insert(
                 "offline-time".into(),
                 msg.get_u32(0x13).unwrap_or(300).to_string(),
@@ -825,7 +852,10 @@ fn encode_container_obj(
             0,
         )
     } else if !live {
-        (row.get("status").map(String::as_str).unwrap_or("stopped"), 0)
+        (
+            row.get("status").map(String::as_str).unwrap_or("stopped"),
+            0,
+        )
     } else {
         ("stopped", 0)
     };
@@ -1325,7 +1355,10 @@ pub(crate) fn handle_container_mounts<B: SystemBackend>(
     let encode = |r: &BTreeMap<String, String>, idx: usize| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, row_obj_id(r, idx));
-        o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("mnt1"));
+        o.add_string(
+            STD_NAME,
+            r.get("name").map(String::as_str).unwrap_or("mnt1"),
+        );
         o.add_string(0xCA, r.get("src").map(String::as_str).unwrap_or(""));
         o.add_string(0xCB, r.get("dst").map(String::as_str).unwrap_or(""));
         o.add_u32(0xCD, parse_u32_field(r, "mode", 0));
@@ -1416,7 +1449,10 @@ pub(crate) fn handle_container_envs<B: SystemBackend>(
     let encode = |r: &BTreeMap<String, String>, idx: usize| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, row_obj_id(r, idx));
-        o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("env1"));
+        o.add_string(
+            STD_NAME,
+            r.get("name").map(String::as_str).unwrap_or("env1"),
+        );
         o.add_string(0x66, r.get("key").map(String::as_str).unwrap_or(""));
         o.add_string(0x67, r.get("value").map(String::as_str).unwrap_or(""));
         o
@@ -1619,11 +1655,15 @@ pub(crate) fn handle_userman_advanced<B: SystemBackend>(
             let mut rep = base_reply(msg);
             rep.add_string(
                 0x01,
-                row.get("private-username").map(String::as_str).unwrap_or(""),
+                row.get("private-username")
+                    .map(String::as_str)
+                    .unwrap_or(""),
             );
             rep.add_string(
                 0x02,
-                row.get("private-password").map(String::as_str).unwrap_or(""),
+                row.get("private-password")
+                    .map(String::as_str)
+                    .unwrap_or(""),
             );
             rep
         }
@@ -1658,9 +1698,7 @@ pub(crate) fn handle_userman_database<B: SystemBackend>(
         STD_ITEM_GET | STD_GET => {
             let live = is_live_router(&engine.lock().expect("engine mutex poisoned"));
             let mut db_size = 0u64;
-            if live
-                && let Ok(rd) = fs::read_dir("/rw/etc/freeradius")
-            {
+            if live && let Ok(rd) = fs::read_dir("/rw/etc/freeradius") {
                 for ent in rd.flatten() {
                     if let Ok(m) = ent.metadata() {
                         db_size += m.len();
@@ -1685,7 +1723,10 @@ pub(crate) fn handle_userman_routers<B: SystemBackend>(
     let encode = |r: &BTreeMap<String, String>, idx: usize| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, row_obj_id(r, idx));
-        o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("router1"));
+        o.add_string(
+            STD_NAME,
+            r.get("name").map(String::as_str).unwrap_or("router1"),
+        );
         o.add_msg(
             0x05,
             encode_addr_submsg(r.get("address").map(String::as_str).unwrap_or("127.0.0.1")),
@@ -1724,7 +1765,10 @@ pub(crate) fn handle_userman_routers<B: SystemBackend>(
                 .expect("engine mutex poisoned")
                 .backend()
                 .list_generic(UM_ROUTERS);
-            let Some((i, r)) = rows.iter().enumerate().find(|(i, r)| row_obj_id(r, *i) == id)
+            let Some((i, r)) = rows
+                .iter()
+                .enumerate()
+                .find(|(i, r)| row_obj_id(r, *i) == id)
             else {
                 return error_reply(msg, ERR_NO_ITEM, "Router not found");
             };
@@ -1748,10 +1792,14 @@ pub(crate) fn handle_userman_routers<B: SystemBackend>(
                 .or_else(|| msg.get_text(0x05))
                 .unwrap_or_else(|| "127.0.0.1".into());
             row.insert("address".into(), addr);
-            row.insert("protocol".into(), msg.get_u32(0x06).unwrap_or(0).to_string());
+            row.insert(
+                "protocol".into(),
+                msg.get_u32(0x06).unwrap_or(0).to_string(),
+            );
             row.insert(
                 "shared-secret".into(),
-                msg.get_text(0x01).unwrap_or_else(|| "openros-radius-secret".into()),
+                msg.get_text(0x01)
+                    .unwrap_or_else(|| "openros-radius-secret".into()),
             );
             row.insert(
                 "coa-port".into(),
@@ -1851,7 +1899,10 @@ pub(crate) fn handle_userman_users<B: SystemBackend>(
     let encode = |r: &BTreeMap<String, String>, idx: usize| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, row_obj_id(r, idx));
-        o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("user1"));
+        o.add_string(
+            STD_NAME,
+            r.get("name").map(String::as_str).unwrap_or("user1"),
+        );
         o.add_string(0x01, r.get("password").map(String::as_str).unwrap_or(""));
         o.add_u32(0x02, parse_u32_field(r, "shared-users", 1));
         if let Some(cid) = r.get("caller-id").filter(|s| !s.is_empty()) {
@@ -1889,7 +1940,10 @@ pub(crate) fn handle_userman_users<B: SystemBackend>(
                 .expect("engine mutex poisoned")
                 .backend()
                 .list_generic(UM_USERS);
-            let Some((i, r)) = rows.iter().enumerate().find(|(i, r)| row_obj_id(r, *i) == id)
+            let Some((i, r)) = rows
+                .iter()
+                .enumerate()
+                .find(|(i, r)| row_obj_id(r, *i) == id)
             else {
                 return error_reply(msg, ERR_NO_ITEM, "User not found");
             };
@@ -1915,7 +1969,10 @@ pub(crate) fn handle_userman_users<B: SystemBackend>(
             if let Some(v) = msg.get_text(0x03) {
                 row.insert("caller-id".into(), v);
             }
-            row.insert("group-id".into(), msg.get_u32(0x05).unwrap_or(1).to_string());
+            row.insert(
+                "group-id".into(),
+                msg.get_u32(0x05).unwrap_or(1).to_string(),
+            );
             if let Some(v) = msg.get_text(0x08) {
                 row.insert("otp-secret".into(), v);
             }
@@ -1992,7 +2049,10 @@ pub(crate) fn handle_userman_users<B: SystemBackend>(
                     .and_then(|(_, r)| r.get("name").cloned())
             });
             for i in 1..=count {
-                let uname = format!("{prefix}{}", gen_rand(user_rand_len, now_ns.wrapping_add(i as u64 * 31)));
+                let uname = format!(
+                    "{prefix}{}",
+                    gen_rand(user_rand_len, now_ns.wrapping_add(i as u64 * 31))
+                );
                 let passwd = gen_rand(pw_len, now_ns.wrapping_add(i as u64 * 997));
                 let mut row = BTreeMap::new();
                 row.insert("name".into(), uname.clone());
@@ -2094,7 +2154,10 @@ pub(crate) fn handle_userman_groups<B: SystemBackend>(
             let mut o = M2Message::new();
             let raw = row_obj_id(r, i);
             o.add_u32(STD_ID, if raw == 1 { 2 } else { raw });
-            o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("group"));
+            o.add_string(
+                STD_NAME,
+                r.get("name").map(String::as_str).unwrap_or("group"),
+            );
             o.add_u32(0x02, parse_u32_field(r, "outer-auths", 0x1F));
             o.add_u32(0x03, parse_u32_field(r, "inner-auths", 0x1F));
             objs.push(o);
@@ -2164,7 +2227,10 @@ pub(crate) fn handle_userman_profiles<B: SystemBackend>(
     let encode = |r: &BTreeMap<String, String>, idx: usize| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, row_obj_id(r, idx));
-        o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("profile1"));
+        o.add_string(
+            STD_NAME,
+            r.get("name").map(String::as_str).unwrap_or("profile1"),
+        );
         o.add_u32(0x01, parse_u32_field(r, "validity", 0));
         o.add_u32(0x02, parse_u32_field(r, "starts-when", 0));
         o.add_u32(0x03, parse_u32_field(r, "price", 0));
@@ -2195,7 +2261,10 @@ pub(crate) fn handle_userman_profiles<B: SystemBackend>(
                 "name".into(),
                 msg.get_text(STD_NAME).unwrap_or_else(|| "profile1".into()),
             );
-            row.insert("validity".into(), msg.get_u32(0x01).unwrap_or(0).to_string());
+            row.insert(
+                "validity".into(),
+                msg.get_u32(0x01).unwrap_or(0).to_string(),
+            );
             row.insert(
                 "starts-when".into(),
                 msg.get_u32(0x02).unwrap_or(0).to_string(),
@@ -2338,7 +2407,10 @@ pub(crate) fn handle_userman_limitations<B: SystemBackend>(
     let encode = |r: &BTreeMap<String, String>, idx: usize| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, row_obj_id(r, idx));
-        o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("lim1"));
+        o.add_string(
+            STD_NAME,
+            r.get("name").map(String::as_str).unwrap_or("lim1"),
+        );
         // [F-33] Map official WinBox User Manager Limitations IDs: q1=download, q2=upload, u50=rx, u51=tx
         o.add_u64(0x01, parse_u64_field(r, "download-limit", 0));
         o.add_u64(0x02, parse_u64_field(r, "upload-limit", 0));
@@ -2615,7 +2687,10 @@ pub(crate) fn handle_iot_mqtt_brokers<B: SystemBackend>(
     let encode = |r: &BTreeMap<String, String>, idx: usize| {
         let mut o = M2Message::new();
         o.add_u32(STD_ID, row_obj_id(r, idx));
-        o.add_string(STD_NAME, r.get("name").map(String::as_str).unwrap_or("broker1"));
+        o.add_string(
+            STD_NAME,
+            r.get("name").map(String::as_str).unwrap_or("broker1"),
+        );
         o.add_string(
             0x01,
             r.get("address").map(String::as_str).unwrap_or("127.0.0.1"),
@@ -2662,7 +2737,10 @@ pub(crate) fn handle_iot_mqtt_brokers<B: SystemBackend>(
                 .expect("engine mutex poisoned")
                 .backend()
                 .list_generic(MQTT_BROKERS_TABLE);
-            let Some((i, r)) = rows.iter().enumerate().find(|(i, r)| row_obj_id(r, *i) == id)
+            let Some((i, r)) = rows
+                .iter()
+                .enumerate()
+                .find(|(i, r)| row_obj_id(r, *i) == id)
             else {
                 return error_reply(msg, ERR_NO_ITEM, "MQTT broker not found");
             };
@@ -2825,7 +2903,10 @@ pub(crate) fn handle_iot_mqtt_actions<B: SystemBackend>(
         }
         let qos = msg.get_u32(0x05).unwrap_or(0).min(2);
         let retain = msg.get_bool(0x06).unwrap_or(false);
-        let broker_id = msg.get_u32(STD_ID).or_else(|| msg.get_u32(0x01)).unwrap_or(0);
+        let broker_id = msg
+            .get_u32(STD_ID)
+            .or_else(|| msg.get_u32(0x01))
+            .unwrap_or(0);
 
         let (host, port, user, pass, live) = {
             let mut guard = engine.lock().expect("engine mutex poisoned");
@@ -2849,14 +2930,28 @@ pub(crate) fn handle_iot_mqtt_actions<B: SystemBackend>(
             let live = is_live_router(&guard);
             guard.record_log(
                 "iot,info",
-                format!("MQTT publish to {host}:{port} topic='{topic}' ({} bytes)", payload.len()),
+                format!(
+                    "MQTT publish to {host}:{port} topic='{topic}' ({} bytes)",
+                    payload.len()
+                ),
             );
             (host, port, user, pass, live)
         };
 
         if live && Path::new("/usr/bin/mosquitto_pub").exists() {
             let mut c = Command::new("/usr/bin/mosquitto_pub");
-            c.args(["-h", &host, "-p", &port.to_string(), "-t", &topic, "-m", &payload, "-q", &qos.to_string()]);
+            c.args([
+                "-h",
+                &host,
+                "-p",
+                &port.to_string(),
+                "-t",
+                &topic,
+                "-m",
+                &payload,
+                "-q",
+                &qos.to_string(),
+            ]);
             if retain {
                 c.arg("-r");
             }
@@ -3076,7 +3171,10 @@ fn sync_radvd_live<B: SystemBackend>(engine: &Engine<B>) {
     }
     pkill_exact("radvd");
     if conf.contains("interface ") {
-        spawn_detached("/usr/sbin/radvd", &["-u", "root", "-C", "/rw/etc/radvd.conf"]);
+        spawn_detached(
+            "/usr/sbin/radvd",
+            &["-u", "root", "-C", "/rw/etc/radvd.conf"],
+        );
     }
 }
 
@@ -3106,35 +3204,34 @@ pub(crate) fn handle_ipv6_nd_interfaces<B: SystemBackend>(
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
-    let encode = |r: &BTreeMap<String, String>,
-                  idx: usize,
-                  ifaces: &[openros_sys::InterfaceRecord]| {
-        let mut o = M2Message::new();
-        o.add_u32(STD_ID, row_obj_id(r, idx));
-        let iface = r.get("interface").map(String::as_str).unwrap_or("all");
-        o.add_u32(0x01, iface_id_from_name(iface, ifaces));
-        o.add_u32(0x03, parse_u32_field(r, "ra-interval-min", 200));
-        o.add_u32(0x04, parse_u32_field(r, "ra-interval-max", 600));
-        o.add_u32(0x05, parse_u32_field(r, "ra-delay", 3));
-        o.add_u32(0x06, parse_u32_field(r, "mtu", 0));
-        o.add_u32(0x07, parse_u32_field(r, "reachable-time", 0));
-        o.add_u32(0x08, parse_u32_field(r, "retransmit-interval", 0));
-        o.add_u32(0x09, parse_u32_field(r, "hop-limit", 64));
-        o.add_u32(0x0A, parse_u32_field(r, "ra-lifetime", 1800));
-        o.add_bool(0x0B, parse_bool_yes(r, "advertise-mac-address", true));
-        o.add_bool(
-            0x0D,
-            parse_bool_yes(r, "managed-address-configuration", false),
-        );
-        o.add_bool(0x0E, parse_bool_yes(r, "other-configuration", false));
-        o.add_u32(0x10, parse_u32_field(r, "ra-preference", 0));
-        o.add_u32(0x12, parse_u32_field(r, "advertise-dns", 1));
-        o.add_bool(STD_DISABLED, parse_bool_yes(r, "disabled", false));
-        if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
-            o.add_string(STD_COMMENT, c);
-        }
-        o
-    };
+    let encode =
+        |r: &BTreeMap<String, String>, idx: usize, ifaces: &[openros_sys::InterfaceRecord]| {
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, row_obj_id(r, idx));
+            let iface = r.get("interface").map(String::as_str).unwrap_or("all");
+            o.add_u32(0x01, iface_id_from_name(iface, ifaces));
+            o.add_u32(0x03, parse_u32_field(r, "ra-interval-min", 200));
+            o.add_u32(0x04, parse_u32_field(r, "ra-interval-max", 600));
+            o.add_u32(0x05, parse_u32_field(r, "ra-delay", 3));
+            o.add_u32(0x06, parse_u32_field(r, "mtu", 0));
+            o.add_u32(0x07, parse_u32_field(r, "reachable-time", 0));
+            o.add_u32(0x08, parse_u32_field(r, "retransmit-interval", 0));
+            o.add_u32(0x09, parse_u32_field(r, "hop-limit", 64));
+            o.add_u32(0x0A, parse_u32_field(r, "ra-lifetime", 1800));
+            o.add_bool(0x0B, parse_bool_yes(r, "advertise-mac-address", true));
+            o.add_bool(
+                0x0D,
+                parse_bool_yes(r, "managed-address-configuration", false),
+            );
+            o.add_bool(0x0E, parse_bool_yes(r, "other-configuration", false));
+            o.add_u32(0x10, parse_u32_field(r, "ra-preference", 0));
+            o.add_u32(0x12, parse_u32_field(r, "advertise-dns", 1));
+            o.add_bool(STD_DISABLED, parse_bool_yes(r, "disabled", false));
+            if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+                o.add_string(STD_COMMENT, c);
+            }
+            o
+        };
     match cmd {
         STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
         STD_LIST => {
@@ -3164,7 +3261,10 @@ pub(crate) fn handle_ipv6_nd_interfaces<B: SystemBackend>(
                     guard.backend().list_interfaces(),
                 )
             };
-            let Some((i, r)) = rows.iter().enumerate().find(|(i, r)| row_obj_id(r, *i) == id)
+            let Some((i, r)) = rows
+                .iter()
+                .enumerate()
+                .find(|(i, r)| row_obj_id(r, *i) == id)
             else {
                 return error_reply(msg, ERR_NO_ITEM, "IPv6 ND entry not found");
             };
@@ -3360,28 +3460,27 @@ pub(crate) fn handle_ipv6_nd_prefixes<B: SystemBackend>(
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> M2Message {
-    let encode = |r: &BTreeMap<String, String>,
-                  idx: usize,
-                  ifaces: &[openros_sys::InterfaceRecord]| {
-        let mut o = M2Message::new();
-        o.add_u32(STD_ID, row_obj_id(r, idx));
-        let pfx = r.get("prefix").map(String::as_str).unwrap_or("::/64");
-        let (addr_str, len) = pfx.split_once('/').unwrap_or((pfx, "64"));
-        let ip6 = Ipv6Addr::from_str(addr_str).unwrap_or(Ipv6Addr::UNSPECIFIED);
-        o.add_ip6(0x01, ip6.octets());
-        o.add_u32(0x02, len.parse::<u32>().unwrap_or(64));
-        let iface = r.get("interface").map(String::as_str).unwrap_or("all");
-        o.add_u32(0x03, iface_id_from_name(iface, ifaces));
-        o.add_u32(0x04, parse_u32_field(r, "valid-lifetime", 2_592_000));
-        o.add_u32(0x05, parse_u32_field(r, "preferred-lifetime", 604_800));
-        o.add_bool(0x06, parse_bool_yes(r, "on-link", true));
-        o.add_bool(0x07, parse_bool_yes(r, "autonomous", true));
-        o.add_bool(STD_DISABLED, parse_bool_yes(r, "disabled", false));
-        if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
-            o.add_string(STD_COMMENT, c);
-        }
-        o
-    };
+    let encode =
+        |r: &BTreeMap<String, String>, idx: usize, ifaces: &[openros_sys::InterfaceRecord]| {
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, row_obj_id(r, idx));
+            let pfx = r.get("prefix").map(String::as_str).unwrap_or("::/64");
+            let (addr_str, len) = pfx.split_once('/').unwrap_or((pfx, "64"));
+            let ip6 = Ipv6Addr::from_str(addr_str).unwrap_or(Ipv6Addr::UNSPECIFIED);
+            o.add_ip6(0x01, ip6.octets());
+            o.add_u32(0x02, len.parse::<u32>().unwrap_or(64));
+            let iface = r.get("interface").map(String::as_str).unwrap_or("all");
+            o.add_u32(0x03, iface_id_from_name(iface, ifaces));
+            o.add_u32(0x04, parse_u32_field(r, "valid-lifetime", 2_592_000));
+            o.add_u32(0x05, parse_u32_field(r, "preferred-lifetime", 604_800));
+            o.add_bool(0x06, parse_bool_yes(r, "on-link", true));
+            o.add_bool(0x07, parse_bool_yes(r, "autonomous", true));
+            o.add_bool(STD_DISABLED, parse_bool_yes(r, "disabled", false));
+            if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
+                o.add_string(STD_COMMENT, c);
+            }
+            o
+        };
     match cmd {
         STD_NEXT if msg.get_u32(STD_CURSOR).is_some() => base_reply(msg),
         STD_LIST => {
@@ -3474,7 +3573,10 @@ pub(crate) fn handle_ipv6_nd_prefixes<B: SystemBackend>(
                     let mut p = BTreeMap::new();
                     if let Some(ip6_bytes) = msg.get_ip6(0x01) {
                         let plen = msg.get_u32(0x02).unwrap_or(64).min(128);
-                        p.insert("prefix".into(), format!("{}/{plen}", Ipv6Addr::from(ip6_bytes)));
+                        p.insert(
+                            "prefix".into(),
+                            format!("{}/{plen}", Ipv6Addr::from(ip6_bytes)),
+                        );
                     }
                     if let Some(v) = msg.get_u32(0x03) {
                         p.insert("interface".into(), iface_name_from_id(v, &ifaces));

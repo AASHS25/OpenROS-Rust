@@ -455,7 +455,12 @@ fn sync_runtime_services(rt: &SharedRuntime) {
             .dns_static
             .iter()
             .filter(|r| !r.disabled)
-            .filter_map(|r| r.address.parse::<IpAddr>().ok().map(|ip| (r.name.clone(), ip)))
+            .filter_map(|r| {
+                r.address
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| (r.name.clone(), ip))
+            })
             .collect();
         let mut dns = rt.dns_resolver.lock().expect("dns mutex poisoned");
         dns.reconfigure(snap.dns.allow_remote_requests, upstreams, static_records);
@@ -507,11 +512,11 @@ fn sync_runtime_services(rt: &SharedRuntime) {
 
     // 3a. Sync live RoMON L2 (EtherType 0x88BF) state
     {
-        let romon_row = snap.generic_tables.get("tool/romon").and_then(|v| v.first());
-        let enabled = romon_row
-            .and_then(|r| r.get("enabled"))
-            .map(String::as_str)
-            == Some("yes");
+        let romon_row = snap
+            .generic_tables
+            .get("tool/romon")
+            .and_then(|v| v.first());
+        let enabled = romon_row.and_then(|r| r.get("enabled")).map(String::as_str) == Some("yes");
         let configured_id = romon_row
             .and_then(|r| r.get("id"))
             .and_then(|s| openros_daemons::romon::parse_mac(s))
@@ -564,14 +569,8 @@ fn sync_runtime_services(rt: &SharedRuntime) {
 
     // 3b. Sync live SNMPv2c Agent state
     {
-        let snmp_row = snap
-            .generic_tables
-            .get("snmp")
-            .and_then(|v| v.first());
-        let enabled = snmp_row
-            .and_then(|r| r.get("enabled"))
-            .map(String::as_str)
-            == Some("yes");
+        let snmp_row = snap.generic_tables.get("snmp").and_then(|v| v.first());
+        let enabled = snmp_row.and_then(|r| r.get("enabled")).map(String::as_str) == Some("yes");
         let contact = snmp_row
             .and_then(|r| r.get("contact"))
             .cloned()
@@ -698,8 +697,14 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                     .filter_map(|r| {
                         let dst: IpAddr = r.get("dst-address")?.parse().ok()?;
                         let src = r.get("src-address").and_then(|s| s.parse::<IpAddr>().ok());
-                        let port = r.get("port").and_then(|s| s.parse::<u16>().ok()).unwrap_or(2055);
-                        let version = r.get("version").and_then(|s| s.parse::<u8>().ok()).unwrap_or(9);
+                        let port = r
+                            .get("port")
+                            .and_then(|s| s.parse::<u16>().ok())
+                            .unwrap_or(2055);
+                        let version = r
+                            .get("version")
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or(9);
                         let template_refresh = r
                             .get("v9-template-refresh")
                             .and_then(|s| s.parse::<u32>().ok())
@@ -729,7 +734,10 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                 continue;
             }
             if let Some((IpAddr::V4(ip), pfx)) = openros_model::Value::parse_cidr(&addr.address)
-                && let Some(pos) = snap.interfaces.iter().position(|i| i.name == addr.interface)
+                && let Some(pos) = snap
+                    .interfaces
+                    .iter()
+                    .position(|i| i.name == addr.interface)
             {
                 let mask_u32 = u32::from(prefix_to_mask(pfx));
                 iface_subnets.push((u32::from(ip) & mask_u32, mask_u32, (pos + 1) as u16));
@@ -762,7 +770,10 @@ fn sync_runtime_services(rt: &SharedRuntime) {
             .collect();
         if !lines.is_empty() {
             let _ = std::fs::create_dir_all("/root/.ssh");
-            let _ = std::fs::write("/root/.ssh/authorized_keys", format!("{}\n", lines.join("\n")));
+            let _ = std::fs::write(
+                "/root/.ssh/authorized_keys",
+                format!("{}\n", lines.join("\n")),
+            );
         }
     }
 
@@ -792,14 +803,8 @@ fn sync_runtime_services(rt: &SharedRuntime) {
             .generic_tables
             .get("interface/wifi/capsman")
             .and_then(|v| v.first());
-        let enabled = mgr_row
-            .and_then(|r| r.get("enabled"))
-            .map(String::as_str)
-            == Some("yes")
-            || wave2_row
-                .and_then(|r| r.get("enabled"))
-                .map(String::as_str)
-                == Some("yes");
+        let enabled = mgr_row.and_then(|r| r.get("enabled")).map(String::as_str) == Some("yes")
+            || wave2_row.and_then(|r| r.get("enabled")).map(String::as_str) == Some("yes");
         let control_ip = snap
             .addresses
             .iter()
@@ -885,7 +890,9 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                 .iter()
                 .find(|p| p.get("name").map(String::as_str) == Some(pool_name));
             let Some(p) = pool else { continue };
-            let Some(pfx_raw) = p.get("prefix") else { continue };
+            let Some(pfx_raw) = p.get("prefix") else {
+                continue;
+            };
             let Some((IpAddr::V6(net_ip), pfx_len)) = openros_model::Value::parse_cidr(pfx_raw)
             else {
                 continue;
@@ -986,7 +993,8 @@ fn sync_ssh_passwd(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions("/run/openros-ssh", std::fs::Permissions::from_mode(0o755));
+        let _ =
+            std::fs::set_permissions("/run/openros-ssh", std::fs::Permissions::from_mode(0o755));
     }
 
     let mut next_uid = 1001u32;
@@ -1326,9 +1334,7 @@ pub fn run_unified_daemon(
         traffic_flow_config: Arc::new(Mutex::new(
             openros_daemons::traffic_flow::TrafficFlowConfig::default(),
         )),
-        capsman_state: Arc::new(Mutex::new(
-            openros_daemons::capsman::CapsmanState::default(),
-        )),
+        capsman_state: Arc::new(Mutex::new(openros_daemons::capsman::CapsmanState::default())),
         romon_state: Arc::new(Mutex::new(openros_daemons::romon::RomonState {
             current_id: openros_daemons::romon::detect_default_romon_id(),
             ..Default::default()
@@ -1372,7 +1378,8 @@ pub fn run_unified_daemon(
                     let g = shared_rec.engine.lock().expect("engine mutex poisoned");
                     g.revision()
                 };
-                let mut last_resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+                let mut last_resolv =
+                    std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
                 let mut tick = 0u32;
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1692,7 +1699,9 @@ pub fn run_unified_daemon(
                             .unwrap_or(10);
                         let due = match last_probe.get(&id) {
                             None => true,
-                            Some(prev) => now.duration_since(*prev) >= Duration::from_secs(interval_s),
+                            Some(prev) => {
+                                now.duration_since(*prev) >= Duration::from_secs(interval_s)
+                            }
                         };
                         if !due {
                             continue;
@@ -1717,10 +1726,7 @@ pub fn run_unified_daemon(
                         )
                         .await;
                         let new_status = if res.up { "up" } else { "down" };
-                        let old_status = row
-                            .get("status")
-                            .map(String::as_str)
-                            .unwrap_or("unknown");
+                        let old_status = row.get("status").map(String::as_str).unwrap_or("unknown");
                         let done_tests = row
                             .get("done-tests")
                             .and_then(|s| s.parse::<u64>().ok())
@@ -1748,17 +1754,15 @@ pub fn run_unified_daemon(
                         if old_status != new_status {
                             g.record_log(
                                 "netwatch,info",
-                                format!("netwatch host {host} ({kind}) changed state to {new_status}"),
+                                format!(
+                                    "netwatch host {host} ({kind}) changed state to {new_status}"
+                                ),
                             );
                             let script_key = if res.up { "up-script" } else { "down-script" };
                             if let Some(script) = row.get(script_key).filter(|s| !s.is_empty()) {
                                 let mut ctx = Vec::new();
                                 let _ = openros_script::execute_cli_line(
-                                    &mut vm,
-                                    &mut g,
-                                    &mut ctx,
-                                    script,
-                                    "netwatch",
+                                    &mut vm, &mut g, &mut ctx, script, "netwatch",
                                 );
                             }
                         }
@@ -1845,7 +1849,8 @@ pub fn run_unified_daemon(
                             continue;
                         };
                         let interval_str = job.get("interval").map(String::as_str).unwrap_or("0s");
-                        let Ok(secs) = openros_daemons::scheduler::parse_interval_secs(interval_str)
+                        let Ok(secs) =
+                            openros_daemons::scheduler::parse_interval_secs(interval_str)
                         else {
                             continue;
                         };
@@ -2060,14 +2065,21 @@ pub fn run_unified_daemon(
                         let prev = prev_bytes.insert(iface.clone(), total).unwrap_or(total);
                         let bps = total.saturating_sub(prev).saturating_mul(4); // bytes/2s -> bits/s
                         let mon = monitors.entry(name.clone()).or_insert_with(|| {
-                            openros_ebpf::TrafficMonitor::new(name.clone(), iface.clone(), thr, trig)
+                            openros_ebpf::TrafficMonitor::new(
+                                name.clone(),
+                                iface.clone(),
+                                thr,
+                                trig,
+                            )
                         });
                         if mon.observe(bps) {
                             let on_event = r.get("on-event").cloned().unwrap_or_default();
                             let mut g = eng.lock().expect("engine mutex poisoned");
                             g.record_log(
                                 "info",
-                                format!("traffic-monitor '{name}' triggered on {iface} ({bps} bps)"),
+                                format!(
+                                    "traffic-monitor '{name}' triggered on {iface} ({bps} bps)"
+                                ),
                             );
                             // [D-20] Execute configured `on-event` script/command when threshold triggers
                             if !on_event.trim().is_empty() {
@@ -2096,17 +2108,19 @@ pub fn run_unified_daemon(
                 let _ = std::fs::create_dir_all(parent);
             }
             let _ = std::fs::remove_file(socket_path);
-            let listener = UnixListener::bind(socket_path)
-                .map_err(|e| format!("failed to bind IPC socket '{}': {e}", socket_path.display()))?;
+            let listener = UnixListener::bind(socket_path).map_err(|e| {
+                format!("failed to bind IPC socket '{}': {e}", socket_path.display())
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    socket_path,
-                    std::fs::Permissions::from_mode(0o666),
-                );
+                let _ =
+                    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666));
             }
-            eprintln!("openrosd unified daemon listening on {}", socket_path.display());
+            eprintln!(
+                "openrosd unified daemon listening on {}",
+                socket_path.display()
+            );
 
             loop {
                 match listener.accept().await {
@@ -2136,7 +2150,12 @@ pub fn run_unified_daemon(
 /// Conservative read-only check for CLI commands executed by non-write (e.g. `read`) actors.
 fn is_read_only_cli_line(line: &str) -> bool {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed == ".." || trimmed == "/" || trimmed == "?" || trimmed == "help" {
+    if trimmed.is_empty()
+        || trimmed == ".."
+        || trimmed == "/"
+        || trimmed == "?"
+        || trimmed == "help"
+    {
         return true;
     }
     if trimmed.contains(';') || trimmed.starts_with(':') || trimmed.starts_with('!') {
@@ -2244,7 +2263,14 @@ fn run_nonblocking_ping_or_trace(line: &str) -> Result<String, String> {
     } else {
         let deadline = (count * 2 + 2).min(30);
         let mut cmd = std::process::Command::new("ping");
-        cmd.args(["-c", &count.to_string(), "-W", "2", "-w", &deadline.to_string()]);
+        cmd.args([
+            "-c",
+            &count.to_string(),
+            "-W",
+            "2",
+            "-w",
+            &deadline.to_string(),
+        ]);
         if let Some(sz) = size {
             cmd.args(["-s", &sz.clamp(16, 1472).to_string()]);
         }
@@ -2260,7 +2286,10 @@ fn run_nonblocking_ping_or_trace(line: &str) -> Result<String, String> {
         text.push_str(&String::from_utf8_lossy(&output.stderr));
     }
     if text.is_empty() {
-        text = format!("{} {host}: no response\n", if is_trace { "traceroute" } else { "ping" });
+        text = format!(
+            "{} {host}: no response\n",
+            if is_trace { "traceroute" } else { "ping" }
+        );
     }
     Ok(text)
 }
@@ -2371,102 +2400,107 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                             .collect(),
                     }
                 } else {
-                // [H-15] Run blocking external ping/traceroute outside the engine mutex so
-                // concurrent CLI, REST, WinBox, and DNS queries never freeze.
-                let trimmed_cmd = req.line.trim();
-                let is_ping_or_trace = trimmed_cmd.starts_with("/ping ")
-                    || trimmed_cmd.starts_with("ping ")
-                    || trimmed_cmd.starts_with("/tool/ping ")
-                    || trimmed_cmd.starts_with("/tool ping ")
-                    || trimmed_cmd.starts_with("/tool/traceroute ")
-                    || trimmed_cmd.starts_with("/tool traceroute ");
-                if is_ping_or_trace {
-                    let cmd_owned = trimmed_cmd.to_string();
-                    let res = tokio::task::spawn_blocking(move || {
-                        run_nonblocking_ping_or_trace(&cmd_owned)
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(format!("task failed: {e}")));
-                    let eng = shared.engine.lock().expect("engine mutex poisoned");
-                    let prompt = eng.prompt_for_context(&req.actor, &session_ctx);
-                    let safe_mode = eng.safe_mode_active();
-                    let backend = format!("{} (unified daemon)", eng.backend().backend_name());
-                    let ifaces = eng
-                        .backend()
-                        .list_interfaces()
-                        .into_iter()
-                        .map(|i| i.name)
-                        .collect();
-                    match res {
-                        Ok(text) => IpcResponse {
-                            ok: true,
-                            text,
-                            error: String::new(),
-                            prompt,
-                            backend,
-                            safe_mode,
-                            context: session_ctx.clone(),
-                            interfaces: ifaces,
-                        },
-                        Err(e) => IpcResponse {
-                            ok: false,
-                            text: String::new(),
-                            error: e,
-                            prompt,
-                            backend,
-                            safe_mode,
-                            context: session_ctx.clone(),
-                            interfaces: ifaces,
-                        },
+                    // [H-15] Run blocking external ping/traceroute outside the engine mutex so
+                    // concurrent CLI, REST, WinBox, and DNS queries never freeze.
+                    let trimmed_cmd = req.line.trim();
+                    let is_ping_or_trace = trimmed_cmd.starts_with("/ping ")
+                        || trimmed_cmd.starts_with("ping ")
+                        || trimmed_cmd.starts_with("/tool/ping ")
+                        || trimmed_cmd.starts_with("/tool ping ")
+                        || trimmed_cmd.starts_with("/tool/traceroute ")
+                        || trimmed_cmd.starts_with("/tool traceroute ");
+                    if is_ping_or_trace {
+                        let cmd_owned = trimmed_cmd.to_string();
+                        let res = tokio::task::spawn_blocking(move || {
+                            run_nonblocking_ping_or_trace(&cmd_owned)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                        let eng = shared.engine.lock().expect("engine mutex poisoned");
+                        let prompt = eng.prompt_for_context(&req.actor, &session_ctx);
+                        let safe_mode = eng.safe_mode_active();
+                        let backend = format!("{} (unified daemon)", eng.backend().backend_name());
+                        let ifaces = eng
+                            .backend()
+                            .list_interfaces()
+                            .into_iter()
+                            .map(|i| i.name)
+                            .collect();
+                        match res {
+                            Ok(text) => IpcResponse {
+                                ok: true,
+                                text,
+                                error: String::new(),
+                                prompt,
+                                backend,
+                                safe_mode,
+                                context: session_ctx.clone(),
+                                interfaces: ifaces,
+                            },
+                            Err(e) => IpcResponse {
+                                ok: false,
+                                text: String::new(),
+                                error: e,
+                                prompt,
+                                backend,
+                                safe_mode,
+                                context: session_ctx.clone(),
+                                interfaces: ifaces,
+                            },
+                        }
+                    } else {
+                        let mut eng = shared.engine.lock().expect("engine mutex poisoned");
+                        last_actor = req.actor.clone();
+                        let was_safe = eng.safe_mode_active();
+                        let prev_rev = eng.revision();
+                        let res = execute_cli_line(
+                            &mut vm,
+                            &mut eng,
+                            &mut session_ctx,
+                            &req.line,
+                            &req.actor,
+                        );
+                        let now_safe = eng.safe_mode_active();
+                        if !was_safe && now_safe {
+                            session_owns_safe_mode = true;
+                        } else if was_safe && !now_safe {
+                            session_owns_safe_mode = false;
+                        }
+                        if eng.revision() != prev_rev {
+                            should_sync = true;
+                        }
+                        let prompt = eng.prompt_for_context(&req.actor, &session_ctx);
+                        let safe_mode = eng.safe_mode_active();
+                        let backend = format!("{} (unified daemon)", eng.backend().backend_name());
+                        let ifaces = eng
+                            .backend()
+                            .list_interfaces()
+                            .into_iter()
+                            .map(|i| i.name)
+                            .collect();
+                        match res {
+                            Ok(out) => IpcResponse {
+                                ok: true,
+                                text: out.text,
+                                error: String::new(),
+                                prompt,
+                                backend,
+                                safe_mode,
+                                context: session_ctx.clone(),
+                                interfaces: ifaces,
+                            },
+                            Err(err) => IpcResponse {
+                                ok: false,
+                                text: String::new(),
+                                error: err,
+                                prompt,
+                                backend,
+                                safe_mode,
+                                context: session_ctx.clone(),
+                                interfaces: ifaces,
+                            },
+                        }
                     }
-                } else {
-                let mut eng = shared.engine.lock().expect("engine mutex poisoned");
-                last_actor = req.actor.clone();
-                let was_safe = eng.safe_mode_active();
-                let prev_rev = eng.revision();
-                let res =
-                    execute_cli_line(&mut vm, &mut eng, &mut session_ctx, &req.line, &req.actor);
-                let now_safe = eng.safe_mode_active();
-                if !was_safe && now_safe {
-                    session_owns_safe_mode = true;
-                } else if was_safe && !now_safe {
-                    session_owns_safe_mode = false;
-                }
-                if eng.revision() != prev_rev {
-                    should_sync = true;
-                }
-                let prompt = eng.prompt_for_context(&req.actor, &session_ctx);
-                let safe_mode = eng.safe_mode_active();
-                let backend = format!("{} (unified daemon)", eng.backend().backend_name());
-                let ifaces = eng
-                    .backend()
-                    .list_interfaces()
-                    .into_iter()
-                    .map(|i| i.name)
-                    .collect();
-                match res {
-                    Ok(out) => IpcResponse {
-                        ok: true,
-                        text: out.text,
-                        error: String::new(),
-                        prompt,
-                        backend,
-                        safe_mode,
-                        context: session_ctx.clone(),
-                        interfaces: ifaces,
-                    },
-                    Err(err) => IpcResponse {
-                        ok: false,
-                        text: String::new(),
-                        error: err,
-                        prompt,
-                        backend,
-                        safe_mode,
-                        context: session_ctx.clone(),
-                        interfaces: ifaces,
-                    },
-                }
-                }
                 }
             }
             _ => IpcResponse {
@@ -2570,8 +2604,7 @@ impl IpcCliSession {
     }
 
     fn roundtrip(&mut self, req: &IpcRequest) -> Result<IpcResponse, String> {
-        let encoded =
-            serde_json::to_string(req).map_err(|e| format!("IPC encode error: {e}"))?;
+        let encoded = serde_json::to_string(req).map_err(|e| format!("IPC encode error: {e}"))?;
         self.writer
             .write_all(encoded.as_bytes())
             .and_then(|_| self.writer.write_all(b"\n"))
