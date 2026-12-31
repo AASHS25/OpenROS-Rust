@@ -3728,7 +3728,7 @@ mod tests {
         // Verify nftables includes authorized IP 10.5.50.42 in @hs_authorized
         let snap = engine.lock().unwrap().backend().snapshot();
         let nft = openros_firewall::render_nftables(&snap).unwrap();
-        assert!(nft.contains("table ip openros_hotspot") && nft.contains("10.5.50.42"));
+        assert!(nft.contains("table inet openros_hotspot") && nft.contains("10.5.50.42"));
 
         // Verify GET /rest/ip/hotspot/hosts shows authorized host
         let req_hosts = HttpRequest {

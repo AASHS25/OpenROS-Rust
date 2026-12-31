@@ -1144,19 +1144,49 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         out.push_str("}\n");
     }
 
-    // 5. Hotspot Captive Portal (`table ip openros_hotspot`) when enabled Hotspot servers exist
-    let active_hs_ifaces: Vec<String> = state
+    // 5. Hotspot Captive Portal (`table inet openros_hotspot`) when enabled Hotspot servers exist.
+    //
+    // The table lives in the `inet` family, not `ip`: MAC-only ip-binding rules match
+    // `ether saddr`, which nftables only accepts in inet/bridge/netdev families.
+    // The portal redirect must also avoid the `fib daddr type` expression: it needs
+    // CONFIG_NFT_FIB_IPV4, which the shipped kernel does not enable, so the whole
+    // table was rejected with ENOENT and hotspot enforcement never applied. Instead
+    // the redirect explicitly excludes the hotspot server address from its profile.
+    let hs_profiles: Vec<&BTreeMap<String, String>> = state
         .generic_tables
-        .get("ip/hotspot")
-        .map(|rows| {
-            rows.iter()
-                .filter(|r| r.get("disabled").map(String::as_str) != Some("yes"))
-                .filter_map(|r| r.get("interface").filter(|s| !s.trim().is_empty()).cloned())
-                .collect()
-        })
+        .get("ip/hotspot/profile")
+        .map(|rows| rows.iter().collect())
         .unwrap_or_default();
+    let mut active_hs_ifaces: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(rows) = state.generic_tables.get("ip/hotspot") {
+        for r in rows {
+            if r.get("disabled").map(String::as_str) == Some("yes") {
+                continue;
+            }
+            let Some(iface) = r.get("interface").filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            if active_hs_ifaces.iter().any(|(i, _)| i == iface) {
+                continue;
+            }
+            let profile_name = r.get("profile").map(String::as_str).unwrap_or("default");
+            let hotspot_addr = hs_profiles
+                .iter()
+                .find(|p| p.get("name").map(String::as_str) == Some(profile_name))
+                .and_then(|p| p.get("hotspot-address"))
+                .and_then(|raw| raw.trim().split('/').next())
+                .and_then(|raw| raw.parse::<Ipv4Addr>().ok())
+                .filter(|ip| !ip.is_unspecified())
+                .map(|ip| ip.to_string());
+            active_hs_ifaces.push((iface.clone(), hotspot_addr));
+        }
+    }
 
-    out.push_str("\ntable ip openros_hotspot\ndelete table ip openros_hotspot\n");
+    // Drop the legacy `ip` family table from older releases, then our `inet` table.
+    out.push_str(
+        "\ntable ip openros_hotspot\ndelete table ip openros_hotspot\n\
+         table inet openros_hotspot\ndelete table inet openros_hotspot\n",
+    );
     if !active_hs_ifaces.is_empty() {
         let mut auth_ips: Vec<String> = Vec::new();
         let mut blocked_ips: Vec<String> = Vec::new();
@@ -1229,7 +1259,7 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             }
         }
 
-        out.push_str("table ip openros_hotspot {\n");
+        out.push_str("table inet openros_hotspot {\n");
         out.push_str(
             "  set hs_authorized {\n    type ipv4_addr\n    flags interval\n    auto-merge\n",
         );
@@ -1251,7 +1281,7 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         // NAT prerouting: redirect unauthorized guest HTTP traffic to router captive portal (:80)
         out.push_str("  chain hs_prerouting {\n");
         out.push_str("    type nat hook prerouting priority -105; policy accept;\n");
-        for iface in &active_hs_ifaces {
+        for (iface, hotspot_addr) in &active_hs_ifaces {
             if validate_iface_name(iface).is_err() {
                 continue;
             }
@@ -1279,7 +1309,10 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                     {
                         continue;
                     }
-                    let mut terms = vec![format!("iifname \"{iface}\"")];
+                    let mut terms = vec![
+                        format!("iifname \"{iface}\""),
+                        "meta nfproto ipv4".to_string(),
+                    ];
                     if let Some(src) = r.get("src-address")
                         && let Ok(clean) = validate_ipv4_or_cidr_or_range(src)
                     {
@@ -1318,16 +1351,23 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                     }
                 }
             }
-            out.push_str(&format!(
-                "    iifname \"{iface}\" fib daddr type != local tcp dport 80 redirect to :80\n"
-            ));
+            // Redirect guest HTTP to the portal, except traffic already addressed
+            // to the hotspot server itself (no `fib` expression: see note above).
+            match hotspot_addr {
+                Some(addr) => out.push_str(&format!(
+                    "    iifname \"{iface}\" meta nfproto ipv4 ip daddr != {addr} tcp dport 80 redirect to :80\n"
+                )),
+                None => out.push_str(&format!(
+                    "    iifname \"{iface}\" meta nfproto ipv4 tcp dport 80 redirect to :80\n"
+                )),
+            }
         }
         out.push_str("  }\n");
 
         // Forward filter: permit authorized, DNS, DHCP, and walled-garden IPs; block unauthorized guests
         out.push_str("  chain hs_forward {\n");
         out.push_str("    type filter hook forward priority -5; policy accept;\n");
-        for iface in &active_hs_ifaces {
+        for (iface, _) in &active_hs_ifaces {
             if validate_iface_name(iface).is_err() {
                 continue;
             }
@@ -1343,9 +1383,11 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                 "    iifname \"{iface}\" ct state established,related accept\n"
             ));
             out.push_str(&format!(
-                "    iifname \"{iface}\" udp dport {{ 53, 67 }} accept\n"
+                "    iifname \"{iface}\" meta nfproto ipv4 udp dport {{ 53, 67 }} accept\n"
             ));
-            out.push_str(&format!("    iifname \"{iface}\" tcp dport 53 accept\n"));
+            out.push_str(&format!(
+                "    iifname \"{iface}\" meta nfproto ipv4 tcp dport 53 accept\n"
+            ));
             if let Some(wg_rows) = state.generic_tables.get("ip/hotspot/walled-garden/ip") {
                 for r in wg_rows {
                     if r.get("disabled").map(String::as_str) == Some("yes") {
@@ -1356,7 +1398,10 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                         "reject" => "reject",
                         _ => "accept",
                     };
-                    let mut terms = vec![format!("iifname \"{iface}\"")];
+                    let mut terms = vec![
+                        format!("iifname \"{iface}\""),
+                        "meta nfproto ipv4".to_string(),
+                    ];
                     if let Some(src) = r.get("src-address")
                         && let Ok(clean) = validate_ipv4_or_cidr_or_range(src)
                     {
@@ -1404,7 +1449,10 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                     "    iifname \"{iface}\" ether saddr {mac} accept\n"
                 ));
             }
-            out.push_str(&format!("    iifname \"{iface}\" counter drop\n"));
+            // IPv4 only: the previous `ip` family table never touched IPv6 forwarding.
+            out.push_str(&format!(
+                "    iifname \"{iface}\" meta nfproto ipv4 counter drop\n"
+            ));
         }
         out.push_str("  }\n");
         out.push_str("}\n");
@@ -1719,5 +1767,46 @@ mod tests {
         );
         assert!(script.contains("snat to 203.0.113.1-203.0.113.14 persistent"));
         assert!(script.contains("masquerade to :10000-60000"));
+    }
+    #[test]
+    fn renders_hotspot_inet_table_without_fib_expression() {
+        // Regression: the hotspot table used to be rendered in the `ip` family
+        // with a `fib daddr type != local` redirect. The shipped kernel has no
+        // CONFIG_NFT_FIB_IPV4, so nft rejected the whole table (ENOENT) and
+        // hotspot enforcement silently never applied; `ether saddr` MAC-binding
+        // rules are likewise invalid in the `ip` family.
+        let backend = MockBackend::new();
+        let mut snap = backend.snapshot();
+
+        let mut server = BTreeMap::new();
+        server.insert("name".into(), "hotspot1".into());
+        server.insert("interface".into(), "ether2".into());
+        server.insert("profile".into(), "hsprof1".into());
+        server.insert("disabled".into(), "no".into());
+        snap.generic_tables
+            .insert("ip/hotspot".into(), vec![server]);
+
+        let mut profile = BTreeMap::new();
+        profile.insert("name".into(), "hsprof1".into());
+        profile.insert("hotspot-address".into(), "192.168.88.1".into());
+        snap.generic_tables
+            .insert("ip/hotspot/profile".into(), vec![profile]);
+
+        let mut binding = BTreeMap::new();
+        binding.insert("mac-address".into(), "AA:BB:CC:DD:EE:FF".into());
+        binding.insert("type".into(), "bypassed".into());
+        binding.insert("disabled".into(), "no".into());
+        snap.generic_tables
+            .insert("ip/hotspot/ip-binding".into(), vec![binding]);
+
+        let script = render_nftables(&snap).unwrap();
+        assert!(script.contains("table inet openros_hotspot {"));
+        assert!(!script.contains("fib daddr"));
+        assert!(script.contains(
+            "iifname \"ether2\" meta nfproto ipv4 ip daddr != 192.168.88.1 tcp dport 80 redirect to :80"
+        ));
+        assert!(script.contains("ether saddr aa:bb:cc:dd:ee:ff return"));
+        assert!(script.contains("ether saddr aa:bb:cc:dd:ee:ff accept"));
+        assert!(script.contains("iifname \"ether2\" meta nfproto ipv4 counter drop"));
     }
 }

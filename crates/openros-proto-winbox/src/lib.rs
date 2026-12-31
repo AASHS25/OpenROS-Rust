@@ -8059,11 +8059,11 @@ mod tests {
                 .is_none()
         );
 
-        // 4. Verify nftables renders live table ip openros_hotspot with bypassed host & walled garden
+        // 4. Verify nftables renders live table inet openros_hotspot with bypassed host & walled garden
         let snap = engine.lock().unwrap().backend().snapshot();
         let nft = openros_firewall::render_nftables(&snap).unwrap();
         assert!(
-            nft.contains("table ip openros_hotspot")
+            nft.contains("table inet openros_hotspot")
                 && nft.contains("chain hs_prerouting")
                 && nft.contains("chain hs_forward")
                 && nft.contains("10.5.50.99")
