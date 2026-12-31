@@ -9,7 +9,6 @@ openros-auth = { path = "../openros-auth" }
 openros-engine = { path = "../openros-engine" }
 openros-sys = { path = "../openros-sys" }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 
