@@ -118,7 +118,7 @@ Kelola protokol penemuan perangkat tetangga lewat **WinBox 4 → IP → Neighbor
 
 ### Hotspot (Captive Portal)
 - **WinBox 4**: Gunakan **IP → Hotspot → Hotspot Setup** (wizard 9 langkah) serta seluruh 11 tab (`Servers`, `Server Profiles`, `Users`, `User Profiles`, `Active`, `Hosts`, `IP Bindings`, `Service Ports`, `Walled Garden`, `Walled Garden IP List`, `Cookies`).
-- **WebFig**: Buka **IP → Hotspot → Hotspot Setup** untuk setup 1-klik. Halaman login tersedia di `/hotspot/login` dengan auto-redirect OS CNA (`/generate_204`, `/hotspot-detect.html`, `/connecttest.txt`, `/ncsi.txt`), enforcing `nftables` (`table ip openros_hotspot`), dan integrasi opsional ke **RADIUS User Manager**.
+- **WebFig**: Buka **IP → Hotspot → Hotspot Setup** untuk setup 1-klik. Halaman login tersedia di `/hotspot/login` dengan auto-redirect OS CNA (`/generate_204`, `/hotspot-detect.html`, `/connecttest.txt`, `/ncsi.txt`), enforcing `nftables` (`table inet openros_hotspot`), dan integrasi opsional ke **RADIUS User Manager**.
 
 ---
 
