@@ -432,22 +432,63 @@ impl<B: SystemBackend> Engine<B> {
             topics: topics.to_string(),
             message: msg_str.clone(),
         });
-        // Forward to any configured remote syslog logging actions
+        // [J-07] Forward to remote syslog actions only when matched by an active (non-disabled) logging rule
         if self.backend.backend_name() != "mock" {
             let actions = self.backend.list_generic("system/logging/action");
+            let rules = self.backend.list_generic("system/logging");
             let identity = self.backend.identity();
+            let msg_topics: Vec<&str> = topics
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
             for a in actions {
-                if a.get("target").map(String::as_str) == Some("remote")
-                    && let Some(host) = a.get("remote").filter(|s| !s.is_empty())
-                {
-                    let port: u16 = a
-                        .get("remote-port")
-                        .and_then(|p| p.parse().ok())
-                        .unwrap_or(514);
-                    openros_daemons::netwatch::send_remote_syslog(
-                        host, port, &identity, topics, &msg_str,
-                    );
+                if a.get("target").map(String::as_str) != Some("remote") {
+                    continue;
                 }
+                let Some(host) = a.get("remote").filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let act_name = a.get("name").map(String::as_str).unwrap_or("remote");
+                let matching_rule = rules.iter().find(|r| {
+                    if r.get("disabled").map(String::as_str) == Some("yes") {
+                        return false;
+                    }
+                    if r.get("action").map(String::as_str) != Some(act_name) {
+                        return false;
+                    }
+                    let rule_topics = r.get("topics").map(String::as_str).unwrap_or("").trim();
+                    if rule_topics.is_empty() || rule_topics == "all" {
+                        return true;
+                    }
+                    rule_topics
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .all(|rt| {
+                            if let Some(neg) = rt.strip_prefix('!') {
+                                !msg_topics.contains(&neg)
+                            } else {
+                                msg_topics.contains(&rt)
+                            }
+                        })
+                });
+                let Some(rule) = matching_rule else {
+                    continue;
+                };
+                let prefix = rule.get("prefix").map(String::as_str).unwrap_or("").trim();
+                let formatted = if prefix.is_empty() {
+                    msg_str.clone()
+                } else {
+                    format!("{prefix} {msg_str}")
+                };
+                let port: u16 = a
+                    .get("remote-port")
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(514);
+                openros_daemons::netwatch::send_remote_syslog(
+                    host, port, &identity, topics, &formatted,
+                );
             }
         }
     }
@@ -825,6 +866,7 @@ impl<B: SystemBackend> Engine<B> {
                     }
                 }
 
+                // [J-02] Include `sign` so signed certificate metadata persists across restarts
                 let is_mutation = matches!(
                     v.as_str(),
                     "add"
@@ -834,6 +876,7 @@ impl<B: SystemBackend> Engine<B> {
                         | "disable"
                         | "comment"
                         | "move"
+                        | "sign"
                         | "uninstall"
                         | "unschedule"
                 ) && menu_path != "safe-mode";
@@ -2843,12 +2886,14 @@ impl<B: SystemBackend> Engine<B> {
                     .get("mac")
                     .or_else(|| positional.first())
                     .ok_or("missing parameter 'mac'")?;
+                let iface = kv.get("interface").map(String::as_str);
                 if self.backend.backend_name() == "mock" {
                     return Ok(CommandOutput::message(format!(
                         "Sent Wake-on-LAN magic packet to {mac} (mock)\n"
                     )));
                 }
-                let n = openros_daemons::netwatch::send_wol_magic_packet(mac)?;
+                // [J-06] Bind Wake-on-LAN magic packet to the requested interface
+                let n = openros_daemons::netwatch::send_wol_magic_packet_on(mac, iface)?;
                 Ok(CommandOutput::message(format!(
                     "Sent {n}-byte Wake-on-LAN magic packet to {mac}\n"
                 )))
@@ -2906,7 +2951,9 @@ impl<B: SystemBackend> Engine<B> {
                     .get("address-range")
                     .or_else(|| positional.first())
                     .ok_or("usage: /tool ip-scan address-range=192.168.1.0/24")?;
-                let targets = expand_ipv4_scan_targets(range, 32)?;
+                // [J-09] Scan up to 256 hosts (full /24) and warn clearly when truncated
+                let targets = expand_ipv4_scan_targets(range, 256)?;
+                let truncated = targets.len() >= 256;
                 let mut rows = Vec::new();
                 let mut lines = vec![" ADDRESS          MAC-ADDRESS        STATUS".to_string()];
                 let arps = self.backend.list_arp();
@@ -2939,6 +2986,9 @@ impl<B: SystemBackend> Engine<B> {
                         r.insert("status".into(), "reachable".into());
                         rows.push(r);
                     }
+                }
+                if truncated {
+                    lines.push("warning: scan capped at first 256 addresses".to_string());
                 }
                 Ok(CommandOutput {
                     text: format!("{}\n", lines.join("\n")),
@@ -3847,6 +3897,8 @@ impl<B: SystemBackend> Engine<B> {
                     .unwrap_or_else(|| b"openros-device-key".to_vec());
                 let snap = openros_backup::load_backup(&path, &secret)?;
                 self.backend.restore(snap)?;
+                // [H-11] Clear undo/redo history after full backup load so /undo cannot wipe restored state
+                self.history.clear();
                 if self.backend.backend_name() != "mock" {
                     let _ = openros_firewall::apply_nftables(&self.backend.snapshot());
                 }
@@ -3856,6 +3908,23 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::message(format!(
                     "Backup '{raw_name}' restored.\n"
                 )))
+            }
+            ("system/history", "print") => {
+                // [H-17] Expose live ChangeHistory entries for /system history print
+                let descs = self.history.undo_descriptions();
+                let mut rows = Vec::new();
+                let mut lines = vec![" #   ACTION".to_string()];
+                for (i, d) in descs.iter().enumerate() {
+                    lines.push(format!(" {:<3} {}", i, d));
+                    let mut r = BTreeMap::new();
+                    r.insert(".id".into(), format!("*{i}"));
+                    r.insert("action".into(), d.clone());
+                    rows.push(r);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
             }
             ("log", "print") => {
                 let mut rows = Vec::new();
@@ -8680,7 +8749,13 @@ impl<B: SystemBackend> Engine<B> {
                 ));
             }
         }
-        let addrs = self.backend.list_addresses();
+        // [H-05] Skip dynamic addresses when exporting configuration
+        let addrs: Vec<_> = self
+            .backend
+            .list_addresses()
+            .into_iter()
+            .filter(|a| !a.dynamic)
+            .collect();
         if !addrs.is_empty() {
             out.push_str("/ip address\n");
             for a in addrs {
@@ -8697,7 +8772,13 @@ impl<B: SystemBackend> Engine<B> {
                 out.push_str(&format!("add {}\n", parts.join(" ")));
             }
         }
-        let routes = self.backend.list_routes();
+        // [H-05] Skip dynamic/connected routes when exporting configuration
+        let routes: Vec<_> = self
+            .backend
+            .list_routes()
+            .into_iter()
+            .filter(|r| !r.dynamic && !r.comment.eq_ignore_ascii_case("connected"))
+            .collect();
         if !routes.is_empty() {
             out.push_str("/ip route\n");
             for r in routes {

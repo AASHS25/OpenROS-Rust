@@ -243,13 +243,27 @@ impl ScriptVm {
             let (var, after_var) = split_first_word(rest.trim());
             let from_v = extract_kv_value(after_var, "from=")?;
             let to_v = extract_kv_value(after_var, "to=")?;
+            let step_v = extract_kv_value(after_var, "step=").ok();
             let body = extract_named_block(after_var, "do=")?;
             let start = self.eval_expr(from_v, locals, engine, actor)?.as_i64()?;
             let end = self.eval_expr(to_v, locals, engine, actor)?.as_i64()?;
-            for i in start..=end {
+            // [H-12] Honor explicit step= (including negative steps); reject step=0
+            let step = match step_v {
+                Some(sv) => self.eval_expr(sv, locals, engine, actor)?.as_i64()?,
+                None => 1,
+            };
+            if step == 0 {
+                return Err(":for step cannot be 0".into());
+            }
+            let mut i = start;
+            while (step > 0 && i <= end) || (step < 0 && i >= end) {
                 self.tick()?;
                 locals.insert(var.to_string(), ScriptVal::Int(i));
                 self.eval_block(body, locals, engine, actor)?;
+                match i.checked_add(step) {
+                    Some(next) => i = next,
+                    None => break,
+                }
             }
             return Ok(());
         }
@@ -930,6 +944,9 @@ fn split_binary_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
     let mut brace = 0usize;
     let mut in_quotes = false;
 
+    // [H-12] Split on the RIGHTMOST top-level operator so `-`, `/`, `%`, etc. are left-associative
+    // (e.g. `10-4-3` -> `(10-4)-3 = 3`, `100/5/2` -> `(100/5)/2 = 10`).
+    let mut best: Option<usize> = None;
     for i in 0..bytes.len() {
         match bytes[i] {
             b'"' => in_quotes = !in_quotes,
@@ -967,10 +984,10 @@ fn split_binary_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
             {
                 continue;
             }
-            return Some((s[..i].trim(), s[i + op.len()..].trim()));
+            best = Some(i);
         }
     }
-    None
+    best.map(|i| (s[..i].trim(), s[i + op.len()..].trim()))
 }
 
 fn apply_binary_op(op: &str, lhs: ScriptVal, rhs: ScriptVal) -> Result<ScriptVal, String> {
@@ -1120,5 +1137,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run_out.text.trim(), "hi-OpenROS-Rust");
+    }
+
+    #[test]
+    fn left_associative_arith_and_negative_for_step() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        let mut vm = ScriptVm::new();
+        let out = vm
+            .eval(
+                ":put (10-4-3); :put (100/5/2); :for i from=3 to=1 step=-1 do={ :put $i }",
+                &mut engine,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(out, vec!["3", "10", "3", "2", "1"]);
     }
 }

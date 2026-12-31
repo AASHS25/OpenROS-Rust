@@ -752,10 +752,15 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                             .get("port")
                             .and_then(|s| s.parse::<u16>().ok())
                             .unwrap_or(2055);
-                        let version = r
-                            .get("version")
-                            .and_then(|s| s.parse::<u8>().ok())
-                            .unwrap_or(9);
+                        // [G-21] Map `version=ipfix` to NetFlow v10 and skip unrecognized versions
+                        let version = match r.get("version").map(|s| s.trim().to_ascii_lowercase())
+                        {
+                            None => 9,
+                            Some(v) if v == "ipfix" || v == "10" || v == "v10" => 10,
+                            Some(v) if v == "9" || v == "v9" => 9,
+                            Some(v) if v == "5" || v == "v5" => 5,
+                            Some(_) => return None,
+                        };
                         let template_refresh = r
                             .get("v9-template-refresh")
                             .and_then(|s| s.parse::<u32>().ok())
@@ -1562,13 +1567,67 @@ pub fn run_unified_daemon(
                 interface_name: "ether1".into(),
                 ipv4: None,
             };
+            // [G-23] Respect /ip neighbor discovery-settings and announce per allowed interface
+            // with each interface's real hardware MAC and IPv4 address (never hardcoded ether1).
+            let mndp_snap = shared
+                .engine
+                .lock()
+                .expect("engine mutex poisoned")
+                .backend()
+                .snapshot();
+            let disc_row = mndp_snap
+                .generic_tables
+                .get("ip/neighbor/discovery-settings")
+                .and_then(|v| v.first());
+            let disc_list = disc_row
+                .and_then(|r| r.get("discover-interface-list"))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "all".into());
+            let mut iface_targets: Vec<(String, [u8; 6], Option<Ipv4Addr>)> = Vec::new();
+            if disc_list != "none" {
+                let allowed_members: Option<std::collections::BTreeSet<String>> =
+                    if disc_list == "all" || disc_list.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            mndp_snap
+                                .interface_list_members
+                                .iter()
+                                .filter(|m| m.list.eq_ignore_ascii_case(&disc_list))
+                                .map(|m| m.interface.clone())
+                                .collect(),
+                        )
+                    };
+                for iface in &mndp_snap.interfaces {
+                    if iface.disabled || iface.name == "lo" {
+                        continue;
+                    }
+                    if let Some(ref set) = allowed_members
+                        && !set.contains(&iface.name)
+                    {
+                        continue;
+                    }
+                    let mac = openros_daemons::mndp::read_iface_mac(&iface.name)
+                        .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+                    let ipv4 = mndp_snap
+                        .addresses
+                        .iter()
+                        .filter(|a| !a.disabled && a.interface == iface.name)
+                        .find_map(|a| match openros_model::Value::parse_cidr(&a.address) {
+                            Some((IpAddr::V4(ip), _)) => Some(ip),
+                            _ => None,
+                        });
+                    iface_targets.push((iface.name.clone(), mac, ipv4));
+                }
+            }
             tokio::spawn(async move {
                 let bind: SocketAddr = "0.0.0.0:5678".parse().unwrap();
                 let target: SocketAddr = "255.255.255.255:5678".parse().unwrap();
-                let _ = openros_daemons::mndp::run_advertiser_and_receiver(
+                let _ = openros_daemons::mndp::run_advertiser_and_receiver_per_iface(
                     bind,
                     target,
                     msg,
+                    iface_targets,
                     Duration::from_secs(30),
                     PathBuf::from("/run/openros-neighbors.tsv"),
                     None,
@@ -1891,17 +1950,22 @@ pub fn run_unified_daemon(
             });
         }
 
-        // 7b. Live `/system/scheduler` interval runner
+        // 7b. Live `/system/scheduler` interval & startup runner ([G-24], [G-25], [G-26])
         {
             let eng = Arc::clone(&shared.engine);
             tokio::spawn(async move {
                 let mut last_run: BTreeMap<String, std::time::Instant> = BTreeMap::new();
+                let mut startup_ran: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
                 let mut vm = openros_script::ScriptVm::new();
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    let jobs = {
+                    let (jobs, scripts) = {
                         let g = eng.lock().expect("engine mutex poisoned");
-                        g.backend().list_generic("system/scheduler")
+                        (
+                            g.backend().list_generic("system/scheduler"),
+                            g.backend().list_generic("system/script"),
+                        )
                     };
                     let now = std::time::Instant::now();
                     for job in jobs {
@@ -1914,47 +1978,69 @@ pub fn run_unified_daemon(
                         let Some(on_event) = job.get("on-event").cloned() else {
                             continue;
                         };
+                        let start_time = job
+                            .get("start-time")
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
                         let interval_str = job.get("interval").map(String::as_str).unwrap_or("0s");
-                        let Ok(secs) =
-                            openros_daemons::scheduler::parse_interval_secs(interval_str)
-                        else {
-                            continue;
+                        let secs = openros_daemons::scheduler::parse_interval_secs(interval_str)
+                            .unwrap_or(0);
+
+                        // [G-26] Run `start-time=startup` once immediately even when interval is 0s
+                        let is_startup_due =
+                            start_time == "startup" && !startup_ran.contains(&name);
+                        let is_interval_due = if secs > 0 {
+                            match last_run.get(&name) {
+                                None => {
+                                    last_run.insert(name.clone(), now);
+                                    false
+                                }
+                                Some(prev) => {
+                                    now.duration_since(*prev) >= Duration::from_secs(secs)
+                                }
+                            }
+                        } else {
+                            false
                         };
-                        if secs == 0 {
+                        if !is_startup_due && !is_interval_due {
                             continue;
                         }
-                        let due = match last_run.get(&name) {
-                            None => {
-                                last_run.insert(name.clone(), now);
-                                false
-                            }
-                            Some(prev) => now.duration_since(*prev) >= Duration::from_secs(secs),
-                        };
-                        if due {
-                            last_run.insert(name.clone(), now);
-                            let mut g = eng.lock().expect("engine mutex poisoned");
-                            let mut ctx = Vec::new();
-                            let _ = openros_script::execute_cli_line(
-                                &mut vm,
-                                &mut g,
-                                &mut ctx,
-                                &on_event,
-                                "scheduler",
-                            );
-                            let new_count = job
-                                .get("run-count")
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .unwrap_or(0)
-                                + 1;
-                            if let Some(id) = job.get(".id") {
-                                let mut upd = BTreeMap::new();
-                                upd.insert("run-count".into(), new_count.to_string());
-                                let _ = g.backend_mut().set_generic("system/scheduler", id, upd);
-                            }
-                            g.record_log(
+                        if is_startup_due {
+                            startup_ran.insert(name.clone());
+                        }
+                        last_run.insert(name.clone(), now);
+
+                        // [G-24] If on-event matches a `/system script` name, run that script's source
+                        let trimmed_event = on_event.trim();
+                        let script_source = scripts
+                            .iter()
+                            .find(|s| s.get("name").map(String::as_str) == Some(trimmed_event))
+                            .and_then(|s| s.get("source"))
+                            .cloned()
+                            .unwrap_or_else(|| on_event.clone());
+
+                        // [G-25] Execute full multi-statement source through ScriptVm::eval
+                        let mut g = eng.lock().expect("engine mutex poisoned");
+                        let run_res = vm.eval(&script_source, &mut g, "scheduler");
+                        let new_count = job
+                            .get("run-count")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0)
+                            + 1;
+                        if let Some(id) = job.get(".id") {
+                            let mut upd = BTreeMap::new();
+                            upd.insert("run-count".into(), new_count.to_string());
+                            let _ = g.backend_mut().set_generic("system/scheduler", id, upd);
+                        }
+                        match run_res {
+                            Ok(_) => g.record_log(
                                 "script,info",
                                 format!("scheduler '{name}' executed (run #{new_count})"),
-                            );
+                            ),
+                            Err(e) => g.record_log(
+                                "script,error",
+                                format!("scheduler '{name}' failed (run #{new_count}): {e}"),
+                            ),
                         }
                     }
                 }

@@ -231,6 +231,15 @@ impl ChangeHistory {
         self.redo_stack.len()
     }
 
+    /// [H-17] Return undo history descriptions (newest first) for `/system history print`.
+    pub fn undo_descriptions(&self) -> Vec<String> {
+        self.undo_stack
+            .iter()
+            .rev()
+            .map(|e| e.description.clone())
+            .collect()
+    }
+
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();

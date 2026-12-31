@@ -197,6 +197,134 @@ pub fn write_neighbors_tsv(path: &Path, entries: &BTreeMap<String, NeighborEntry
     let _ = std::fs::write(path, out);
 }
 
+/// [G-23] Read the real hardware MAC address of a Linux network interface.
+pub fn read_iface_mac(iface: &str) -> Option<[u8; 6]> {
+    let raw = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok()?;
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        mac[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(mac)
+}
+
+/// [G-23] Broadcast MNDP discovery announcements per allowed interface (never hardcoded to ether1),
+/// while receiving peer announcements on UDP 5678 into `out_path`.
+pub async fn run_advertiser_and_receiver_per_iface(
+    bind_addr: SocketAddr,
+    target_addr: SocketAddr,
+    mut base: MndpAnnouncement,
+    iface_targets: Vec<(String, [u8; 6], Option<Ipv4Addr>)>,
+    interval: Duration,
+    out_path: std::path::PathBuf,
+    max_events: Option<u32>,
+) -> std::io::Result<()> {
+    let sock = UdpSocket::bind(bind_addr).await?;
+    let _ = sock.set_broadcast(true);
+    let mut buf = [0u8; 2048];
+    let mut peers: BTreeMap<String, NeighborEntry> = BTreeMap::new();
+    let mut events = 0u32;
+    let mut next_tx = tokio::time::Instant::now();
+
+    loop {
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= next_tx {
+            for (if_name, mac, ipv4) in &iface_targets {
+                base.seq = base.seq.wrapping_add(1);
+                base.interface_name = if_name.clone();
+                base.mac = *mac;
+                base.ipv4 = *ipv4;
+                let pkt = encode_packet(&base);
+                if let Ok(tx) = socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                ) {
+                    let _ = tx.set_broadcast(true);
+                    let _ = tx.set_reuse_address(true);
+                    #[cfg(target_os = "linux")]
+                    let _ = tx.bind_device(Some(if_name.as_bytes()));
+                    if tx
+                        .bind(&socket2::SockAddr::from(
+                            "0.0.0.0:0".parse::<SocketAddr>().unwrap(),
+                        ))
+                        .is_ok()
+                    {
+                        let _ = tx.send_to(&pkt, &socket2::SockAddr::from(target_addr));
+                    }
+                }
+            }
+            next_tx = now_inst + interval;
+
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let before = peers.len();
+            peers.retain(|_, v| now.saturating_sub(v.last_seen_unix) <= 180);
+            if peers.len() != before {
+                write_neighbors_tsv(&out_path, &peers);
+            }
+        }
+
+        let wait = next_tx.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Ok((n, src))) = tokio::time::timeout(wait, sock.recv_from(&mut buf)).await
+            && let Some(msg) = decode_packet(&buf[..n])
+        {
+            if iface_targets
+                .iter()
+                .any(|(_, m, _)| *m == msg.mac && msg.identity == base.identity)
+            {
+                continue;
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mac_str = format_mac(&msg.mac);
+            let ip_str = msg
+                .ipv4
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| src.ip().to_string());
+            let key = format!("{mac_str}|{}", msg.identity);
+            peers.insert(
+                key,
+                NeighborEntry {
+                    identity: msg.identity,
+                    mac: mac_str,
+                    ipv4: ip_str,
+                    interface: if msg.interface_name.is_empty() {
+                        "ether1".into()
+                    } else {
+                        msg.interface_name
+                    },
+                    platform: if msg.platform.is_empty() {
+                        "MikroTik".into()
+                    } else {
+                        msg.platform
+                    },
+                    version: msg.version,
+                    board: msg.board,
+                    software_id: msg.software_id,
+                    uptime_secs: msg.uptime_secs,
+                    last_seen_unix: now,
+                },
+            );
+            write_neighbors_tsv(&out_path, &peers);
+            events += 1;
+            if let Some(limit) = max_events
+                && events >= limit
+            {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run combined MNDP advertiser + receiver on UDP 5678, writing discovered peers to `out_path`.
 pub async fn run_advertiser_and_receiver(
     bind_addr: SocketAddr,

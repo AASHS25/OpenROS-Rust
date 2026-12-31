@@ -150,6 +150,11 @@ pub async fn run_netwatch_probe(
 
 /// Build and broadcast a 102-byte Wake-on-LAN magic packet (6x 0xFF + 16x MAC) on UDP port 9.
 pub fn send_wol_magic_packet(mac_str: &str) -> Result<usize, String> {
+    send_wol_magic_packet_on(mac_str, None)
+}
+
+/// [J-06] Build and broadcast a Wake-on-LAN magic packet bound to an explicit interface when provided.
+pub fn send_wol_magic_packet_on(mac_str: &str, interface: Option<&str>) -> Result<usize, String> {
     let bytes: Vec<u8> = mac_str
         .split([':', '-'])
         .filter_map(|p| u8::from_str_radix(p, 16).ok())
@@ -157,13 +162,38 @@ pub fn send_wol_magic_packet(mac_str: &str) -> Result<usize, String> {
     if bytes.len() != 6 {
         return Err(format!("invalid MAC address '{mac_str}'"));
     }
+    if let Some(iface) = interface.map(str::trim).filter(|s| !s.is_empty())
+        && !std::path::Path::new(&format!("/sys/class/net/{iface}")).exists()
+    {
+        return Err(format!("interface '{iface}' does not exist"));
+    }
     let mut pkt = Vec::with_capacity(102);
     pkt.extend_from_slice(&[0xFF; 6]);
     for _ in 0..16 {
         pkt.extend_from_slice(&bytes);
     }
-    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("wol bind failed: {e}"))?;
-    let _ = sock.set_broadcast(true);
+    let sock = if let Some(iface) = interface.map(str::trim).filter(|s| !s.is_empty()) {
+        let s = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .map_err(|e| format!("wol socket failed: {e}"))?;
+        s.set_broadcast(true)
+            .map_err(|e| format!("wol broadcast failed: {e}"))?;
+        #[cfg(target_os = "linux")]
+        s.bind_device(Some(iface.as_bytes()))
+            .map_err(|e| format!("wol bind to '{iface}' failed: {e}"))?;
+        s.bind(&socket2::SockAddr::from(
+            "0.0.0.0:0".parse::<SocketAddr>().unwrap(),
+        ))
+        .map_err(|e| format!("wol bind failed: {e}"))?;
+        UdpSocket::from(s)
+    } else {
+        let s = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("wol bind failed: {e}"))?;
+        let _ = s.set_broadcast(true);
+        s
+    };
     let target: SocketAddr = "255.255.255.255:9".parse().unwrap();
     sock.send_to(&pkt, target)
         .map_err(|e| format!("wol send failed: {e}"))
