@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.8.5-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.8.6-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly). It is inspired by and compatible with [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS), and includes adapted schema data and a disk-creation script under the MIT License (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
@@ -21,7 +21,11 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.8.5`)
+## What's New (`v0.6.x`–`v0.8.6`)
+
+- **SSH `pbkdf2_sha256` Double-Hash Fix, WinBox Diagnostic & Log Spam Cleanup (`v0.8.6`, Package-Only)**:
+  - **SSH `/etc/passwd` Sync Fix (`sync_ssh_passwd`)**: Fixed a `v0.8.2` regression where `pbkdf2_sha256$...` password hashes were double-hashed into `/etc/passwd`, causing Dropbear SSH login failures while WebFig succeeded. `protect_user_credentials()` and WebFig/REST login now store an irreversible Linux `$6$` SHA-512 crypt hash in `ssh-hash` (redacted across `/user print`, `/export`, REST `GET`, and ROSAPI) alongside `password` (`pbkdf2_sha256$...`) and `winbox-verifier` — zero plaintext at rest. If `ssh-hash` is missing, SSH is locked with `!` instead of double-hashing.
+  - **WinBox Login Diagnostics & Log Spam Fix**: Updated WinBox failed-login detection from `is_crypt_hash` to `is_stored_password_hash` so users with PBKDF2 hashes missing a `winbox-verifier` get a clear recovery message, and silenced unhandled WinBox 4 probes (`([24, 1], STD_LIST)` and `([65], STD_ITEM_GET | STD_GET)`).
 
 - **Full Security Hardening Release: Scheduler Privilege Fix, Console Login Prompt, ROSAPI Secret Redaction & Policy RBAC (`v0.8.5` — PR [#23](https://github.com/dionipe/OpenROS-Rust/pull/23) + Hardening Audit)**:
   - **Scheduler `owner` Privilege-Escalation Fix (PR [#23](https://github.com/dionipe/OpenROS-Rust/pull/23), by @AASHS25 + REST follow-up)**: Removed `"scheduler"` from the unconditional bypass list in `actor_has_policy()`, stamped/re-stamped `owner = actor` across CLI `add`/`set` **and** REST `PUT`/`POST`/`PATCH /rest/generic/system/scheduler`, and executed scheduled jobs in the daemon strictly under their real `owner`.

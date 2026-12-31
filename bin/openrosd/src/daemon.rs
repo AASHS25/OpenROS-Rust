@@ -998,6 +998,30 @@ fn sync_runtime_services(rt: &SharedRuntime) {
     }
 }
 
+fn ssh_passwd_hash_for_user(u: &BTreeMap<String, String>) -> String {
+    if let Some(sh) = u.get("ssh-hash") {
+        if sh.is_empty() {
+            return String::new();
+        }
+        if openros_auth::is_crypt_hash(sh) {
+            return sh.clone();
+        }
+    }
+    let pw = u.get("password").map(String::as_str).unwrap_or("");
+    if pw.is_empty() {
+        return String::new();
+    }
+    if openros_auth::is_crypt_hash(pw) {
+        return pw.to_string();
+    }
+    if openros_auth::is_stored_password_hash(pw) {
+        // Never double-hash a PBKDF2/other non-crypt hash string into /etc/passwd;
+        // lock SSH until `ssh-hash` is populated by WebFig login or `/user set`.
+        return "!".to_string();
+    }
+    openros_auth::hash_linux_sha512_crypt(pw)
+}
+
 fn sync_ssh_passwd(
     user_rows: &[BTreeMap<String, String>],
     ssh_key_rows: &[BTreeMap<String, String>],
@@ -1006,15 +1030,6 @@ fn sync_ssh_passwd(
     if !Path::new("/bin/openrosd-ssh-shell").exists() {
         return;
     }
-    let hash_for = |pw: &str| -> String {
-        if pw.is_empty() {
-            return String::new();
-        }
-        if openros_auth::is_crypt_hash(pw) {
-            return pw.to_string();
-        }
-        openros_auth::hash_linux_sha512_crypt(pw)
-    };
 
     let admin_pw = user_rows
         .iter()
@@ -1109,8 +1124,7 @@ fn sync_ssh_passwd(
                 .stderr(std::process::Stdio::null())
                 .status();
         }
-        let pw = u.get("password").map(String::as_str).unwrap_or("");
-        let h = hash_for(pw);
+        let h = ssh_passwd_hash_for_user(u);
         lines.push(format!(
             "{name}:{h}:{uid}:1000:OpenROS User:{home_dir}:/bin/openrosd-ssh-shell"
         ));
@@ -3029,5 +3043,33 @@ impl CliSession for IpcCliSession {
         } else {
             Err(resp.error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_passwd_hash_never_double_hashes_pbkdf2() {
+        let mut pbkdf2_only = BTreeMap::new();
+        pbkdf2_only.insert(
+            "password".into(),
+            openros_auth::hash_password("SecretPass!1"),
+        );
+        assert_eq!(
+            ssh_passwd_hash_for_user(&pbkdf2_only),
+            "!",
+            "PBKDF2 password without ssh-hash must lock SSH instead of double-hashing"
+        );
+
+        let crypt = openros_auth::hash_linux_sha512_crypt("SecretPass!1");
+        let mut with_ssh_hash = pbkdf2_only.clone();
+        with_ssh_hash.insert("ssh-hash".into(), crypt.clone());
+        assert_eq!(ssh_passwd_hash_for_user(&with_ssh_hash), crypt);
+
+        let mut empty = BTreeMap::new();
+        empty.insert("password".into(), String::new());
+        assert_eq!(ssh_passwd_hash_for_user(&empty), "");
     }
 }

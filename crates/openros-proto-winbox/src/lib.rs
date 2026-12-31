@@ -508,12 +508,12 @@ async fn handle_client<B: SystemBackend>(
                         .into_iter()
                         .find(|r| r.get("name").map(String::as_str) == Some(canonical))
                         .and_then(|r| r.get("password").cloned())
-                        .is_some_and(|pw| openros_auth::is_crypt_hash(&pw))
+                        .is_some_and(|pw| openros_auth::is_stored_password_hash(&pw))
                 })
                 .unwrap_or(false);
             let note = if is_crypt_only {
                 format!(
-                    "WinBox [{peer}] login failed for '{}': password is still a one-way Cloud-Init crypt hash; log in once via WebFig or run '/user set {} password=...' to unlock WinBox EC-SRP5",
+                    "WinBox [{peer}] login failed for '{}': password is stored as a one-way hash without a WinBox verifier; log in once via WebFig or run '/user set {} password=...' to unlock WinBox EC-SRP5",
                     srp.username, srp.username
                 )
             } else {
@@ -1502,6 +1502,11 @@ fn dispatch_message<B: SystemBackend>(
                     return vec![error_reply(msg, ERR_FAILED, &e)];
                 }
             }
+            vec![base_reply(msg)]
+        }
+        ([24, 1], STD_LIST) => vec![list_reply(msg, Vec::new())],
+        // WinBox 4 auxiliary item probe ([65] STD_ITEM_GET / STD_GET)
+        ([65], STD_ITEM_GET | STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE) => {
             vec![base_reply(msg)]
         }
         // System Resources ([24, 2]): ITEM_GET = overview, LIST = CPU per-core table

@@ -7172,6 +7172,7 @@ impl<B: SystemBackend> Engine<B> {
                     let mut sanitized = r.clone();
                     sanitized.remove("password");
                     sanitized.remove("winbox-verifier");
+                    sanitized.remove("ssh-hash");
                     rows.push(sanitized);
                 }
                 Ok(CommandOutput {
@@ -9700,7 +9701,10 @@ impl<B: SystemBackend> Engine<B> {
                             !k.starts_with('.')
                                 && !v.is_empty()
                                 && !(tbl == "user"
-                                    && matches!(k.as_str(), "password" | "winbox-verifier"))
+                                    && matches!(
+                                        k.as_str(),
+                                        "password" | "winbox-verifier" | "ssh-hash"
+                                    ))
                         })
                         .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                         .collect();
@@ -10179,7 +10183,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "dying-gasp",
             "add-dns-entries",
         ],
-        "user" => &["password", "winbox-verifier"],
+        "user" => &["password", "winbox-verifier", "ssh-hash"],
         "queue/simple" => &[
             "name",
             "target",
@@ -13603,10 +13607,23 @@ pub fn service_allows_peer(
 
 pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
     if let Some(raw_pw) = fields.get("password").cloned() {
+        let was_hashed = openros_auth::is_stored_password_hash(&raw_pw);
         let (stored_hash, verifier_opt) = openros_auth::prepare_user_credentials(username, &raw_pw);
         fields.insert("password".into(), stored_hash);
         if let Some(verifier) = verifier_opt {
             fields.insert("winbox-verifier".into(), verifier);
+        }
+        if was_hashed {
+            if openros_auth::is_crypt_hash(&raw_pw) {
+                fields.insert("ssh-hash".into(), raw_pw);
+            }
+        } else if raw_pw.is_empty() {
+            fields.insert("ssh-hash".into(), String::new());
+        } else {
+            fields.insert(
+                "ssh-hash".into(),
+                openros_auth::hash_linux_sha512_crypt(&raw_pw),
+            );
         }
     }
 }

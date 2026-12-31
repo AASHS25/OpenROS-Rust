@@ -868,17 +868,23 @@ fn authorize_rest_request<B: SystemBackend>(
         }
     };
 
-    // Seamless WinBox EC-SRP5 unlock WITHOUT downgrading `$6$` / PBKDF2 hashes to plaintext:
-    // if a user's stored password is a one-way hash and `winbox-verifier` is missing, compute
-    // and persist only the irreversible EC-SRP5 verifier (`<salt_hex>:<x_gamma_hex>`).
-    // The stored `password` hash is NEVER overwritten with plaintext.
+    // Seamless WinBox EC-SRP5 & SSH crypt unlock WITHOUT downgrading `$6$` / PBKDF2 hashes to plaintext:
+    // if a user's stored password is a one-way hash and `winbox-verifier` or `ssh-hash` is missing,
+    // compute and persist only the irreversible verifiers/hashes. The stored `password` hash is
+    // NEVER overwritten with plaintext.
     if !pass.is_empty() {
         let mut eng = engine.lock().expect("engine mutex poisoned");
         let rows = eng.backend().list_generic("user");
         let matched_hash = rows
             .iter()
             .find(|r| r.get("name").map(String::as_str) == Some(actor.as_str()))
-            .filter(|r| !r.contains_key("winbox-verifier"))
+            .filter(|r| {
+                let needs_winbox = !r.contains_key("winbox-verifier");
+                let needs_ssh = !r.contains_key("ssh-hash")
+                    && r.get("password")
+                        .is_some_and(|pw| !openros_auth::is_crypt_hash(pw));
+                needs_winbox || needs_ssh
+            })
             .and_then(|r| r.get("password"))
             .filter(|pw| openros_auth::is_stored_password_hash(pw))
             .cloned();
@@ -888,16 +894,27 @@ fn authorize_rest_request<B: SystemBackend>(
                 let is_actor = r.get("name").map(String::as_str) == Some(actor.as_str());
                 let same_hash = r.get("password").map(String::as_str) == Some(stored_hash.as_str());
                 let missing_verifier = !r.contains_key("winbox-verifier");
+                let missing_ssh_hash = !r.contains_key("ssh-hash")
+                    && r.get("password")
+                        .is_some_and(|pw| !openros_auth::is_crypt_hash(pw));
                 if (is_actor || same_hash)
-                    && missing_verifier
+                    && (missing_verifier || missing_ssh_hash)
                     && let Some(uid) = r.get(".id")
                     && let Some(uname) = r.get("name")
                 {
                     let mut patch = BTreeMap::new();
-                    patch.insert(
-                        "winbox-verifier".into(),
-                        openros_auth::winbox_srp::encode_winbox_verifier(uname, &pass),
-                    );
+                    if missing_verifier {
+                        patch.insert(
+                            "winbox-verifier".into(),
+                            openros_auth::winbox_srp::encode_winbox_verifier(uname, &pass),
+                        );
+                    }
+                    if missing_ssh_hash {
+                        patch.insert(
+                            "ssh-hash".into(),
+                            openros_auth::hash_linux_sha512_crypt(&pass),
+                        );
+                    }
                     if eng.set_generic_entry("user", uid, patch).is_ok() {
                         unlocked_users.push(uname.clone());
                     }
@@ -907,7 +924,7 @@ fn authorize_rest_request<B: SystemBackend>(
                 eng.record_log(
                     "system,info",
                     format!(
-                        "WinBox EC-SRP5 verifier stored for {} (kept password hash intact)",
+                        "WinBox EC-SRP5 / SSH credentials synced for {} (kept password hash intact)",
                         unlocked_users.join(", ")
                     ),
                 );
@@ -2537,10 +2554,11 @@ fn handle_generic_rest<B: SystemBackend>(
                 }
             }
             if rest_table == "user" {
-                // [A-02] `winbox-verifier` is irreversible but still an auth credential, and
-                // isn't secret-key-shaped by name -- keep hiding it explicitly.
+                // [A-02] `winbox-verifier` and `ssh-hash` are irreversible auth credentials and
+                // aren't secret-key-shaped by name -- keep hiding them explicitly.
                 for r in &mut rows {
                     r.remove("winbox-verifier");
+                    r.remove("ssh-hash");
                 }
             }
             if rest_table == "ip/dhcp-relay" {
@@ -4123,6 +4141,57 @@ mod tests {
                 .and_then(|v| openros_auth::winbox_srp::decode_winbox_verifier(v))
                 .is_some(),
             "REST login should store irreversible winbox-verifier"
+        );
+    }
+
+    #[test]
+    fn rest_login_backfills_ssh_hash_and_winbox_verifier_for_pbkdf2_user() {
+        let pbkdf2 = openros_auth::hash_password("hello");
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::default()));
+        {
+            let mut g = engine.lock().unwrap();
+            let mut row = BTreeMap::new();
+            row.insert("name".into(), "alice".into());
+            row.insert("group".into(), "full".into());
+            row.insert("password".into(), pbkdf2.clone());
+            row.insert("disabled".into(), "no".into());
+            g.add_generic_entry("user", row).unwrap();
+            let groups = g.backend().list_generic("user/group");
+            let users = g.backend().list_generic("user");
+            auth.lock().unwrap().sync_from_tables(&groups, &users);
+        }
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), "Basic YWxpY2U6aGVsbG8=".into());
+        let req = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/system/identity".into(),
+            headers: hdrs,
+            body: Vec::new(),
+        };
+        let resp = handle_http_request(&req, &engine, &auth);
+        assert_eq!(resp.status, 200);
+
+        let users = engine.lock().unwrap().backend().list_generic("user");
+        let alice = users
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("alice"))
+            .unwrap();
+        assert_eq!(
+            alice.get("password").map(String::as_str),
+            Some(pbkdf2.as_str())
+        );
+        assert!(
+            alice
+                .get("winbox-verifier")
+                .and_then(|v| openros_auth::winbox_srp::decode_winbox_verifier(v))
+                .is_some()
+        );
+        assert!(
+            alice
+                .get("ssh-hash")
+                .is_some_and(|h| openros_auth::is_crypt_hash(h))
         );
     }
 

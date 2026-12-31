@@ -557,6 +557,7 @@ fn process_sentence<B: SystemBackend>(
                         .filter(|(k, _)| {
                             !openros_engine::is_secret_param_key(k)
                                 && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-hash"
                                 && proplist.as_ref().is_none_or(|p| p.contains(*k))
                         })
                         .map(|(k, v)| format!("={k}={v}"))
