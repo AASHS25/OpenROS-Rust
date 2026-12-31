@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.7.5-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.7.12-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
 
@@ -20,8 +20,13 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.7.5`)
+## What's New (`v0.6.x`–`v0.7.12`)
 
+- **Complete Critical & High Audit Remediation + Medium Batches 1–2 (`v0.7.6`–`v0.7.12`)**:
+  - **100% of Critical (8/8) & High (127/127) audit findings resolved**, plus **25 Medium findings** resolved across Batches 1–2 (`A-08/09`, `B-04/05`, `C-07/11/12/13/14/16/17`, `D-04/05/07/08/09/10/14/15/18/19/20`, `E-04/06/09`).
+  - **Low-Memory 128 MB Boot Fix (PR [#6](https://github.com/dionipe/OpenROS-Rust/pull/6), by @AgungBahtiarr)**: Reduced initramfs LZMA2 dictionary (`preset=9,dict=1MiB`, decompression RAM 65 MiB → ~2 MiB), enabled automatic `zram` swap below 256 MB RAM, and raised IPC socket wait to 30s.
+  - **Codebase Formatting (PR [#4](https://github.com/dionipe/OpenROS-Rust/pull/4), co-authored by @AgungBahtiarr)**: Applied `cargo fmt --all` cleanly across the entire workspace.
+  - **WinBox, REST, API, IPsec, RADIUS, QoS, CGNAT & Boot Restore**: WinBox CRUD completion + UTF-8/32 KB chunked terminal + `reject-with`; REST `*id` / query filters / `.proplist`; API RPN query operators (`?#&`, `?#|`, `?#!`) + `/getall`; IPsec Mode Config pools & fail-closed auth; Accel-PPP `use-radius` & `nas-ip-address` fixes; Email TLS/STARTTLS parity; `initramfs` `/dev/fd` symlinks; full boot/restore replay (MTU, VRF, IPv6, static ARP, policy routing, `radvd`); Hotspot session/uptime/rate-limit enforcement; User Manager `enabled`/ports; CAPsMAN Config/State replies & interface ACLs; pre-NAT Simple Queue upload marking + Queue Tree HTB hierarchy + `/queue simple move`; CGNAT typed pool lookup & overlap validation; traffic-monitor `on-event` execution; IPv4 route rollback & IPv6 route `distance`/disable; fail-closed unimplemented data planes (EoIP, VRRP, SSTP, DHCPv6 client, RSTP/MSTP, PCQ/burst).
 - **Comprehensive Security & Stability Hardening (`v0.7.0`–`v0.7.5` — Batches 1–7, 8 Critical + 66 High Audit Findings Resolved)**:
   - **RBAC & Management Plane**: Enforced per-command `Policy::Write` / `Policy::Policy` across CLI/SSH/IPC, WinBox 4, WebFig/REST, and RouterOS Binary API (strict read-only allowlist); redacted passwords/secrets/PSKs from `/log`; locked `config.json` to `0600`; fixed `:` passwords in `AuthStore`; dynamic `/ip service` listener lifecycle (`winbox`, `www`, `www-ssl`, `api`, `api-ssl`, `ssh`) with unified `address=` CIDR ACL enforcement across all management listeners; fixed `scp -O` relative paths into `/rw/files` and pure-Rust `sha2::Sha256` verification on package downloads.
   - **WinBox 4 & WebFig Reliability**: Eliminated `IP → Addresses` deadlock (`[B-01]`), added multi-chunk streaming & cursor paging for 512+ WinBox rows (`[B-02]`), aligned WinBox IPv4/IPv6 firewall action codes (`0..=42`) & rejected unsupported matchers (Layer7, etc.), fixed WebFig user edit password wipe (`[P-01]`), diff-only WebFig modal saves (`[P-03]`), DNS Settings & Routes forms (`[P-04]`/`[P-05]`), and non-blocking `/ping` & `/traceroute` (`[H-15]`).
@@ -123,7 +128,7 @@
 
 ```text
 OpenROS-Rust/
-├── Cargo.toml                    # Cargo workspace (v0.7.5)
+├── Cargo.toml                    # Cargo workspace (v0.7.12)
 ├── crates/
 │   ├── openros-model/            # Typed RouterOS values, menu registry, 7.24.8 schema loader
 │   ├── openros-sys/              # OS backend trait & native Linux 7.3 LTS Netlink/sysfs backend
