@@ -1502,14 +1502,11 @@ pub fn run_unified_daemon(
             });
         }
 
-        // 7. Live Native DHCPv4 Server (UDP 67)
+        // 7. Live Native DHCPv4 Server & Relay (per-interface SO_BINDTODEVICE on UDP 67)
         {
             let dhcp = Arc::clone(&shared.dhcp_state);
             tokio::spawn(async move {
-                let bind: SocketAddr = "0.0.0.0:67".parse().unwrap();
-                if let Err(e) = openros_daemons::dhcp_server::serve_udp(bind, dhcp, None).await {
-                    eprintln!("warning: dhcp-server on {bind} unavailable: {e}");
-                }
+                openros_daemons::dhcp_server::serve_udp_per_interface(dhcp).await;
             });
         }
 
@@ -2188,6 +2185,8 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
     let mut line_buf = String::new();
     let mut session_ctx: Vec<String> = Vec::new();
     let mut vm = ScriptVm::new();
+    let mut session_owns_safe_mode = false;
+    let mut last_actor = String::from("admin");
 
     loop {
         line_buf.clear();
@@ -2336,9 +2335,17 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                     }
                 } else {
                 let mut eng = shared.engine.lock().expect("engine mutex poisoned");
+                last_actor = req.actor.clone();
+                let was_safe = eng.safe_mode_active();
                 let prev_rev = eng.revision();
                 let res =
                     execute_cli_line(&mut vm, &mut eng, &mut session_ctx, &req.line, &req.actor);
+                let now_safe = eng.safe_mode_active();
+                if !was_safe && now_safe {
+                    session_owns_safe_mode = true;
+                } else if was_safe && !now_safe {
+                    session_owns_safe_mode = false;
+                }
                 if eng.revision() != prev_rev {
                     should_sync = true;
                 }
@@ -2398,6 +2405,21 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
             {
                 break;
             }
+        }
+    }
+
+    // [H-08] Automatically roll back Safe Mode if the owning CLI/SSH session disconnects
+    if session_owns_safe_mode {
+        let rolled = {
+            let mut eng = shared.engine.lock().expect("engine mutex poisoned");
+            if eng.safe_mode_active() {
+                eng.execute("safe-mode rollback", &last_actor).is_ok()
+            } else {
+                false
+            }
+        };
+        if rolled {
+            sync_runtime_services(&shared);
         }
     }
 }

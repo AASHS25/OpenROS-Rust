@@ -856,6 +856,19 @@ impl<B: SystemBackend> Engine<B> {
                 let is_qos_related = menu_path.starts_with("queue/");
                 let is_userman_related = menu_path.starts_with("user-manager");
 
+                // [L-06] & [K-04] Reject unimplemented VPN client / MACsec interface creation
+                // loudly instead of accepting silent no-op entries.
+                if v == "add"
+                    && matches!(
+                        menu_path.as_str(),
+                        "interface/l2tp-client" | "interface/pptp-client" | "interface/macsec"
+                    )
+                {
+                    return Err(format!(
+                        "refused: '/{menu_path}' is not yet supported by this backend"
+                    ));
+                }
+
                 // [N-04] Reject short IPsec PSK secrets immediately at add/set instead of
                 // silently substituting a hardcoded fallback key.
                 if matches!(v.as_str(), "add" | "set")
@@ -8010,12 +8023,21 @@ impl<B: SystemBackend> Engine<B> {
         if !vlans.is_empty() {
             out.push_str("/interface vlan\n");
             for v in vlans {
-                out.push_str(&format!(
-                    "add name={} interface={} vlan-id={}\n",
-                    quote_rsc(&v.name),
-                    quote_rsc(&v.interface),
-                    v.vlan_id
-                ));
+                let mut parts = vec![
+                    format!("name={}", quote_rsc(&v.name)),
+                    format!("interface={}", quote_rsc(&v.interface)),
+                    format!("vlan-id={}", v.vlan_id),
+                ];
+                if v.mtu > 0 && v.mtu != 1500 {
+                    parts.push(format!("mtu={}", v.mtu));
+                }
+                if v.disabled {
+                    parts.push("disabled=yes".into());
+                }
+                if !v.comment.is_empty() {
+                    parts.push(format!("comment={}", quote_rsc(&v.comment)));
+                }
+                out.push_str(&format!("add {}\n", parts.join(" ")));
             }
         }
         let lists = self.backend.list_interface_lists();
@@ -8082,11 +8104,17 @@ impl<B: SystemBackend> Engine<B> {
         if !pools.is_empty() {
             out.push_str("/ip pool\n");
             for p in pools {
-                out.push_str(&format!(
-                    "add name={} ranges={}\n",
-                    quote_rsc(&p.name),
-                    quote_rsc(&p.ranges)
-                ));
+                let mut parts = vec![
+                    format!("name={}", quote_rsc(&p.name)),
+                    format!("ranges={}", quote_rsc(&p.ranges)),
+                ];
+                if !p.next_pool.is_empty() {
+                    parts.push(format!("next-pool={}", quote_rsc(&p.next_pool)));
+                }
+                if !p.comment.is_empty() {
+                    parts.push(format!("comment={}", quote_rsc(&p.comment)));
+                }
+                out.push_str(&format!("add {}\n", parts.join(" ")));
             }
         }
         let dhcp_servers = self.backend.list_dhcp_servers();
@@ -8132,11 +8160,17 @@ impl<B: SystemBackend> Engine<B> {
         if !addr_lists.is_empty() {
             out.push_str("/ip firewall address-list\n");
             for e in addr_lists {
-                out.push_str(&format!(
-                    "add list={} address={}\n",
-                    quote_rsc(&e.list),
-                    quote_rsc(&e.address)
-                ));
+                let mut parts = vec![
+                    format!("list={}", quote_rsc(&e.list)),
+                    format!("address={}", quote_rsc(&e.address)),
+                ];
+                if e.disabled {
+                    parts.push("disabled=yes".into());
+                }
+                if !e.comment.is_empty() {
+                    parts.push(format!("comment={}", quote_rsc(&e.comment)));
+                }
+                out.push_str(&format!("add {}\n", parts.join(" ")));
             }
         }
         for table in ["filter", "nat", "mangle", "raw"] {
@@ -8179,6 +8213,132 @@ impl<B: SystemBackend> Engine<B> {
                         parts.push(format!("disabled={dis}"));
                     }
                     out.push_str(&format!("{}\n", parts.join(" ")));
+                }
+            }
+        }
+
+        // [H-04] Export remaining typed & generic tables (ARP, DNS static, DHCP leases, WireGuard,
+        // Queues, Scripts, Scheduler, Users, NTP, SNMP, Clock, Note, IP/IPv6 settings & IPv6 firewall)
+        let arp_rows: Vec<_> = self
+            .backend
+            .list_arp()
+            .into_iter()
+            .filter(|a| !a.dynamic)
+            .collect();
+        if !arp_rows.is_empty() {
+            out.push_str("/ip arp\n");
+            for a in arp_rows {
+                let mut parts = vec![
+                    format!("address={}", a.address),
+                    format!("mac-address={}", a.mac_address),
+                    format!("interface={}", quote_rsc(&a.interface)),
+                ];
+                if a.disabled {
+                    parts.push("disabled=yes".into());
+                }
+                if !a.comment.is_empty() {
+                    parts.push(format!("comment={}", quote_rsc(&a.comment)));
+                }
+                out.push_str(&format!("add {}\n", parts.join(" ")));
+            }
+        }
+        let dns_static = self.backend.list_dns_static();
+        if !dns_static.is_empty() {
+            out.push_str("/ip dns static\n");
+            for d in dns_static {
+                let mut parts = vec![
+                    format!("name={}", quote_rsc(&d.name)),
+                    format!("address={}", d.address),
+                ];
+                if d.disabled {
+                    parts.push("disabled=yes".into());
+                }
+                if !d.comment.is_empty() {
+                    parts.push(format!("comment={}", quote_rsc(&d.comment)));
+                }
+                out.push_str(&format!("add {}\n", parts.join(" ")));
+            }
+        }
+        let leases = self.backend.list_dhcp_leases();
+        if !leases.is_empty() {
+            out.push_str("/ip dhcp-server lease\n");
+            for l in leases {
+                let mut parts = vec![
+                    format!("address={}", l.address),
+                    format!("mac-address={}", l.mac_address),
+                ];
+                if !l.server.is_empty() {
+                    parts.push(format!("server={}", quote_rsc(&l.server)));
+                }
+                if l.disabled {
+                    parts.push("disabled=yes".into());
+                }
+                if !l.comment.is_empty() {
+                    parts.push(format!("comment={}", quote_rsc(&l.comment)));
+                }
+                out.push_str(&format!("add {}\n", parts.join(" ")));
+            }
+        }
+
+        // Export singleton generic tables via `set`
+        for (tbl, header) in [
+            ("ip/settings", "/ip settings"),
+            ("ipv6/settings", "/ipv6 settings"),
+            ("system/ntp/client", "/system ntp client"),
+            ("system/clock", "/system clock"),
+            ("system/note", "/system note"),
+            ("snmp", "/snmp"),
+        ] {
+            if let Some(row) = self.backend.list_generic(tbl).into_iter().next() {
+                let parts: Vec<String> = row
+                    .iter()
+                    .filter(|(k, v)| !k.starts_with('.') && !v.is_empty())
+                    .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
+                    .collect();
+                if !parts.is_empty() {
+                    out.push_str(&format!("{header}\nset {}\n", parts.join(" ")));
+                }
+            }
+        }
+
+        // Export list generic tables via `add`
+        for (tbl, header) in [
+            ("interface/wireguard", "/interface wireguard"),
+            ("interface/wireguard/peers", "/interface wireguard peers"),
+            ("queue/simple", "/queue simple"),
+            ("queue/tree", "/queue tree"),
+            ("ipv6/firewall/address-list", "/ipv6 firewall address-list"),
+            ("ipv6/firewall/filter", "/ipv6 firewall filter"),
+            ("ipv6/firewall/nat", "/ipv6 firewall nat"),
+            ("ipv6/firewall/mangle", "/ipv6 firewall mangle"),
+            ("ipv6/firewall/raw", "/ipv6 firewall raw"),
+            ("snmp/community", "/snmp community"),
+            ("system/script", "/system script"),
+            ("system/scheduler", "/system scheduler"),
+            ("user", "/user"),
+        ] {
+            let rows = self.backend.list_generic(tbl);
+            if !rows.is_empty() {
+                let mut section = String::new();
+                for r in rows {
+                    if tbl == "user" && r.get("name").map(String::as_str) == Some("admin") {
+                        continue;
+                    }
+                    let parts: Vec<String> = r
+                        .iter()
+                        .filter(|(k, v)| {
+                            !k.starts_with('.')
+                                && !v.is_empty()
+                                && !(tbl == "user" && k.as_str() == "password")
+                        })
+                        .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
+                        .collect();
+                    if !parts.is_empty() {
+                        section.push_str(&format!("add {}\n", parts.join(" ")));
+                    }
+                }
+                if !section.is_empty() {
+                    out.push_str(&format!("{header}\n{section}"));
                 }
             }
         }

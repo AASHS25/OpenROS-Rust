@@ -467,14 +467,24 @@ impl DhcpServerState {
             .any(|(start, end)| v >= u32::from(*start) && v <= u32::from(*end))
     }
 
-    fn select_config(&self, req: &DhcpPacket) -> Option<&DhcpServerConfig> {
+    fn select_config(&self, req: &DhcpPacket, iface: Option<&str>) -> Option<&DhcpServerConfig> {
+        let matches_iface = |c: &&DhcpServerConfig| -> bool {
+            match iface {
+                Some(i) => c.interface == i,
+                None => true,
+            }
+        };
         if let Some(sid) = req.server_id
-            && let Some(c) = self.configs.iter().find(|c| c.server_id == sid)
+            && let Some(c) = self
+                .configs
+                .iter()
+                .filter(matches_iface)
+                .find(|c| c.server_id == sid)
         {
             return Some(c);
         }
         if let Some(rip) = req.requested_ip
-            && let Some(c) = self.configs.iter().find(|c| {
+            && let Some(c) = self.configs.iter().filter(matches_iface).find(|c| {
                 c.static_leases.get(&req.chaddr) == Some(&rip) || Self::ip_in_config(c, rip)
             })
         {
@@ -483,11 +493,12 @@ impl DhcpServerState {
         if let Some(c) = self
             .configs
             .iter()
+            .filter(matches_iface)
             .find(|c| c.static_leases.contains_key(&req.chaddr))
         {
             return Some(c);
         }
-        self.configs.first()
+        self.configs.iter().find(matches_iface)
     }
 
     fn allocate_ip(
@@ -539,12 +550,22 @@ impl DhcpServerState {
 
     /// Process a single incoming DHCPv4 packet and return an optional reply packet.
     pub fn handle_packet(&mut self, raw: &[u8], now: Instant) -> Option<Vec<u8>> {
+        self.handle_packet_on_iface(raw, now, None)
+    }
+
+    /// [G-02] Process an incoming DHCPv4 packet scoped to a specific receiving interface.
+    pub fn handle_packet_on_iface(
+        &mut self,
+        raw: &[u8],
+        now: Instant,
+        iface: Option<&str>,
+    ) -> Option<Vec<u8>> {
         self.prune_expired(now);
         if self.configs.is_empty() {
             return None;
         }
         let req = parse_packet(raw)?;
-        let cfg = self.select_config(&req)?.clone();
+        let cfg = self.select_config(&req, iface)?.clone();
 
         match req.msg_type {
             DHCPDISCOVER => {
@@ -733,9 +754,92 @@ pub fn read_relay_counters_tsv(path: &std::path::Path) -> BTreeMap<String, (u64,
     out
 }
 
+/// [G-01] & [G-02] Manage one `SO_BINDTODEVICE` UDP:67 socket per active DHCP server/relay
+/// interface so broadcast replies always egress the originating LAN/VLAN interface and never
+/// leak to WAN, and multi-subnet DHCP servers + relays work simultaneously.
+pub async fn serve_udp_per_interface(state: Arc<Mutex<DhcpServerState>>) {
+    let mut active: BTreeMap<String, tokio::task::JoinHandle<()>> = BTreeMap::new();
+    loop {
+        let desired_ifaces: std::collections::BTreeSet<String> = {
+            let g = state.lock().expect("dhcp server mutex poisoned");
+            let mut set = std::collections::BTreeSet::new();
+            for c in &g.configs {
+                if !c.interface.is_empty() {
+                    set.insert(c.interface.clone());
+                }
+            }
+            for r in &g.relays {
+                if !r.interface.is_empty() {
+                    set.insert(r.interface.clone());
+                }
+            }
+            set
+        };
+
+        // Stop sockets for interfaces that no longer have a DHCP server or relay
+        let to_remove: Vec<String> = active
+            .keys()
+            .filter(|k| !desired_ifaces.contains(*k))
+            .cloned()
+            .collect();
+        for iface in to_remove {
+            if let Some(h) = active.remove(&iface) {
+                h.abort();
+            }
+        }
+
+        // Start a per-interface bound UDP:67 socket for each newly active interface
+        for iface in desired_ifaces {
+            if active.contains_key(&iface) {
+                continue;
+            }
+            let bind_res: std::io::Result<UdpSocket> = (|| {
+                let s = socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )?;
+                s.set_reuse_address(true)?;
+                s.set_broadcast(true)?;
+                s.set_nonblocking(true)?;
+                #[cfg(target_os = "linux")]
+                s.bind_device(Some(iface.as_bytes()))?;
+                let addr: SocketAddr = "0.0.0.0:67".parse().unwrap();
+                s.bind(&socket2::SockAddr::from(addr))?;
+                let std_sock: std::net::UdpSocket = s.into();
+                UdpSocket::from_std(std_sock)
+            })();
+            match bind_res {
+                Ok(sock) => {
+                    let st = Arc::clone(&state);
+                    let if_name = iface.clone();
+                    let handle = tokio::spawn(async move {
+                        let _ = serve_udp_on_iface_socket(sock, st, Some(if_name), None).await;
+                    });
+                    active.insert(iface, handle);
+                }
+                Err(e) => {
+                    eprintln!("warning: dhcp-server bind on {iface}:67 failed: {e}");
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 pub async fn serve_udp_on_socket(
     sock: UdpSocket,
     state: Arc<Mutex<DhcpServerState>>,
+    max_packets: Option<u32>,
+) -> std::io::Result<()> {
+    serve_udp_on_iface_socket(sock, state, None, max_packets).await
+}
+
+async fn serve_udp_on_iface_socket(
+    sock: UdpSocket,
+    state: Arc<Mutex<DhcpServerState>>,
+    iface: Option<String>,
     max_packets: Option<u32>,
 ) -> std::io::Result<()> {
     let mut buf = [0u8; 1500];
@@ -754,7 +858,7 @@ pub async fn serve_udp_on_socket(
             let rep = if is_bootreply {
                 None
             } else {
-                guard.handle_packet(pkt, now)
+                guard.handle_packet_on_iface(pkt, now, iface.as_deref())
             };
             let rel = if rep.is_none() {
                 guard.handle_relay_packet(pkt, peer)

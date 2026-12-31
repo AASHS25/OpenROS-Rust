@@ -207,6 +207,45 @@ fn prefer_password(slot: &mut Option<String>, candidate: String) {
 }
 
 pub fn parse_meta_data(text: &str, out: &mut CloudInitConfig) {
+    // [I-01] Support OpenStack ConfigDrive JSON (`openstack/latest/meta_data.json`)
+    if text.trim_start().starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+    {
+        if let Some(h) = val
+            .get("hostname")
+            .or_else(|| val.get("local-hostname"))
+            .or_else(|| val.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            out.hostname = Some(h.trim().to_string());
+        }
+        if let Some(pk_obj) = val.get("public_keys").and_then(|v| v.as_object()) {
+            for k in pk_obj.values().filter_map(|v| v.as_str()) {
+                push_ssh_key(&mut out.ssh_authorized_keys, k);
+            }
+        } else if let Some(pk_arr) = val.get("public_keys").and_then(|v| v.as_array()) {
+            for k in pk_arr.iter().filter_map(|v| v.as_str()) {
+                push_ssh_key(&mut out.ssh_authorized_keys, k);
+            }
+        }
+        if let Some(keys_arr) = val.get("keys").and_then(|v| v.as_array()) {
+            for item in keys_arr {
+                if let Some(data) = item.get("data").and_then(|v| v.as_str()) {
+                    push_ssh_key(&mut out.ssh_authorized_keys, data);
+                }
+            }
+        }
+        if let Some(pw) = val
+            .get("admin_pass")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            prefer_password(&mut out.password, pw.to_string());
+        }
+        return;
+    }
+
     let mut in_pubkeys = false;
     for raw in text.lines() {
         let line = strip_inline_comment(raw).trim();
@@ -451,6 +490,85 @@ pub fn parse_user_data(text: &str, out: &mut CloudInitConfig) {
 }
 
 pub fn parse_network_config(text: &str, out: &mut CloudInitConfig) {
+    // [I-01] Support OpenStack ConfigDrive JSON (`openstack/latest/network_data.json`)
+    if text.trim_start().starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+    {
+        let mut link_map: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        if let Some(links) = val.get("links").and_then(|v| v.as_array()) {
+            for (idx, l) in links.iter().enumerate() {
+                let id = l
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("link{idx}"));
+                let name = l
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("eth{idx}"));
+                let mac = l
+                    .get("ethernet_mac_address")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                link_map.insert(id, (name, mac));
+            }
+        }
+        if let Some(services) = val.get("services").and_then(|v| v.as_array()) {
+            for svc in services {
+                if svc.get("type").and_then(|v| v.as_str()) == Some("dns")
+                    && let Some(addr) = svc.get("address").and_then(|v| v.as_str())
+                    && addr.parse::<Ipv4Addr>().is_ok()
+                    && !out.dns_servers.iter().any(|d| d == addr)
+                {
+                    out.dns_servers.push(addr.to_string());
+                }
+            }
+        }
+        if let Some(networks) = val.get("networks").and_then(|v| v.as_array()) {
+            for net in networks {
+                let link_id = net.get("link").and_then(|v| v.as_str()).unwrap_or("");
+                let (nic_name, mac) = link_map
+                    .get(link_id)
+                    .cloned()
+                    .unwrap_or_else(|| (if link_id.is_empty() { "eth0".into() } else { link_id.into() }, None));
+                let mut nic = CloudInitNic {
+                    name: nic_name,
+                    mac_address: mac,
+                    ..Default::default()
+                };
+                let ntype = net.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ntype.contains("dhcp") {
+                    nic.dhcp4 = true;
+                } else {
+                    if let Some(ip) = net.get("ip_address").and_then(|v| v.as_str()) {
+                        let mask = net.get("netmask").and_then(|v| v.as_str());
+                        if let Some(cidr) = normalize_cidr(ip, mask) {
+                            nic.addresses.push(cidr);
+                        }
+                    }
+                    if let Some(routes) = net.get("routes").and_then(|v| v.as_array()) {
+                        for rt in routes {
+                            let dest = rt.get("network").and_then(|v| v.as_str()).unwrap_or("");
+                            let mask = rt.get("netmask").and_then(|v| v.as_str()).unwrap_or("");
+                            if (dest == "0.0.0.0" && (mask == "0.0.0.0" || mask.is_empty()))
+                                && let Some(gw) = rt.get("gateway").and_then(|v| v.as_str())
+                                && gw.parse::<Ipv4Addr>().is_ok()
+                            {
+                                nic.gateway4 = Some(gw.to_string());
+                            }
+                        }
+                    }
+                }
+                if nic.dhcp4 || !nic.addresses.is_empty() {
+                    out.nics.push(nic);
+                }
+            }
+        }
+        return;
+    }
+
     let is_v2 = text.lines().any(|l| {
         let t = strip_inline_comment(l).trim();
         t == "version: 2" || t == "ethernets:"
@@ -469,6 +587,7 @@ fn parse_network_config_v1(text: &str, out: &mut CloudInitConfig) {
     let mut in_dns_list = false;
     let mut pending_addr: Option<String> = None;
     let mut pending_mask: Option<String> = None;
+    let mut top_item_indent: Option<usize> = None;
 
     let flush_pending_addr = |nic: &mut CloudInitNic,
                               pending_addr: &mut Option<String>,
@@ -491,26 +610,35 @@ fn parse_network_config_v1(text: &str, out: &mut CloudInitConfig) {
         }
         let ind = indent_of(cleaned);
 
-        // Top-level item under `config:`
-        if trimmed.starts_with("- type:") && ind <= 4 {
-            if let Some(mut nic) = cur_nic.take() {
-                flush_pending_addr(&mut nic, &mut pending_addr, &mut pending_mask);
-                out.nics.push(nic);
-            }
-            cur_is_nameserver = false;
-            in_subnets = false;
-            in_dns_list = false;
+        // [I-11] Distinguish top-level items (`physical`/`vlan`/`bond`/`bridge`/`nameserver`)
+        // from subnet items (`static`/`dhcp`/`dhcp4`) even when subnet indentation is <= 4 spaces.
+        if trimmed.starts_with("- type:") {
             let ty = unquote(trimmed.trim_start_matches("- type:"));
-            match ty.as_str() {
-                "physical" | "vlan" | "bond" | "bridge" => {
-                    cur_nic = Some(CloudInitNic::default());
+            let is_top_type = matches!(
+                ty.as_str(),
+                "physical" | "vlan" | "bond" | "bridge" | "nameserver"
+            );
+            let at_top_indent = top_item_indent.map(|ti| ind <= ti).unwrap_or(true);
+            if is_top_type && (!in_subnets || at_top_indent) {
+                top_item_indent.get_or_insert(ind);
+                if let Some(mut nic) = cur_nic.take() {
+                    flush_pending_addr(&mut nic, &mut pending_addr, &mut pending_mask);
+                    out.nics.push(nic);
                 }
-                "nameserver" => {
-                    cur_is_nameserver = true;
+                cur_is_nameserver = false;
+                in_subnets = false;
+                in_dns_list = false;
+                match ty.as_str() {
+                    "physical" | "vlan" | "bond" | "bridge" => {
+                        cur_nic = Some(CloudInitNic::default());
+                    }
+                    "nameserver" => {
+                        cur_is_nameserver = true;
+                    }
+                    _ => {}
                 }
-                _ => {}
+                continue;
             }
-            continue;
         }
 
         if cur_is_nameserver {
