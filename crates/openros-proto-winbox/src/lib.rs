@@ -1793,9 +1793,16 @@ fn dispatch_message<B: SystemBackend>(
         ([127, 4], _) => vec![windows::handle_romon_discovery(session, msg, cmd, engine)],
         // Graceful empty responses for subscriptions, gets & auxiliary item/list windows
         (_, STD_SUBSCRIBE | STD_UNSUBSCRIBE | STD_ITEM_GET | STD_GET) => {
+            // TEMPORARY diagnostic for finding the System > License window's
+            // session id, which nothing in this match arm names yet -- not
+            // meant to stay. Remove once that id is known.
+            eprintln!("openros-winbox: unhandled item/get session to={to:?} cmd={cmd}");
             vec![base_reply(msg)]
         }
-        (_, STD_LIST) => vec![list_reply(msg, Vec::new())],
+        (_, STD_LIST) => {
+            eprintln!("openros-winbox: unhandled list session to={to:?} cmd={cmd}");
+            vec![list_reply(msg, Vec::new())]
+        }
         _ => vec![error_reply(
             msg,
             ERR_UNSUPPORTED,
