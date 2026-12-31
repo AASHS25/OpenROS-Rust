@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.8.4-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.8.5-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly). It is inspired by and compatible with [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS), and includes adapted schema data and a disk-creation script under the MIT License (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
@@ -21,7 +21,14 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.8.4`)
+## What's New (`v0.6.x`–`v0.8.5`)
+
+- **Full Security Hardening Release: Scheduler Privilege Fix, Console Login Prompt, ROSAPI Secret Redaction & Policy RBAC (`v0.8.5` — PR [#23](https://github.com/dionipe/OpenROS-Rust/pull/23) + Hardening Audit)**:
+  - **Scheduler `owner` Privilege-Escalation Fix (PR [#23](https://github.com/dionipe/OpenROS-Rust/pull/23), by @AASHS25 + REST follow-up)**: Removed `"scheduler"` from the unconditional bypass list in `actor_has_policy()`, stamped/re-stamped `owner = actor` across CLI `add`/`set` **and** REST `PUT`/`POST`/`PATCH /rest/generic/system/scheduler`, and executed scheduled jobs in the daemon strictly under their real `owner`.
+  - **Console Login Required (`openrosd cli --login`)**: Physical (`/dev/tty1`) and serial (`/dev/ttyS0`) consoles now require authenticating with a real `/user` account (no auto-login, hidden password echo, and dedicated `local-console` brute-force lockout).
+  - **ROSAPI Secret Redaction (`8728`/`8729`)**: Filtered `openros_engine::is_secret_param_key()` and `winbox-verifier` from all `!re` replies in `openros-proto-rosapi`.
+  - **`Policy::Policy` Gate for Raw Configs & Containers**: `POST /rest/routing/bird/custom-config`, `POST /rest/tool/proxy-lb/raw-config`, and `POST /rest/container/action` now require `Policy::Policy` (matching `/user` and `/user/group`).
+  - **Security Disclosure Policy**: Added [SECURITY.md](SECURITY.md) pointing reporters to GitHub Private Vulnerability Reporting.
 
 - **Container `root-dir` Sandbox, Generic REST Secret Redaction & Strict Password-Hash Validation (`v0.8.4`, Package-Only — PR [#20](https://github.com/dionipe/OpenROS-Rust/pull/20), [#21](https://github.com/dionipe/OpenROS-Rust/pull/21) & [#22](https://github.com/dionipe/OpenROS-Rust/pull/22), by @AASHS25)**:
   - **Container `root-dir` Recursive-Delete Fix (PR [#22](https://github.com/dionipe/OpenROS-Rust/pull/22))**: `resolve_root_dir()` now confines container bundles strictly inside `CONTAINERS_DIR` using only `Path::file_name()`, preventing `DELETE /rest/generic/container/list/*id` from recursively deleting arbitrary paths such as `/` or `/rw/etc/openros`.
