@@ -5,6 +5,7 @@
 //! - In-memory [`MockBackend`] for fast cross-platform development & CI testing
 //! - Future alternative OS backends (e.g., FreeBSD) without touching the engine.
 
+pub mod ethtool_sfp;
 pub mod linux;
 
 use std::collections::BTreeMap;
@@ -1010,6 +1011,20 @@ pub trait SystemBackend: Send {
     fn set_interface_mtu(&mut self, name: &str, mtu: u32) -> Result<(), String>;
     fn rename_interface(&mut self, old_name: &str, new_name: &str) -> Result<(), String>;
 
+    /// SFP/SFP+/SFP28 module identity + real-time DDM diagnostics for an
+    /// Ethernet interface (`/interface ethernet monitor`'s `sfp-*` fields).
+    /// `Ok(None)` means "no module in the cage" or "kernel/driver cannot
+    /// report module-eeprom" -- not an error, just nothing to show. Default
+    /// implementation (used by [`MockBackend`] and any future backend that
+    /// has not wired this up yet) reports no module present, so adding this
+    /// method is not a breaking change for existing `SystemBackend` impls.
+    fn read_sfp_diagnostics(
+        &self,
+        _ifname: &str,
+    ) -> Result<Option<ethtool_sfp::SfpDiagnostics>, String> {
+        Ok(None)
+    }
+
     fn list_bridges(&self) -> Vec<BridgeRecord>;
     fn add_bridge(
         &mut self,
@@ -1973,6 +1988,11 @@ pub struct MockBackend {
     vlans: Vec<VlanRecord>,
     generic_tables: BTreeMap<String, Vec<BTreeMap<String, String>>>,
     next_id: u64,
+    /// Test-only fixtures for [`SystemBackend::read_sfp_diagnostics`]. Real
+    /// hardware access has no analogue in `MockBackend`, so tests that want
+    /// to exercise "module present" output set one of these directly rather
+    /// than through any command.
+    sfp_fixtures: BTreeMap<String, ethtool_sfp::SfpDiagnostics>,
 }
 
 impl Default for MockBackend {
@@ -2510,7 +2530,16 @@ impl MockBackend {
             vlans: Vec::new(),
             generic_tables,
             next_id: 1,
+            sfp_fixtures: BTreeMap::new(),
         }
+    }
+
+    /// Test-only: make `read_sfp_diagnostics(ifname)` return `d` instead of
+    /// "no module present". There is no live hardware path in
+    /// `MockBackend`, so this is the only way to exercise `/interface
+    /// ethernet monitor`'s `sfp-*` output against a fixture.
+    pub fn set_sfp_diagnostics(&mut self, ifname: &str, d: ethtool_sfp::SfpDiagnostics) {
+        self.sfp_fixtures.insert(ifname.to_string(), d);
     }
 
     fn alloc_id(&mut self) -> String {
@@ -2967,6 +2996,13 @@ impl SystemBackend for MockBackend {
             .ok_or_else(|| format!("no such interface '{name}'"))?;
         iface.mtu = mtu;
         Ok(())
+    }
+
+    fn read_sfp_diagnostics(
+        &self,
+        ifname: &str,
+    ) -> Result<Option<ethtool_sfp::SfpDiagnostics>, String> {
+        Ok(self.sfp_fixtures.get(ifname).cloned())
     }
 
     fn rename_interface(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
