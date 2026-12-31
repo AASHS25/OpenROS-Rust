@@ -67,16 +67,21 @@ impl HttpResponse {
     }
 
     pub fn redirect(location: &str) -> Self {
+        let clean_loc: String = location
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect();
+        let safe_href = html_esc_attr(&clean_loc);
         Self {
             status: 302,
             reason: "Found",
             content_type: "text/html; charset=utf-8",
             body: format!(
-                "<html><body>Redirecting to <a href=\"{location}\">Hotspot Login</a>...</body></html>"
+                "<html><body>Redirecting to <a href=\"{safe_href}\">Hotspot Login</a>...</body></html>"
             )
             .into_bytes(),
             extra_headers: vec![
-                ("Location".into(), location.to_string()),
+                ("Location".into(), clean_loc),
                 ("Cache-Control".into(), "no-store".into()),
             ],
         }
@@ -108,20 +113,48 @@ impl HttpResponse {
 
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: same-origin\r\nConnection: close\r\n",
             self.status,
             self.reason,
             self.content_type,
             self.body.len()
         );
         for (k, v) in &self.extra_headers {
-            head.push_str(&format!("{k}: {v}\r\n"));
+            let ck: String = k
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            let cv: String = v
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            head.push_str(&format!("{ck}: {cv}\r\n"));
         }
         head.push_str("\r\n");
         let mut out = head.into_bytes();
         out.extend_from_slice(&self.body);
         out
     }
+}
+
+fn html_esc_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn percent_encode_query_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Parse a raw HTTP/1.1 request buffer.
@@ -680,8 +713,14 @@ fn handle_captive_portal_http<B: SystemBackend>(
                     | "/canonical.html"
             ) {
                 "/hotspot/login".to_string()
-            } else if let Some(host) = req.headers.get("host") {
-                format!("/hotspot/login?dst=http://{host}{p}")
+            } else if let Some(host) = req.headers.get("host").filter(|h| {
+                !h.is_empty()
+                    && h.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')
+                    })
+            }) {
+                let dst_url = format!("http://{host}{p}");
+                format!("/hotspot/login?dst={}", percent_encode_query_val(&dst_url))
             } else {
                 "/hotspot/login".to_string()
             };
@@ -2422,6 +2461,40 @@ fn sync_routing_if_generic<B: SystemBackend>(engine: &Engine<B>, table: &str) {
     }
 }
 
+fn validate_generic_rest_fields(
+    table: &str,
+    fields: &BTreeMap<String, String>,
+    require_name: bool,
+) -> Result<(), String> {
+    let named_um_table = matches!(
+        table,
+        "user-manager/user"
+            | "user-manager/profile"
+            | "user-manager/limitation"
+            | "user-manager/router"
+            | "user-manager/group"
+    );
+    if named_um_table {
+        if let Some(raw_name) = fields.get("name") {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                return Err(format!("field 'name' is required for '{table}'"));
+            }
+            if trimmed
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '\''))
+            {
+                return Err(format!(
+                    "field 'name' in '{table}' contains invalid HTML/control characters"
+                ));
+            }
+        } else if require_name {
+            return Err(format!("field 'name' is required for '{table}'"));
+        }
+    }
+    Ok(())
+}
+
 fn handle_generic_rest<B: SystemBackend>(
     method: &str,
     rest_table: &str,
@@ -2478,6 +2551,13 @@ fn handle_generic_rest<B: SystemBackend>(
                     &json!({"error": 400, "message": "expected JSON object body"}),
                 );
             };
+            if let Err(msg) = validate_generic_rest_fields(rest_table, &fields, true) {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": 400, "message": msg}),
+                );
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.add_generic_entry(rest_table, fields) {
                 Ok(id) => {
@@ -2498,6 +2578,13 @@ fn handle_generic_rest<B: SystemBackend>(
                     &json!({"error": 400, "message": "expected JSON object body"}),
                 );
             };
+            if let Err(msg) = validate_generic_rest_fields(rest_table, &fields, true) {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": 400, "message": msg}),
+                );
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let mut merged = guard
                 .backend()
@@ -2534,6 +2621,13 @@ fn handle_generic_rest<B: SystemBackend>(
                     &json!({"error": 400, "message": "expected JSON object body"}),
                 );
             };
+            if let Err(msg) = validate_generic_rest_fields(table, &fields, false) {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": 400, "message": msg}),
+                );
+            }
             let id = percent_decode(raw_id);
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.set_generic_entry(table, &id, fields) {
@@ -3894,5 +3988,55 @@ mod tests {
                 .any(|(k, _)| k.eq_ignore_ascii_case("www-authenticate")),
             "WebFig XHR 401 must NOT send WWW-Authenticate (causes duplicate browser Basic Auth popup)"
         );
+    }
+
+    #[test]
+    fn xss_hardening_userman_redirect_and_headers() {
+        let mut eng = Engine::new(MockBackend::new());
+        let _ = eng.backend_mut().set_identity("Rtr<'\"&>".into());
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+
+        // 1. /userman escapes identity and avoids raw innerHTML/onclick interpolation
+        let portal_req = HttpRequest {
+            method: "GET".into(),
+            path: "/userman".into(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let portal_resp = handle_http_request(&portal_req, &engine, &auth);
+        assert_eq!(portal_resp.status, 200);
+        let html = String::from_utf8_lossy(&portal_resp.body);
+        assert!(html.contains("Rtr&lt;&#39;&quot;&amp;&gt;"));
+        assert!(html.contains("function esc(s)"));
+        assert!(html.contains("delUm(this.dataset.table,this.dataset.id)"));
+        assert!(html.contains("/rest/user-manager/reload"));
+        assert!(!html.contains("${r.name||''}"));
+
+        // 2. Security headers & CRLF/HTML-safe redirect response
+        let redir = HttpResponse::redirect("/hotspot/login?a=\"<b>\r\nInjected: 1");
+        let wire_bytes = redir.to_wire_bytes();
+        let wire = String::from_utf8_lossy(&wire_bytes);
+        assert!(wire.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(wire.contains("X-Frame-Options: SAMEORIGIN\r\n"));
+        assert!(!wire.contains("\r\nInjected: 1"));
+        assert!(wire.contains("&quot;&lt;b&gt;"));
+
+        // 3. User Manager PUT rejects empty or markup-laden `name`
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("admin", "pw123"));
+        hdrs.insert("x-openros-request".into(), "1".into());
+        for bad_body in [
+            r#"{"name":"","password":"x"}"#,
+            r#"{"name":"<b>u</b>","password":"x"}"#,
+        ] {
+            let bad_req = HttpRequest {
+                method: "PUT".into(),
+                path: "/rest/generic/user-manager/user".into(),
+                headers: hdrs.clone(),
+                body: bad_body.as_bytes().to_vec(),
+            };
+            assert_eq!(handle_http_request(&bad_req, &engine, &auth).status, 400);
+        }
     }
 }

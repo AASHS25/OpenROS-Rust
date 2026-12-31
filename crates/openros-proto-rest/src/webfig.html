@@ -1477,6 +1477,11 @@ function esc(s){
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function safeHttpUrl(u){
+  const s = String(u ?? '').trim();
+  return /^https?:\/\//i.test(s) ? s : '#';
+}
+
 function fmtBps(bps){
   if(!bps || bps < 0) return '0 bps';
   if(bps >= 1e9) return (bps/1e9).toFixed(2)+' Gbps';
@@ -2079,9 +2084,9 @@ function openFormModal(existing){
   fieldsHtml += '</div>';
   document.getElementById('modal-body').innerHTML = fieldsHtml;
   document.getElementById('modal-ftr').innerHTML = `
-    ${isEdit && !tab.noAdd ? `<button class="btn danger" style="margin-right:auto" onclick="deleteFromModal('${esc(id)}')">Remove</button>` : ''}
+    ${isEdit && !tab.noAdd ? `<button class="btn danger" style="margin-right:auto" data-id="${esc(id)}" onclick="deleteFromModal(this.dataset.id)">Remove</button>` : ''}
     <button class="btn" onclick="closeModal()">Cancel</button>
-    <button class="btn primary" onclick="saveFormModal(${isEdit?`'${esc(id)}'`:'null'})">OK</button>`;
+    <button class="btn primary" data-id="${isEdit?esc(id):''}" onclick="saveFormModal(this.dataset.id||null)">OK</button>`;
   document.getElementById('modal-bg').classList.add('open');
 }
 
@@ -2395,9 +2400,9 @@ async function renderBirdSessions(){
                 <td style="font-size:11px"><code>${esc(s.input_filter||'-')}</code> / <code>${esc(s.output_filter||'-')}</code></td>
                 <td>${esc(s.since||'')}</td>
                 <td style="white-space:nowrap">
-                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="runBirdAction('reload','${esc(s.protocol)}')">Reload</button>
-                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="runBirdAction('restart','${esc(s.protocol)}')">Restart</button>
-                  <button class="btn" style="padding:2px 7px;font-size:11px" onclick="window._birdRouteProto='${esc(s.protocol)}';switchSubTab('bird_routes')">Routes</button>
+                  <button class="btn" style="padding:2px 7px;font-size:11px" data-proto="${esc(s.protocol)}" onclick="runBirdAction('reload',this.dataset.proto)">Reload</button>
+                  <button class="btn" style="padding:2px 7px;font-size:11px" data-proto="${esc(s.protocol)}" onclick="runBirdAction('restart',this.dataset.proto)">Restart</button>
+                  <button class="btn" style="padding:2px 7px;font-size:11px" data-proto="${esc(s.protocol)}" onclick="window._birdRouteProto=this.dataset.proto;switchSubTab('bird_routes')">Routes</button>
                 </td>
               </tr>`;
             }).join('') || '<tr><td colspan="11" style="padding:20px;text-align:center;color:var(--text-muted)">No active BIRD 3 BGP sessions. Add a peer in the <b>Connections</b> tab.</td></tr>'}
@@ -2608,7 +2613,7 @@ async function renderAccelPppPanel(){
           <tbody>
             ${sess.map(s=>`<tr>
               <td><code>${esc(s.interface)}</code></td><td><b>${esc(s.name)}</b></td><td><code>${esc(s.caller_id)}</code></td><td><code>${esc(s.address)}</code></td><td>${esc(s.encoding)}</td>
-              <td><button class="btn" style="padding:2px 8px;font-size:11px" onclick="runAccelAction('terminate','${esc(s.interface)}')">Kick</button></td>
+              <td><button class="btn" style="padding:2px 8px;font-size:11px" data-iface="${esc(s.interface)}" onclick="runAccelAction('terminate',this.dataset.iface)">Kick</button></td>
             </tr>`).join('') || '<tr><td colspan="6" style="padding:18px;text-align:center;color:var(--text-muted)">No active PPPoE subscriber sessions.</td></tr>'}
           </tbody>
         </table>
@@ -2725,7 +2730,7 @@ async function renderSecurityCveKev(){
             ${filtered.map(f=>`<tr>
               <td>${f.is_kev ? `<span class="badge" style="background:#ef4444;color:#fff">KEV</span>` : `<span style="color:var(--text-muted)">no</span>`}</td>
               <td><b>${esc(f.severity||'MEDIUM')}</b></td>
-              <td><a href="${esc(f.url||'#')}" target="_blank" rel="noopener" style="color:var(--accent)"><code>${esc(f.cve||f.id)}</code></a></td>
+              <td><a href="${esc(safeHttpUrl(f.url))}" target="_blank" rel="noopener" style="color:var(--accent)"><code>${esc(f.cve||f.id)}</code></a></td>
               <td><b>${esc(f.component)}</b> <span style="color:var(--text-muted);font-size:11px">(${esc(f.layer)})</span></td>
               <td><code>${esc(f.version)}</code></td>
               <td><code>${esc(f.fixed_version||'-')}</code></td>
