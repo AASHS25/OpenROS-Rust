@@ -491,7 +491,7 @@ const VIEWS = {
     title:'Interfaces', icon:'iface',
     tabs:[
       { id:'all', label:'Interface', kind:'live_ifaces', filterType:null },
-      { id:'list', label:'Interface List', endpoint:'/rest/interface/list', cols:[
+      { id:'list', label:'Interface List', endpoint:'/rest/interface/list', noEdit:true, cols:[
         {k:'name',l:'Name'},{k:'include',l:'Include'},{k:'exclude',l:'Exclude'},{k:'comment',l:'Comment'}
       ], fields:[
         {k:'name',l:'Name',req:true},{k:'include',l:'Include'},{k:'exclude',l:'Exclude'},{k:'comment',l:'Comment'}
@@ -1669,7 +1669,7 @@ function renderActionBar(){
   bar.style.display = 'flex';
   const hasSel = selectedIds.size > 0;
   const canAdd = !tab.readonly && !tab.noAdd && tab.fields && tab.kind !== 'live_ifaces';
-  const canEdit = !tab.readonly && (tab.endpoint || tab.kind === 'live_ifaces');
+  const canEdit = !tab.readonly && !tab.noEdit && (tab.endpoint || tab.kind === 'live_ifaces');
   const canRemove = !tab.readonly && !tab.noAdd && tab.kind !== 'live_ifaces';
   bar.innerHTML = `
     ${canAdd ? `<button class="act-btn primary" onclick="openFormModal(null)">
@@ -1975,7 +1975,7 @@ function onRowClick(ev, id){
     openIfaceModal(row);
     return;
   }
-  if(!tab.readonly && tab.fields){
+  if(!tab.readonly && !tab.noEdit && tab.fields){
     openFormModal(row);
   }
 }

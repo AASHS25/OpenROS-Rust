@@ -380,6 +380,15 @@ modules {
     detail {
         filename = ${radacctdir}/%{%{Packet-Src-IP-Address}:-%{Packet-Src-IPv6-Address}}/detail-%Y%m%d
     }
+    # [F-35] Enable radutmp so radwho / User Manager live Sessions populate on Accounting-Start
+    radutmp {
+        filename = /run/freeradius/radutmp
+        username = %{User-Name}
+        case_sensitive = yes
+        check_with_nas = yes
+        permissions = 0600
+        caller_id = "yes"
+    }
 }
 
 server default {
@@ -412,6 +421,7 @@ server default {
     }
     accounting {
         detail
+        radutmp
     }
 }
 EOF

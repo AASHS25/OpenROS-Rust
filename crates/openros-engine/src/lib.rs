@@ -917,6 +917,52 @@ impl<B: SystemBackend> Engine<B> {
 
                 // [L-06] & [K-04] Reject unimplemented VPN client / MACsec interface creation
                 // loudly instead of accepting silent no-op entries.
+                // [G-22] Refuse per-interface Traffic Flow filters (conntrack lacks per-flow ifindex)
+                if matches!(v.as_str(), "add" | "set") && menu_path == "ip/traffic-flow" {
+                    let (_, kv_tf) = parse_args(&args);
+                    if let Some(ifaces) = kv_tf.get("interfaces") {
+                        let norm = ifaces.trim().to_ascii_lowercase();
+                        if !norm.is_empty() && norm != "all" {
+                            return Err(
+                                "refused: per-interface Traffic Flow filtering is not supported (nf_conntrack lacks ifindex); use interfaces=all".into(),
+                            );
+                        }
+                    }
+                }
+
+                // [I-06] Refuse veth container netns IP/gateway settings (containers use host network)
+                if matches!(v.as_str(), "add" | "set") && menu_path == "interface/veth" {
+                    let (_, kv_veth) = parse_args(&args);
+                    if kv_veth.get("address").is_some_and(|s| !s.trim().is_empty())
+                        || kv_veth.get("gateway").is_some_and(|s| !s.trim().is_empty())
+                    {
+                        return Err(
+                            "refused: per-container veth network namespace (address/gateway) is not yet implemented; containers share host networking".into(),
+                        );
+                    }
+                }
+
+                // [N-07] Refuse unsupported IKEv1 exchange-mode and custom IKE port on IPsec peers
+                if matches!(v.as_str(), "add" | "set") && menu_path == "ip/ipsec/peer" {
+                    let (_, kv_peer) = parse_args(&args);
+                    if let Some(em) = kv_peer.get("exchange-mode") {
+                        let norm = em.trim().to_ascii_lowercase();
+                        if !norm.is_empty() && norm != "ike2" {
+                            return Err(format!(
+                                "refused: IPsec exchange-mode '{em}' is not supported; only IKEv2 (exchange-mode=ike2) is supported"
+                            ));
+                        }
+                    }
+                    if let Some(port) = kv_peer.get("port")
+                        && !port.trim().is_empty()
+                        && port.trim() != "500"
+                    {
+                        return Err(format!(
+                            "refused: custom IPsec peer port '{port}' is not supported; strongSwan uses UDP 500/4500"
+                        ));
+                    }
+                }
+
                 // [S-03] Require a BGP instance or explicit local.as before adding a BGP connection
                 if v == "add" && menu_path == "routing/bgp/connection" {
                     let (_, kv_bgp) = parse_args(&args);
@@ -1082,6 +1128,12 @@ impl<B: SystemBackend> Engine<B> {
                                 {
                                     continue;
                                 }
+                                // [H-14] Reject unknown keys on core ip/address and ip/route menus (prevents silent typos)
+                                if matches!(menu_path.as_str(), "ip/address" | "ip/route") {
+                                    return Err(format!(
+                                        "unknown property '{k}' on '/{menu_path}'"
+                                    ));
+                                }
                                 if schema.is_refused(&menu_path, k) {
                                     return Err(format!(
                                         "refused: property '{k}' on '/{menu_path}' is recognized in RouterOS 7.24.8 but not supported by this backend"
@@ -1121,6 +1173,51 @@ impl<B: SystemBackend> Engine<B> {
                         self.dispatch(menu, &v, &expanded_args, actor)?
                     }
                     ResolvedMenu::Schema(ref path) => self.dispatch_schema_menu(path, &v, &args)?,
+                };
+
+                // [H-16] Apply `print where <k=v | k!=v | k~pat>` filter uniformly on CLI print output
+                let out = if v == "print"
+                    && let Some(w_idx) = args.iter().position(|t| t == "where")
+                {
+                    let conds: Vec<&String> =
+                        args[w_idx + 1..].iter().filter(|t| !t.is_empty()).collect();
+                    let filtered_rows: Vec<BTreeMap<String, String>> = out
+                        .rows
+                        .into_iter()
+                        .filter(|r| {
+                            conds.iter().all(|expr| {
+                                if let Some((k, val)) = expr.split_once("!=") {
+                                    r.get(k).map(String::as_str).unwrap_or("")
+                                        != val.trim_matches('"')
+                                } else if let Some((k, val)) = expr.split_once('~') {
+                                    r.get(k)
+                                        .map(String::as_str)
+                                        .unwrap_or("")
+                                        .contains(val.trim_matches('"'))
+                                } else if let Some((k, val)) = expr.split_once('=') {
+                                    r.get(k).map(String::as_str).unwrap_or("")
+                                        == val.trim_matches('"')
+                                } else {
+                                    true
+                                }
+                            })
+                        })
+                        .collect();
+                    let mut text = String::new();
+                    for (i, r) in filtered_rows.iter().enumerate() {
+                        let pairs: Vec<String> = r
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != ".id")
+                            .map(|(k, val)| format!("{k}={val}"))
+                            .collect();
+                        text.push_str(&format!(" {i}  {}\n", pairs.join(" ")));
+                    }
+                    CommandOutput {
+                        text,
+                        rows: filtered_rows,
+                    }
+                } else {
+                    out
                 };
 
                 if is_mutation {
@@ -1363,6 +1460,12 @@ impl<B: SystemBackend> Engine<B> {
         args: &[String],
     ) -> Result<CommandOutput, String> {
         let (positional, kv) = parse_args(args);
+        // [I-07] Unify CLI `/container` with WinBox/WebFig `container/list` table
+        let path = if path == "container" {
+            "container/list"
+        } else {
+            path
+        };
         // [E-17] Serve live BGP sessions (BIRD 3) and OSPF neighbors (FRR) on CLI/REST schema menus
         if path == "routing/bgp/session" && verb == "print" {
             let live = self.backend.backend_name() != "mock";
@@ -3001,7 +3104,17 @@ impl<B: SystemBackend> Engine<B> {
                     "curl"
                 };
                 let mut cmd = std::process::Command::new(curl);
-                cmd.args(["-fsSL", "-o", &dst.to_string_lossy(), url]);
+                // [J-10] Bound remote fetch time so stalled servers never lock the router indefinitely
+                cmd.args([
+                    "-fsSL",
+                    "--connect-timeout",
+                    "5",
+                    "--max-time",
+                    "30",
+                    "-o",
+                    &dst.to_string_lossy(),
+                    url,
+                ]);
                 if kv.get("check-certificate").map(String::as_str) == Some("no") {
                     cmd.arg("-k");
                 }

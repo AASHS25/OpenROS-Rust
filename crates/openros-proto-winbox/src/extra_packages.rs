@@ -784,11 +784,37 @@ fn build_container_spec_from_engine<B: SystemBackend>(
         .into_iter()
         .next()
         .unwrap_or_default();
+    // [I-12] Scope envlist and mounts strictly per container when specified on the container row
+    let wanted_envlist: std::collections::BTreeSet<String> = row
+        .get("envlist")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let wanted_mounts: std::collections::BTreeSet<String> = row
+        .get("mounts")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let envs = guard
         .backend()
         .list_generic(CONTAINER_ENVS_TABLE)
         .into_iter()
         .filter(|e| !parse_bool_yes(e, "disabled", false))
+        .filter(|e| {
+            if wanted_envlist.is_empty() {
+                return false;
+            }
+            e.get("list")
+                .is_some_and(|l| wanted_envlist.contains(l.trim()))
+        })
         .filter_map(|e| {
             let k = e.get("key")?.clone();
             let v = e.get("value").cloned().unwrap_or_default();
@@ -800,6 +826,13 @@ fn build_container_spec_from_engine<B: SystemBackend>(
         .list_generic(CONTAINER_MOUNTS_TABLE)
         .into_iter()
         .filter(|m| !parse_bool_yes(m, "disabled", false))
+        .filter(|m| {
+            if wanted_mounts.is_empty() {
+                return false;
+            }
+            m.get("name")
+                .is_some_and(|n| wanted_mounts.contains(n.trim()))
+        })
         .filter_map(|m| {
             let src = m.get("src")?.clone();
             let dst = m.get("dst")?.clone();

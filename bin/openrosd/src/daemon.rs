@@ -1347,7 +1347,7 @@ fn reconcile_tcp_listeners(
 
 /// Run the unified OpenROS-Rust daemon hosting IPC, WinBox, WebFig/REST, ROSAPI, MNDP, DNS, DHCP.
 pub fn run_unified_daemon(
-    engine: Engine<Box<dyn SystemBackend>>,
+    mut engine: Engine<Box<dyn SystemBackend>>,
     socket_path: &Path,
 ) -> Result<(), String> {
     // Apply firewall rules, IP/IPv6 sysctl settings, QoS, IPsec, and VPN/PPP services on daemon startup
@@ -1377,6 +1377,21 @@ pub fn run_unified_daemon(
         }
         let _ = openros_engine::apply_policy_routing_from_tables(&boot_snap.generic_tables);
         openros_engine::sync_radvd_from_snapshot(&boot_snap);
+    }
+
+    // [M-04] Clear stale Hotspot active sessions on daemon boot so reboots require fresh login
+    {
+        let stale_ids: Vec<String> = engine
+            .backend()
+            .list_generic(openros_engine::hotspot::HS_ACTIVE)
+            .into_iter()
+            .filter_map(|r| r.get(".id").cloned())
+            .collect();
+        for sid in stale_ids {
+            let _ = engine
+                .backend_mut()
+                .remove_generic(openros_engine::hotspot::HS_ACTIVE, &sid);
+        }
     }
 
     let shared = Arc::new(SharedRuntime {

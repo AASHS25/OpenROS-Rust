@@ -242,7 +242,9 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
 
     conf.push_str("\n[common]\n");
     if one_session {
-        conf.push_str("single-session=replace\n");
+        // [T-07] accel-ppp `single-session=replace` keys by username, NOT Calling-Station-Id (MAC);
+        // avoid disconnecting distinct hosts sharing a username until per-MAC enforcement exists.
+        conf.push_str("# one-session-per-host=yes requested (per-MAC limit not yet supported by accel-ppp; skipping per-username single-session=replace)\n");
     }
 
     conf.push_str("\n[ppp]\n");
