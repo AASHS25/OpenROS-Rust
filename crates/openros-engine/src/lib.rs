@@ -9685,16 +9685,22 @@ impl<B: SystemBackend> Engine<B> {
         out
     }
 
+    /// Resolve a user-supplied file name to a path strictly inside
+    /// [`Self::files_dir`]. Only the final path component of `raw_name` is
+    /// used, so an absolute path (`/etc/passwd`) or a `../` traversal can
+    /// never escape the Files sandbox, matching real RouterOS (file names
+    /// are a flat namespace with no directories).
     fn resolve_file_path(&self, raw_name: &str) -> PathBuf {
-        let candidate = PathBuf::from(raw_name);
-        if candidate.is_absolute() && candidate.exists() {
-            return candidate;
-        }
-        let in_dir = self.files_dir.join(raw_name);
+        let base_name = PathBuf::from(raw_name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "fetched.dat".to_string());
+        let in_dir = self.files_dir.join(&base_name);
         if in_dir.exists() {
             return in_dir;
         }
-        let with_ext = self.files_dir.join(format!("{raw_name}.backup"));
+        let with_ext = self.files_dir.join(format!("{base_name}.backup"));
         if with_ext.exists() {
             return with_ext;
         }
@@ -14219,5 +14225,51 @@ mod tests {
             &legacy_after["password"]
         ));
         assert!(legacy_after.contains_key("winbox-verifier"));
+    }
+
+    #[test]
+    fn resolve_file_path_confines_absolute_and_traversal_names_to_files_dir() {
+        let tmp_files =
+            std::env::temp_dir().join(format!("openros-path-sandbox-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_files);
+        let mut engine = Engine::new(MockBackend::new());
+        engine.set_files_dir(tmp_files.clone());
+
+        // An absolute dst-path must resolve inside files_dir, not overwrite
+        // the absolute path itself -- `/tool fetch` is reachable with only
+        // `Policy::Write`, so this must never let that actor write outside
+        // the Files sandbox (e.g. onto `/rw/etc/openros/config.json` or an
+        // ssh `authorized_keys` file).
+        let out = engine
+            .execute(
+                "/tool fetch url=http://example.invalid/x dst-path=/rw/etc/openros/allow-shell-escape",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            out.text.contains(&tmp_files.display().to_string()),
+            "expected the simulated destination to be inside files_dir, got: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("/rw/etc/openros/allow-shell-escape ->"),
+            "dst-path must not resolve to the raw absolute path: {}",
+            out.text
+        );
+
+        // A relative `../` traversal must be confined the same way.
+        let out2 = engine
+            .execute(
+                "/tool fetch url=http://example.invalid/x dst-path=../../../etc/passwd",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            out2.text.contains(&tmp_files.display().to_string()) && out2.text.contains("passwd"),
+            "expected traversal to resolve inside files_dir, got: {}",
+            out2.text
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_files);
     }
 }
