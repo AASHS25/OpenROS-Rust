@@ -4047,7 +4047,21 @@ impl<B: SystemBackend> Engine<B> {
                 fresh.interfaces = self.backend.list_interfaces();
                 self.backend.restore(fresh)?;
                 if self.backend.backend_name() != "mock" {
-                    let _ = openros_firewall::apply_nftables(&self.backend.snapshot());
+                    match openros_firewall::apply_nftables_resilient(&self.backend.snapshot()) {
+                        Ok((_, warnings)) => {
+                            for w in warnings {
+                                eprintln!("warning: firewall: {w}");
+                                self.record_log("firewall,warning", w);
+                            }
+                        }
+                        Err(fw_err) => {
+                            eprintln!("error: firewall apply failed after reset: {fw_err}");
+                            self.record_log(
+                                "firewall,error",
+                                format!("failed to apply firewall ruleset after reset: {fw_err}"),
+                            );
+                        }
+                    }
                 }
                 self.bump_revision();
                 self.persist_if_enabled()?;
@@ -4118,8 +4132,27 @@ impl<B: SystemBackend> Engine<B> {
                 // [H-11] Clear undo/redo history after full backup load so /undo cannot wipe restored state
                 self.history.clear();
                 if self.backend.backend_name() != "mock" {
-                    let _ = openros_firewall::apply_nftables(&self.backend.snapshot());
+                    match openros_firewall::apply_nftables_resilient(&self.backend.snapshot()) {
+                        Ok((_, warnings)) => {
+                            for w in warnings {
+                                eprintln!("warning: firewall: {w}");
+                                self.record_log("firewall,warning", w);
+                            }
+                        }
+                        Err(fw_err) => {
+                            eprintln!("error: firewall apply failed after backup load: {fw_err}");
+                            self.record_log(
+                                "firewall,error",
+                                format!(
+                                    "failed to apply firewall ruleset after backup load: {fw_err}"
+                                ),
+                            );
+                        }
+                    }
                 }
+                self.bump_revision();
+                self.persist_if_enabled()?;
+                self.record_log("system,info", format!("loaded backup '{raw_name}'"));
                 self.bump_revision();
                 self.persist_if_enabled()?;
                 self.record_log("system,info", format!("loaded backup '{raw_name}'"));

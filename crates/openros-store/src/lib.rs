@@ -99,7 +99,24 @@ impl ConfigStore {
                 parsed.schema_version, CURRENT_SCHEMA_VERSION
             ));
         }
-        Ok(Some(parsed.state))
+        let mut state = parsed.state;
+        // Migrate legacy firewall rules that persisted transient `place-before` parameters.
+        for rule in &mut state.firewall_rules {
+            rule.params.remove("place-before");
+        }
+        for v6_tbl in [
+            "ipv6/firewall/raw",
+            "ipv6/firewall/mangle",
+            "ipv6/firewall/filter",
+            "ipv6/firewall/nat",
+        ] {
+            if let Some(rows) = state.generic_tables.get_mut(v6_tbl) {
+                for row in rows {
+                    row.remove("place-before");
+                }
+            }
+        }
+        Ok(Some(state))
     }
 
     /// Atomically persist `snapshot` to disk under an exclusive lock.
@@ -270,6 +287,49 @@ mod tests {
         store.save(&snap).unwrap();
         let loaded = store.load().unwrap().expect("config should exist");
         assert_eq!(loaded, snap);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_strips_legacy_place_before_from_firewall_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "openros-store-migrate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("config.json");
+        let store = ConfigStore::new(&path);
+
+        let mut backend = MockBackend::new();
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("chain".into(), "input".into());
+        params.insert("place-before".into(), "2".into());
+        params.insert("protocol".into(), "icmp".into());
+        backend
+            .add_firewall_rule(
+                "filter",
+                "input".into(),
+                "accept".into(),
+                params,
+                String::new(),
+            )
+            .unwrap();
+        let mut snap = backend.snapshot();
+        let mut v6_row = std::collections::BTreeMap::new();
+        v6_row.insert("chain".into(), "input".into());
+        v6_row.insert("action".into(), "accept".into());
+        v6_row.insert("place-before".into(), "0".into());
+        snap.generic_tables
+            .insert("ipv6/firewall/filter".into(), vec![v6_row]);
+
+        store.save(&snap).unwrap();
+        let loaded = store.load().unwrap().expect("config should exist");
+        assert!(!loaded.firewall_rules[0].params.contains_key("place-before"));
+        assert!(loaded.firewall_rules[0].params.contains_key("protocol"));
+        assert!(!loaded.generic_tables["ipv6/firewall/filter"][0].contains_key("place-before"));
 
         let _ = fs::remove_dir_all(&dir);
     }

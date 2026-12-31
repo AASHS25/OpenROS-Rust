@@ -638,14 +638,49 @@ fn has_flowtable_devices(state: &StateSnapshot) -> bool {
 }
 
 /// Render a complete atomic `nftables` script managing only `inet openros` and `ip openros_nat`.
+/// Fails strictly on the first invalid rule or address-list entry.
 pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
+    render_nftables_inner(state, false).map(|(script, _)| script)
+}
+
+/// Render an atomic `nftables` script resiliently: invalid individual rules or address-list
+/// entries are skipped and returned as warnings so the rest of the firewall stays enforced.
+pub fn render_nftables_resilient(state: &StateSnapshot) -> Result<(String, Vec<String>), String> {
+    render_nftables_inner(state, true)
+}
+
+fn render_nftables_inner(
+    state: &StateSnapshot,
+    skip_invalid: bool,
+) -> Result<(String, Vec<String>), String> {
+    let mut warnings: Vec<String> = Vec::new();
     let mut sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in &state.address_lists {
         if entry.disabled {
             continue;
         }
-        let set_id = address_list_set_name(&entry.list)?;
-        let elem = validate_ipv4_or_cidr_or_range(&entry.address)?;
+        let set_id = match address_list_set_name(&entry.list) {
+            Ok(id) => id,
+            Err(e) if skip_invalid => {
+                warnings.push(format!(
+                    "skipped invalid address-list entry '{}' ({}): {e}",
+                    entry.list, entry.address
+                ));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let elem = match validate_ipv4_or_cidr_or_range(&entry.address) {
+            Ok(el) => el,
+            Err(e) if skip_invalid => {
+                warnings.push(format!(
+                    "skipped invalid address-list entry '{}' ({}): {e}",
+                    entry.list, entry.address
+                ));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         sets.entry(set_id).or_default().push(elem);
     }
     let defined_sets: BTreeSet<String> = sets.keys().cloned().collect();
@@ -719,15 +754,28 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         }
     }
     for (tbl, ch) in &inet_custom {
-        let cid = custom_chain_id(tbl, ch)?;
+        let cid = match custom_chain_id(tbl, ch) {
+            Ok(c) => c,
+            Err(e) if skip_invalid => {
+                warnings.push(format!("skipped invalid {tbl} custom chain '{ch}': {e}"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         out.push_str(&format!("  chain {cid} {{\n"));
         for rule in state
             .firewall_rules
             .iter()
             .filter(|r| !r.disabled && r.table == *tbl && r.chain == *ch)
         {
-            let expr = compile_rule_expr(rule, state, &defined_sets)?;
-            out.push_str(&format!("    {expr}\n"));
+            match compile_rule_expr(rule, state, &defined_sets) {
+                Ok(expr) => out.push_str(&format!("    {expr}\n")),
+                Err(e) if skip_invalid => warnings.push(format!(
+                    "skipped invalid {} {} rule '{}': {e}",
+                    rule.table, rule.chain, rule.id
+                )),
+                Err(e) => return Err(e),
+            }
         }
         out.push_str("  }\n");
     }
@@ -742,8 +790,14 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             .iter()
             .filter(|r| !r.disabled && r.table == table && r.chain == ros_chain)
         {
-            let expr = compile_rule_expr(rule, state, &defined_sets)?;
-            out.push_str(&format!("    {expr}\n"));
+            match compile_rule_expr(rule, state, &defined_sets) {
+                Ok(expr) => out.push_str(&format!("    {expr}\n")),
+                Err(e) if skip_invalid => warnings.push(format!(
+                    "skipped invalid {} {} rule '{}': {e}",
+                    rule.table, rule.chain, rule.id
+                )),
+                Err(e) => return Err(e),
+            }
         }
         // [D-05] Mark Simple Queue upload traffic in mangle_prerouting (before srcnat/masquerade)
         // so tc `fw` filters on WAN egress can still rate-limit uploads when masquerade is active.
@@ -820,15 +874,28 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         }
     }
     for ch in &nat_custom {
-        let cid = custom_chain_id("nat", ch)?;
+        let cid = match custom_chain_id("nat", ch) {
+            Ok(c) => c,
+            Err(e) if skip_invalid => {
+                warnings.push(format!("skipped invalid nat custom chain '{ch}': {e}"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         out.push_str(&format!("  chain {cid} {{\n"));
         for rule in state
             .firewall_rules
             .iter()
             .filter(|r| !r.disabled && r.table == "nat" && r.chain == *ch)
         {
-            let expr = compile_rule_expr(rule, state, &defined_sets)?;
-            out.push_str(&format!("    {expr}\n"));
+            match compile_rule_expr(rule, state, &defined_sets) {
+                Ok(expr) => out.push_str(&format!("    {expr}\n")),
+                Err(e) if skip_invalid => warnings.push(format!(
+                    "skipped invalid nat {} rule '{}': {e}",
+                    rule.chain, rule.id
+                )),
+                Err(e) => return Err(e),
+            }
         }
         out.push_str("  }\n");
     }
@@ -842,8 +909,14 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
             .iter()
             .filter(|r| !r.disabled && r.table == "nat" && r.chain == ros_chain)
         {
-            let expr = compile_rule_expr(rule, state, &defined_sets)?;
-            out.push_str(&format!("    {expr}\n"));
+            match compile_rule_expr(rule, state, &defined_sets) {
+                Ok(expr) => out.push_str(&format!("    {expr}\n")),
+                Err(e) if skip_invalid => warnings.push(format!(
+                    "skipped invalid nat {} rule '{}': {e}",
+                    rule.chain, rule.id
+                )),
+                Err(e) => return Err(e),
+            }
         }
         out.push_str("  }\n");
     }
@@ -968,123 +1041,136 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
                     if r.get("chain").map(String::as_str) != Some(ros_ch) {
                         continue;
                     }
-                    // [D-13] Reject unknown/unsupported IPv6 matcher keys so rules never silently widen
-                    for (k, v) in r {
-                        if !v.is_empty() && !V6_ALLOWED_KEYS.contains(&k.as_str()) {
-                            return Err(format!(
-                                "unsupported IPv6 firewall matcher/property '{k}'"
+                    let compiled: Result<String, String> = (|| {
+                        // [D-13] Reject unknown/unsupported IPv6 matcher keys so rules never silently widen
+                        for (k, v) in r {
+                            if !v.is_empty() && !V6_ALLOWED_KEYS.contains(&k.as_str()) {
+                                return Err(format!(
+                                    "unsupported IPv6 firewall matcher/property '{k}'"
+                                ));
+                            }
+                        }
+                        let mut terms: Vec<String> = Vec::new();
+                        if let Some(cs) = r.get("connection-state").filter(|s| !s.is_empty()) {
+                            terms.push(format_ct_state(cs)?);
+                        }
+                        if let Some(in_if) = r.get("in-interface").filter(|s| !s.is_empty()) {
+                            let (neg, n) = split_negation(in_if);
+                            validate_iface_name(n)?;
+                            terms.push(format!("iifname {}\"{n}\"", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(out_if) = r.get("out-interface").filter(|s| !s.is_empty()) {
+                            let (neg, n) = split_negation(out_if);
+                            validate_iface_name(n)?;
+                            terms.push(format!("oifname {}\"{n}\"", if neg { "!= " } else { "" }));
+                        }
+                        let mut pp: Option<&'static str> = None;
+                        if let Some(p) = r.get("protocol").filter(|s| !s.is_empty()) {
+                            let (neg, val) = split_negation(p);
+                            let low = val.to_ascii_lowercase();
+                            let np = match low.as_str() {
+                                "icmpv6" | "icmp" | "58" => "icmpv6".to_string(),
+                                "tcp" | "6" => {
+                                    if !neg {
+                                        pp = Some("tcp");
+                                    }
+                                    "tcp".to_string()
+                                }
+                                "udp" | "17" => {
+                                    if !neg {
+                                        pp = Some("udp");
+                                    }
+                                    "udp".to_string()
+                                }
+                                other => other.to_string(),
+                            };
+                            terms
+                                .push(format!("meta l4proto {}{np}", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(src) = r.get("src-address").filter(|s| !s.is_empty()) {
+                            let (neg, v) = split_negation(src);
+                            terms.push(format!("ip6 saddr {}{v}", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(dst) = r.get("dst-address").filter(|s| !s.is_empty()) {
+                            let (neg, v) = split_negation(dst);
+                            terms.push(format!("ip6 daddr {}{v}", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(sal) = r.get("src-address-list").filter(|s| !s.is_empty()) {
+                            let (neg, name) = split_negation(sal);
+                            let sid = format!("v6_{}", address_list_set_name(name)?);
+                            terms.push(format!("ip6 saddr {}@{sid}", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(dal) = r.get("dst-address-list").filter(|s| !s.is_empty()) {
+                            let (neg, name) = split_negation(dal);
+                            let sid = format!("v6_{}", address_list_set_name(name)?);
+                            terms.push(format!("ip6 daddr {}@{sid}", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(sp) = r.get("src-port").filter(|s| !s.is_empty()) {
+                            let Some(proto) = pp else {
+                                return Err(
+                                    "IPv6 src-port requires protocol=tcp or protocol=udp".into()
+                                );
+                            };
+                            let (neg, pe) = format_ports(sp)?;
+                            terms.push(format!(
+                                "{proto} sport {}{pe}",
+                                if neg { "!= " } else { "" }
                             ));
                         }
-                    }
-                    let mut terms: Vec<String> = Vec::new();
-                    if let Some(cs) = r.get("connection-state").filter(|s| !s.is_empty()) {
-                        terms.push(format_ct_state(cs)?);
-                    }
-                    if let Some(in_if) = r.get("in-interface").filter(|s| !s.is_empty()) {
-                        let (neg, n) = split_negation(in_if);
-                        validate_iface_name(n)?;
-                        terms.push(format!("iifname {}\"{n}\"", if neg { "!= " } else { "" }));
-                    }
-                    if let Some(out_if) = r.get("out-interface").filter(|s| !s.is_empty()) {
-                        let (neg, n) = split_negation(out_if);
-                        validate_iface_name(n)?;
-                        terms.push(format!("oifname {}\"{n}\"", if neg { "!= " } else { "" }));
-                    }
-                    let mut pp: Option<&'static str> = None;
-                    if let Some(p) = r.get("protocol").filter(|s| !s.is_empty()) {
-                        let (neg, val) = split_negation(p);
-                        let low = val.to_ascii_lowercase();
-                        let np = match low.as_str() {
-                            "icmpv6" | "icmp" | "58" => "icmpv6".to_string(),
-                            "tcp" | "6" => {
-                                if !neg {
-                                    pp = Some("tcp");
-                                }
-                                "tcp".to_string()
-                            }
-                            "udp" | "17" => {
-                                if !neg {
-                                    pp = Some("udp");
-                                }
-                                "udp".to_string()
-                            }
-                            other => other.to_string(),
-                        };
-                        terms.push(format!("meta l4proto {}{np}", if neg { "!= " } else { "" }));
-                    }
-                    if let Some(src) = r.get("src-address").filter(|s| !s.is_empty()) {
-                        let (neg, v) = split_negation(src);
-                        terms.push(format!("ip6 saddr {}{v}", if neg { "!= " } else { "" }));
-                    }
-                    if let Some(dst) = r.get("dst-address").filter(|s| !s.is_empty()) {
-                        let (neg, v) = split_negation(dst);
-                        terms.push(format!("ip6 daddr {}{v}", if neg { "!= " } else { "" }));
-                    }
-                    if let Some(sal) = r.get("src-address-list").filter(|s| !s.is_empty()) {
-                        let (neg, name) = split_negation(sal);
-                        let sid = format!("v6_{}", address_list_set_name(name)?);
-                        terms.push(format!("ip6 saddr {}@{sid}", if neg { "!= " } else { "" }));
-                    }
-                    if let Some(dal) = r.get("dst-address-list").filter(|s| !s.is_empty()) {
-                        let (neg, name) = split_negation(dal);
-                        let sid = format!("v6_{}", address_list_set_name(name)?);
-                        terms.push(format!("ip6 daddr {}@{sid}", if neg { "!= " } else { "" }));
-                    }
-                    if let Some(sp) = r.get("src-port").filter(|s| !s.is_empty()) {
-                        let Some(proto) = pp else {
-                            return Err(
-                                "IPv6 src-port requires protocol=tcp or protocol=udp".into()
-                            );
-                        };
-                        let (neg, pe) = format_ports(sp)?;
-                        terms.push(format!(
-                            "{proto} sport {}{pe}",
-                            if neg { "!= " } else { "" }
-                        ));
-                    }
-                    if let Some(dp) = r.get("dst-port").filter(|s| !s.is_empty()) {
-                        let Some(proto) = pp else {
-                            return Err(
-                                "IPv6 dst-port requires protocol=tcp or protocol=udp".into()
-                            );
-                        };
-                        let (neg, pe) = format_ports(dp)?;
-                        terms.push(format!(
-                            "{proto} dport {}{pe}",
-                            if neg { "!= " } else { "" }
-                        ));
-                    }
-                    if matches!(r.get("log").map(String::as_str), Some("yes" | "true")) {
-                        let prefix = r
-                            .get("log-prefix")
-                            .map(|s| s.replace('"', ""))
-                            .unwrap_or_else(|| "openros-v6: ".into());
-                        terms.push(format!("log prefix \"{prefix}\""));
-                    }
-                    terms.push("counter".into());
-                    // [D-12] Never fall back to `accept` for unknown IPv6 actions; support `log`/`return`.
-                    match r.get("action").map(String::as_str).unwrap_or("accept") {
-                        "accept" => terms.push("accept".into()),
-                        "drop" => terms.push("drop".into()),
-                        "reject" => terms.push("reject".into()),
-                        "return" => terms.push("return".into()),
-                        "masquerade" => terms.push("masquerade".into()),
-                        "notrack" => terms.push("notrack".into()),
-                        "log" => {
+                        if let Some(dp) = r.get("dst-port").filter(|s| !s.is_empty()) {
+                            let Some(proto) = pp else {
+                                return Err(
+                                    "IPv6 dst-port requires protocol=tcp or protocol=udp".into()
+                                );
+                            };
+                            let (neg, pe) = format_ports(dp)?;
+                            terms.push(format!(
+                                "{proto} dport {}{pe}",
+                                if neg { "!= " } else { "" }
+                            ));
+                        }
+                        if matches!(r.get("log").map(String::as_str), Some("yes" | "true")) {
                             let prefix = r
                                 .get("log-prefix")
                                 .map(|s| s.replace('"', ""))
                                 .unwrap_or_else(|| "openros-v6: ".into());
                             terms.push(format!("log prefix \"{prefix}\""));
                         }
-                        other => {
-                            return Err(format!("unsupported IPv6 firewall action '{other}'"));
+                        terms.push("counter".into());
+                        // [D-12] Never fall back to `accept` for unknown IPv6 actions; support `log`/`return`.
+                        match r.get("action").map(String::as_str).unwrap_or("accept") {
+                            "accept" => terms.push("accept".into()),
+                            "drop" => terms.push("drop".into()),
+                            "reject" => terms.push("reject".into()),
+                            "return" => terms.push("return".into()),
+                            "masquerade" => terms.push("masquerade".into()),
+                            "notrack" => terms.push("notrack".into()),
+                            "log" => {
+                                let prefix = r
+                                    .get("log-prefix")
+                                    .map(|s| s.replace('"', ""))
+                                    .unwrap_or_else(|| "openros-v6: ".into());
+                                terms.push(format!("log prefix \"{prefix}\""));
+                            }
+                            other => {
+                                return Err(format!("unsupported IPv6 firewall action '{other}'"));
+                            }
                         }
+                        if let Some(id) = r.get(".id") {
+                            terms.push(format!("comment \"{}\"", id.replace('"', "")));
+                        }
+                        Ok(terms.join(" "))
+                    })();
+                    match compiled {
+                        Ok(line) => out.push_str(&format!("    {line}\n")),
+                        Err(e) if skip_invalid => {
+                            let id = r.get(".id").map(String::as_str).unwrap_or("?");
+                            warnings.push(format!(
+                                "skipped invalid {tbl_key} {ros_ch} rule '{id}': {e}"
+                            ));
+                        }
+                        Err(e) => return Err(e),
                     }
-                    if let Some(id) = r.get(".id") {
-                        terms.push(format!("comment \"{}\"", id.replace('"', "")));
-                    }
-                    out.push_str(&format!("    {}\n", terms.join(" ")));
                 }
             }
             out.push_str("  }\n");
@@ -1454,7 +1540,7 @@ pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
         out.push_str("}\n");
     }
 
-    Ok(out)
+    Ok((out, warnings))
 }
 
 /// Parse `nft -j list ruleset` JSON output into `rule_id -> (packets, bytes)`.
@@ -1511,6 +1597,19 @@ pub fn read_nft_rule_counters() -> BTreeMap<String, (u64, u64)> {
 /// Returns the applied script on success.
 pub fn apply_nftables(state: &StateSnapshot) -> Result<String, String> {
     let script = render_nftables(state)?;
+    run_nft_script(&script)?;
+    Ok(script)
+}
+
+/// Atomically apply the `nftables` script resiliently, skipping invalid individual rules
+/// instead of leaving the router with no firewall. Returns `(script, warnings)`.
+pub fn apply_nftables_resilient(state: &StateSnapshot) -> Result<(String, Vec<String>), String> {
+    let (script, warnings) = render_nftables_resilient(state)?;
+    run_nft_script(&script)?;
+    Ok((script, warnings))
+}
+
+fn run_nft_script(script: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         use std::io::Write;
@@ -1526,7 +1625,7 @@ pub fn apply_nftables(state: &StateSnapshot) -> Result<String, String> {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Minimal rootfs without userspace `nft` binary: keep rules persisted & exportable.
-                return Ok(script);
+                return Ok(());
             }
             Err(e) => return Err(format!("failed to spawn nft: {e}")),
         };
@@ -1543,7 +1642,9 @@ pub fn apply_nftables(state: &StateSnapshot) -> Result<String, String> {
             return Err(format!("nft apply failed: {}", stderr.trim()));
         }
     }
-    Ok(script)
+    #[cfg(not(target_os = "linux"))]
+    let _ = script;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1804,5 +1905,58 @@ mod tests {
         assert!(script.contains("ether saddr aa:bb:cc:dd:ee:ff return"));
         assert!(script.contains("ether saddr aa:bb:cc:dd:ee:ff accept"));
         assert!(script.contains("iifname \"ether2\" meta nfproto ipv4 counter drop"));
+    }
+
+    #[test]
+    fn resilient_render_skips_invalid_rules_and_keeps_valid_ruleset() {
+        let mut backend = MockBackend::new();
+        // Rule 1: legacy invalid param (e.g. place-before=2 from older release)
+        let mut bad = BTreeMap::new();
+        bad.insert("place-before".into(), "2".into());
+        bad.insert("protocol".into(), "icmp".into());
+        backend
+            .add_firewall_rule(
+                "filter",
+                "input".into(),
+                "accept".into(),
+                bad,
+                String::new(),
+            )
+            .unwrap();
+        // Rule 2: valid drop rule that must still be applied
+        let mut good = BTreeMap::new();
+        good.insert("in-interface".into(), "ether1".into());
+        backend
+            .add_firewall_rule("filter", "input".into(), "drop".into(), good, String::new())
+            .unwrap();
+
+        // Strict render still rejects the invalid rule
+        assert!(render_nftables(&backend.snapshot()).is_err());
+
+        // Resilient render skips only the invalid rule, emits a warning, and keeps the drop rule
+        let (script, warnings) = render_nftables_resilient(&backend.snapshot()).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("place-before"), "{}", warnings[0]);
+        assert!(script.contains("iifname \"ether1\" counter drop"));
+
+        // Also covers IPv6 invalid rule skipping
+        let mut snap = backend.snapshot();
+        let mut v6_bad = BTreeMap::new();
+        v6_bad.insert(".id".into(), "*1".into());
+        v6_bad.insert("chain".into(), "input".into());
+        v6_bad.insert("action".into(), "accept".into());
+        v6_bad.insert("bogus-key".into(), "x".into());
+        let mut v6_good = BTreeMap::new();
+        v6_good.insert(".id".into(), "*2".into());
+        v6_good.insert("chain".into(), "input".into());
+        v6_good.insert("action".into(), "drop".into());
+        v6_good.insert("in-interface".into(), "ether1".into());
+        snap.generic_tables
+            .insert("ipv6/firewall/filter".into(), vec![v6_bad, v6_good]);
+        let (script2, warnings2) = render_nftables_resilient(&snap).unwrap();
+        assert_eq!(warnings2.len(), 2);
+        assert!(warnings2[1].contains("bogus-key"), "{}", warnings2[1]);
+        assert!(script2.contains("table ip6 openros_v6 {"));
+        assert!(script2.contains("iifname \"ether1\" counter drop"));
     }
 }

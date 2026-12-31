@@ -1355,7 +1355,21 @@ pub fn run_unified_daemon(
         let boot_snap = engine.backend().snapshot();
         // [J-03] Re-apply saved /ip/settings and /ipv6/settings sysctls on boot
         openros_engine::apply_ip_and_ipv6_settings_from_snapshot(&boot_snap);
-        let _ = openros_firewall::apply_nftables(&boot_snap);
+        match openros_firewall::apply_nftables_resilient(&boot_snap) {
+            Ok((_, warnings)) => {
+                for w in warnings {
+                    eprintln!("warning: firewall: {w}");
+                    engine.record_log("firewall,warning", w);
+                }
+            }
+            Err(fw_err) => {
+                eprintln!("error: firewall apply failed at boot: {fw_err}");
+                engine.record_log(
+                    "firewall,error",
+                    format!("failed to apply firewall ruleset at boot: {fw_err}"),
+                );
+            }
+        }
         // [D-06] Re-apply Simple Queue / Queue Tree via unified QoS compiler at boot
         let _ = openros_engine::apply_qos_from_snapshot(&boot_snap);
         let _ = openros_engine::apply_vpn_and_ppp_from_snapshot(&boot_snap);
@@ -1478,7 +1492,33 @@ pub fn run_unified_daemon(
                             }
                         };
                         if let Some(snap) = expired_snap {
-                            let _ = openros_firewall::apply_nftables(&snap);
+                            match openros_firewall::apply_nftables_resilient(&snap) {
+                                Ok((_, warnings)) => {
+                                    if !warnings.is_empty() {
+                                        let mut g = shared_rec
+                                            .engine
+                                            .lock()
+                                            .expect("engine mutex poisoned");
+                                        for w in warnings {
+                                            eprintln!("warning: firewall: {w}");
+                                            g.record_log("firewall,warning", w);
+                                        }
+                                    }
+                                }
+                                Err(fw_err) => {
+                                    eprintln!(
+                                        "error: firewall apply failed after hotspot expiry: {fw_err}"
+                                    );
+                                    let mut g =
+                                        shared_rec.engine.lock().expect("engine mutex poisoned");
+                                    g.record_log(
+                                        "firewall,error",
+                                        format!(
+                                            "failed to apply firewall ruleset after hotspot expiry: {fw_err}"
+                                        ),
+                                    );
+                                }
+                            }
                             let _ = openros_engine::apply_qos_from_snapshot(&snap);
                         }
                     }

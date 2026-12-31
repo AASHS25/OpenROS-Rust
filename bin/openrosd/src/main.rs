@@ -129,7 +129,16 @@ fn main() -> ExitCode {
                     }
                 }
                 let snap = e.backend().snapshot();
-                let _ = openros_firewall::apply_nftables(&snap);
+                match openros_firewall::apply_nftables_resilient(&snap) {
+                    Ok((_, warnings)) => {
+                        for w in warnings {
+                            eprintln!("warning: firewall: {w}");
+                        }
+                    }
+                    Err(fw_err) => {
+                        eprintln!("error: firewall apply failed at boot-init: {fw_err}");
+                    }
+                }
                 let _ =
                     openros_firewall::conntrack::apply_conntrack_from_tables(&snap.generic_tables);
                 let _ = openros_engine::apply_qos_from_snapshot(&snap);

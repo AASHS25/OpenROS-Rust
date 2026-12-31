@@ -4632,6 +4632,9 @@ impl SystemBackend for MockBackend {
         self.arp_entries = snapshot.arp_entries;
         self.vrfs = snapshot.vrfs;
         self.firewall_rules = snapshot.firewall_rules;
+        for rule in &mut self.firewall_rules {
+            rule.params.remove("place-before");
+        }
         self.address_lists = snapshot.address_lists;
         self.pools = snapshot.pools;
         self.dhcp_clients = snapshot.dhcp_clients;
