@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.8.2-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.8.3-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly). It is inspired by and compatible with [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS), and includes adapted schema data and a disk-creation script under the MIT License (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
@@ -21,7 +21,11 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.8.2`)
+## What's New (`v0.6.x`–`v0.8.3`)
+
+- **Web XSS/CRLF Hardening, UserMan Reload Fix & `Files` Sandbox (`v0.8.3`, Package-Only — PR [#18](https://github.com/dionipe/OpenROS-Rust/pull/18) & PR [#19](https://github.com/dionipe/OpenROS-Rust/pull/19))**:
+  - **Stored/DOM XSS & UserMan Portal Fix (PR [#18](https://github.com/dionipe/OpenROS-Rust/pull/18), by @bembenk18)**: Escaped all dynamic fields in `/userman` (`esc()` + `textContent`), switched inline `onclick` handlers in `/userman` and WebFig (`deleteFromModal`, `saveFormModal`, BIRD 3 actions, Accel-PPP `Kick`) to `data-*` attributes, added `safeHttpUrl()` for CVE advisory links, fixed `/userman` **Apply & Reload FreeRADIUS** (`POST /rest/user-manager/reload`), added empty-name guard & input reset, stripped `\r`/`\n`/`\0` from HTTP headers & redirects, percent-encoded Hotspot `?dst=` with validated `Host`, added `X-Content-Type-Options: nosniff` / `X-Frame-Options: SAMEORIGIN` / `Referrer-Policy: same-origin`, and validated `name` on `PUT`/`PATCH` `/rest/generic/user-manager/*`.
+  - **`resolve_file_path` Sandbox Escape Fix (PR [#19](https://github.com/dionipe/OpenROS-Rust/pull/19), by @AASHS25)**: Restricted user-supplied filenames in `/tool fetch`, `/system backup`, `/system sup-output`, and `/tool sniffer` to `Path::file_name()` inside `files_dir` (blocking absolute paths and `../` traversals with `Policy::Write`).
 
 - **No Plaintext Passwords At-Rest & Honest `/system/license` (`v0.8.2`, Package-Only — Issue [#17](https://github.com/dionipe/OpenROS-Rust/issues/17))**:
   - **PBKDF2 + EC-SRP5 Verifier**: `/user add`, `/user set`, Cloud-Init, WinBox, and startup migration now persist only salted `pbkdf2_sha256$...` hashes (or preserve `$6$` Cloud-Init crypt hashes verbatim) plus an irreversible `winbox-verifier` (`<salt_hex>:<x_gamma_hex>`) for WinBox 3/4 EC-SRP5 login — **zero plaintext passwords on disk**.
@@ -401,7 +405,8 @@ Thank you to everyone who has contributed to **OpenROS-Rust**!
 - **[@AgungBahtiarr](https://github.com/AgungBahtiarr)** (Agung Bahtiar) — Low-memory 128 MB boot fix (initramfs LZMA2 dict & zram swap, [#5](https://github.com/dionipe/OpenROS-Rust/issues/5), [#6](https://github.com/dionipe/OpenROS-Rust/pull/6))
 - **[@iluser](https://github.com/iluser)** (ILWAN) — Hotspot `table inet openros_hotspot`, removal of `fib daddr`, and `CONFIG_NFT_FIB_*` kernel support ([#8](https://github.com/dionipe/OpenROS-Rust/pull/8))
 - **[@idpanyoet](https://github.com/idpanyoet)** (PanyOet) — MikroTik Android app compatibility (bare `7.3` version, Hotspot active count, Detect Internet defaults, [#11](https://github.com/dionipe/OpenROS-Rust/pull/11)), WebFig login-flash & live Interfaces table fixes ([#12](https://github.com/dionipe/OpenROS-Rust/pull/12)), and detailed firewall boot validation report ([#9](https://github.com/dionipe/OpenROS-Rust/issues/9))
-- **[@AASHS25](https://github.com/AASHS25)** — `/interface ethernet monitor` SFP/SFP+/SFP28 DDM diagnostics (SFF-8472 decoder & `ethtool` generic-netlink reader, [#13](https://github.com/dionipe/OpenROS-Rust/pull/13)), Clippy `is_multiple_of` cleanup ([#14](https://github.com/dionipe/OpenROS-Rust/pull/14)), and `rustls-pemfile` → `rustls-pki-types` TLS migration ([#15](https://github.com/dionipe/OpenROS-Rust/pull/15))
+- **[@AASHS25](https://github.com/AASHS25)** — `/interface ethernet monitor` SFP/SFP+/SFP28 DDM diagnostics (SFF-8472 decoder & `ethtool` generic-netlink reader, [#13](https://github.com/dionipe/OpenROS-Rust/pull/13)), Clippy `is_multiple_of` cleanup ([#14](https://github.com/dionipe/OpenROS-Rust/pull/14)), `rustls-pemfile` → `rustls-pki-types` TLS migration ([#15](https://github.com/dionipe/OpenROS-Rust/pull/15)), and `resolve_file_path` `Files` directory sandbox fix ([#19](https://github.com/dionipe/OpenROS-Rust/pull/19))
+- **[@bembenk18](https://github.com/bembenk18)** (Bay) — Web XSS/CRLF/security-header hardening across `/userman`, WebFig & Hotspot redirects, plus `/rest/user-manager/reload` endpoint & input validation fixes ([#18](https://github.com/dionipe/OpenROS-Rust/pull/18))
 
 [![Contributors](https://contrib.rocks/image?repo=dionipe/OpenROS-Rust)](https://github.com/dionipe/OpenROS-Rust/graphs/contributors)
 
