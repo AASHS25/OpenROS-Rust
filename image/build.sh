@@ -1128,7 +1128,7 @@ spawn_cli() {
     (
         export TERM="$term_type"
         while true; do
-            setsid -c /bin/openrosd cli <"$tty_dev" >"$tty_dev" 2>&1 || true
+            setsid -c /bin/openrosd cli --login <"$tty_dev" >"$tty_dev" 2>&1 || true
             sleep 1
         done
     ) &
@@ -1144,7 +1144,7 @@ fi
 # Fallback if neither tty1 nor ttyS0 was available
 if [ ! -c /dev/tty1 ] && { [ ! -c /dev/ttyS0 ] || ! stty -F /dev/ttyS0 >/dev/null 2>&1; }; then
     while true; do
-        /bin/openrosd cli || true
+        /bin/openrosd cli --login || true
         sleep 1
     done
 fi

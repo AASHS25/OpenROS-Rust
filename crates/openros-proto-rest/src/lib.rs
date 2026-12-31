@@ -1219,7 +1219,7 @@ pub fn handle_http_request<B: SystemBackend>(
 
     // Generic table CRUD for WebFig extra-package panels: /rest/generic/<table_path>[/<id>]
     if let Some(rest_table) = menu_path.strip_prefix("generic/") {
-        return handle_generic_rest(&req.method, rest_table, &req.body, engine);
+        return handle_generic_rest(&req.method, rest_table, &req.body, engine, &actor);
     }
 
     // Firewall Connection Tracking live sysctl status & tuning endpoint for WebFig
@@ -2504,6 +2504,7 @@ fn handle_generic_rest<B: SystemBackend>(
     rest_table: &str,
     body: &[u8],
     engine: &Arc<Mutex<Engine<B>>>,
+    actor: &str,
 ) -> HttpResponse {
     match method {
         "GET" => {
@@ -2566,7 +2567,7 @@ fn handle_generic_rest<B: SystemBackend>(
             HttpResponse::json(200, "OK", &json!(rows))
         }
         "PUT" => {
-            let Ok(fields) = parse_json_map(body) else {
+            let Ok(mut fields) = parse_json_map(body) else {
                 return HttpResponse::json(
                     400,
                     "Bad Request",
@@ -2579,6 +2580,9 @@ fn handle_generic_rest<B: SystemBackend>(
                     "Bad Request",
                     &json!({"error": 400, "message": msg}),
                 );
+            }
+            if rest_table == "system/scheduler" {
+                fields.insert("owner".into(), actor.to_string());
             }
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.add_generic_entry(rest_table, fields) {
@@ -2593,7 +2597,7 @@ fn handle_generic_rest<B: SystemBackend>(
         }
         "POST" => {
             // Singleton update on generic table
-            let Ok(fields) = parse_json_map(body) else {
+            let Ok(mut fields) = parse_json_map(body) else {
                 return HttpResponse::json(
                     400,
                     "Bad Request",
@@ -2606,6 +2610,9 @@ fn handle_generic_rest<B: SystemBackend>(
                     "Bad Request",
                     &json!({"error": 400, "message": msg}),
                 );
+            }
+            if rest_table == "system/scheduler" {
+                fields.insert("owner".into(), actor.to_string());
             }
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let mut merged = guard
@@ -2636,7 +2643,7 @@ fn handle_generic_rest<B: SystemBackend>(
                     &json!({"error": 400, "message": "PATCH requires item id"}),
                 );
             };
-            let Ok(fields) = parse_json_map(body) else {
+            let Ok(mut fields) = parse_json_map(body) else {
                 return HttpResponse::json(
                     400,
                     "Bad Request",
@@ -2649,6 +2656,9 @@ fn handle_generic_rest<B: SystemBackend>(
                     "Bad Request",
                     &json!({"error": 400, "message": msg}),
                 );
+            }
+            if table == "system/scheduler" {
+                fields.insert("owner".into(), actor.to_string());
             }
             let id = percent_decode(raw_id);
             let mut guard = engine.lock().expect("engine mutex poisoned");
@@ -4178,5 +4188,67 @@ mod tests {
             !body2.contains("radsec123"),
             "shared-secret leaked over REST GET on a table with no prior special case: {body2}"
         );
+    }
+
+    #[test]
+    fn rest_generic_scheduler_always_stamps_real_actor_as_owner() {
+        let mut eng = Engine::new(MockBackend::new());
+        eng.execute("/user add name=noc group=write password=nocpw", "admin")
+            .unwrap();
+        let mut auth_store = AuthStore::with_admin_password("adminpw");
+        auth_store.sync_from_tables(
+            &eng.backend().list_generic("user/group"),
+            &eng.backend().list_generic("user"),
+        );
+
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(auth_store));
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("noc", "nocpw"));
+        hdrs.insert("x-openros-request".into(), "1".into());
+
+        // Attempt to spoof owner=admin via PUT /rest/generic/system/scheduler
+        let put = HttpRequest {
+            method: "PUT".into(),
+            path: "/rest/generic/system/scheduler".into(),
+            headers: hdrs.clone(),
+            body: br#"{"name":"spoof","owner":"admin","on-event":"/user add name=bad group=full password=x"}"#.to_vec(),
+        };
+        let resp = handle_http_request(&put, &engine, &auth);
+        assert_eq!(resp.status, 201);
+        let id = serde_json::from_slice::<JsonValue>(&resp.body)
+            .unwrap()
+            .get("ret")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        let owner_after_put = engine
+            .lock()
+            .unwrap()
+            .backend()
+            .list_generic("system/scheduler")
+            .into_iter()
+            .find(|r| r.get(".id").map(String::as_str) == Some(id.as_str()))
+            .and_then(|r| r.get("owner").cloned());
+        assert_eq!(owner_after_put.as_deref(), Some("noc"));
+
+        // Attempt to spoof owner=admin via PATCH /rest/generic/system/scheduler/<id>
+        let patch = HttpRequest {
+            method: "PATCH".into(),
+            path: format!("/rest/generic/system/scheduler/{id}"),
+            headers: hdrs,
+            body: br#"{"owner":"admin"}"#.to_vec(),
+        };
+        assert_eq!(handle_http_request(&patch, &engine, &auth).status, 200);
+        let owner_after_patch = engine
+            .lock()
+            .unwrap()
+            .backend()
+            .list_generic("system/scheduler")
+            .into_iter()
+            .find(|r| r.get(".id").map(String::as_str) == Some(id.as_str()))
+            .and_then(|r| r.get("owner").cloned());
+        assert_eq!(owner_after_patch.as_deref(), Some("noc"));
     }
 }

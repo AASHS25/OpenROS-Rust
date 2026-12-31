@@ -2633,6 +2633,34 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
 
         let mut should_sync = false;
         let resp = match req.op.as_str() {
+            "auth" => {
+                let auth_res = {
+                    let guard = shared.auth.lock().expect("auth mutex poisoned");
+                    guard.authenticate(&req.actor, &req.line, openros_auth::Policy::Read)
+                };
+                match auth_res {
+                    Ok(canonical) => IpcResponse {
+                        ok: true,
+                        text: canonical,
+                        error: String::new(),
+                        prompt: String::new(),
+                        backend: String::new(),
+                        safe_mode: false,
+                        context: Vec::new(),
+                        interfaces: Vec::new(),
+                    },
+                    Err(_) => IpcResponse {
+                        ok: false,
+                        text: String::new(),
+                        error: "invalid user name or password".into(),
+                        prompt: String::new(),
+                        backend: String::new(),
+                        safe_mode: false,
+                        context: Vec::new(),
+                        interfaces: Vec::new(),
+                    },
+                }
+            }
             "info" => {
                 let eng = shared.engine.lock().expect("engine mutex poisoned");
                 let ifaces = eng
@@ -2816,6 +2844,46 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
         if rolled {
             sync_runtime_services(&shared);
         }
+    }
+}
+
+#[cfg(unix)]
+pub fn authenticate_over_ipc(
+    socket_path: &Path,
+    username: &str,
+    password: &str,
+) -> Result<String, String> {
+    let stream = StdUnixStream::connect(socket_path)
+        .map_err(|e| format!("cannot connect to '{}': {e}", socket_path.display()))?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("failed to clone IPC stream: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let req = IpcRequest {
+        op: "auth".into(),
+        actor: username.to_string(),
+        line: password.to_string(),
+        peer_ip: String::new(),
+    };
+    let encoded = serde_json::to_string(&req).map_err(|e| format!("encode error: {e}"))?;
+    writer
+        .write_all(encoded.as_bytes())
+        .and_then(|_| writer.write_all(b"\n"))
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("IPC write error: {e}"))?;
+    let mut resp_line = String::new();
+    let n = reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("IPC read error: {e}"))?;
+    if n == 0 {
+        return Err("daemon closed connection".into());
+    }
+    let resp: IpcResponse =
+        serde_json::from_str(resp_line.trim()).map_err(|e| format!("IPC decode error: {e}"))?;
+    if resp.ok {
+        Ok(resp.text)
+    } else {
+        Err(resp.error)
     }
 }
 
