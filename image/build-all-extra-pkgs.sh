@@ -436,6 +436,10 @@ for f in radiusd.conf clients.conf users; do
     [ -f "/rw/etc/freeradius/$f" ] || cp "/etc/freeradius-default/$f" "/rw/etc/freeradius/$f"
 done
 while true; do
+    if [ -f /rw/etc/freeradius/disabled ]; then
+        sleep 5
+        continue
+    fi
     /usr/sbin/freeradius -f -d /rw/etc/freeradius >/run/openros-user-manager.log 2>&1 || true
     sleep 5
 done

@@ -135,7 +135,9 @@ fn main() -> ExitCode {
                 );
                 let _ = openros_engine::apply_qos_from_snapshot(&snap);
                 let _ = openros_routing::apply_routing_from_tables(&snap.generic_tables);
+                let _ = openros_engine::apply_policy_routing_from_tables(&snap.generic_tables);
                 let _ = openros_engine::apply_vpn_and_ppp_from_snapshot(&snap);
+                openros_engine::sync_radvd_from_snapshot(&snap);
                 if std::path::Path::new(openros_engine::user_manager::FREERADIUS_BIN).exists() {
                     let _ = openros_engine::user_manager::sync_freeradius_from_tables(
                         &snap.generic_tables,

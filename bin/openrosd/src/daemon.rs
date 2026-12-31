@@ -824,6 +824,18 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                 }
             }
         }
+        let mut allowed_subnets = Vec::new();
+        let mut forbidden_subnets = Vec::new();
+        for a in snap.addresses.iter().filter(|a| !a.disabled) {
+            if let Some((IpAddr::V4(ip), pfx)) = openros_model::Value::parse_cidr(&a.address) {
+                if allowed_ifaces.iter().any(|i| i == &a.interface) {
+                    allowed_subnets.push((ip, pfx));
+                }
+                if forbidden_ifaces.iter().any(|i| i == &a.interface) {
+                    forbidden_subnets.push((ip, pfx));
+                }
+            }
+        }
         let mut cs = rt.capsman_state.lock().expect("capsman mutex poisoned");
         cs.config = openros_daemons::capsman::CapsmanManagerConfig {
             enabled,
@@ -843,6 +855,8 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                 .unwrap_or_else(|| "none".into()),
             allowed_interfaces: allowed_ifaces,
             forbidden_interfaces: forbidden_ifaces,
+            allowed_subnets,
+            forbidden_subnets,
         };
         if Path::new("/run").is_dir() {
             cs.write_state_json(Path::new(openros_daemons::capsman::CAPSMAN_STATE_PATH));
@@ -1297,6 +1311,8 @@ pub fn run_unified_daemon(
             }
             let _ = openros_engine::apply_swanctl_from_snapshot(&boot_snap);
         }
+        let _ = openros_engine::apply_policy_routing_from_tables(&boot_snap.generic_tables);
+        openros_engine::sync_radvd_from_snapshot(&boot_snap);
     }
 
     let shared = Arc::new(SharedRuntime {
@@ -1365,6 +1381,21 @@ pub fn run_unified_daemon(
                         let g = shared_rec.engine.lock().expect("engine mutex poisoned");
                         g.revision()
                     };
+                    // [F-22] Periodically expire Hotspot sessions exceeding session-timeout / limit-uptime
+                    if tick % 8 == 0 {
+                        let expired_snap = {
+                            let mut g = shared_rec.engine.lock().expect("engine mutex poisoned");
+                            if openros_engine::hotspot::expire_sessions(&mut g) {
+                                Some(g.backend().snapshot())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(snap) = expired_snap {
+                            let _ = openros_firewall::apply_nftables(&snap);
+                            let _ = openros_engine::apply_qos_from_snapshot(&snap);
+                        }
+                    }
                     // [G-08] Detect DHCP client `use-peer-dns` updates to /etc/resolv.conf
                     let resolv_changed = if tick % 8 == 0 {
                         let cur_resolv =

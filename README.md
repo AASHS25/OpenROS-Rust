@@ -75,8 +75,8 @@
   - Auto-generates `/etc/accel-ppp.conf` and `/etc/ppp/accel-chap-secrets` from WinBox 4, WebFig, and CLI (`/interface/pppoe-server/server`, `/ppp/profile`, `/ppp/secret`, `/ppp/aaa`, `/radius`, `/ip/pool`) with graceful `accel-cmd reload`, RADIUS CoA/DM (UDP 3799), Kernel HTB + Police + FQ-CoDel shaping (`Mikrotik-Rate-Limit`), live `PPP → Active` + Kick, and the WebFig **PPP → Accel-PPP (BRAS)** dashboard.
 - **Enterprise SFP / SFP+ / SFP28 / QSFP & Multi-Gigabit NIC Drivers + Firmware (`v0.4.7`)**:
   - Built-in Linux 7.3 LTS drivers & official `linux-firmware` blobs (bundled in initramfs + rootfs) for **Chelsio T1/T3/T4/T5/T6 (`0x1425`)**, **Intel (`igc`, `ixgbe`, `i40e`, `ice`)**, **Mellanox/NVIDIA ConnectX (`mlx4_en`, `mlx5_core_en`)**, **Broadcom (`tg3`, `bnx2`, `bnx2x`, `bnxt_en`)**, **Realtek (`r8169`)**, **Solarflare (`sfc`)**, **QLogic (`qede`, `qlcnic`)**, **Emulex (`be2net`)**, **Aquantia (`aqtion`)**, **VMware (`vmxnet3`)**, USB Ethernet, plus `CONFIG_SFP` & `CONFIG_PHYLINK`.
-- **Full CAPsMAN Wireless Controller (`v0.4.6`)**:
-  - Async RFC 5415 CAPWAP/CAPsMAN daemon on UDP `5246`/`5247`, all 16 WinBox 4 Classic CAPsMAN paths (`[88, *]`), CAP Interface (`[20, 0]` type `61`), WiFi Wave2 CAPsMAN (`[138, 16..=19]`), and a 13-tab WebFig **CAPsMAN** UI.
+- **CAPsMAN Wireless Controller (`v0.4.6`, CAPWAP Discovery/Join/Config/State/Echo)**:
+  - Async RFC 5415 CAPWAP/CAPsMAN control/data listener on UDP `5246`/`5247` with interface ACLs, WinBox 4 Classic CAPsMAN (`[88, *]`), CAP Interface (`[20, 0]` type `61`), WiFi Wave2 CAPsMAN (`[138, 16..=19]`), and WebFig **CAPsMAN** UI (full wireless radio provisioning & DTLS remain experimental).
 - **Full IP → DHCP Relay (RFC 2131 / RFC 3046 Option 82) (`v0.4.5`)**:
   - Native DHCPv4 Relay Agent coexisting with DHCP Server on UDP 67 with multi-server forwarding, `Delay Threshold`, `Local Address as Source IP`, Option 82 Circuit-ID/Remote-ID inject & reply stripping, live `Requests`/`Responses` counters, WinBox 4 `[23, 4]`, and WebFig UI.
 - **Full IP → Hotspot Captive Portal & DHCP Client Static-IP Fix (`v0.4.4`)**:

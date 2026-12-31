@@ -3011,6 +3011,116 @@ pub mod native {
                 for name in disabled_ifaces {
                     let _ = self.set_interface_disabled(&name, true);
                 }
+
+                // [E-08] Replay non-default interface MTUs, VRFs, IPv6 addresses, IPv6 routes,
+                // and static ARP entries on boot/restore so kernel state matches persisted config.
+                let ip = Self::ip_bin();
+                for iface in &snap_after.interfaces {
+                    if iface.mtu > 0 && iface.mtu != 1500 && iface.name != "lo" {
+                        let mtu_s = iface.mtu.to_string();
+                        Self::run_cmd_best_effort(
+                            ip,
+                            &["link", "set", "dev", &iface.name, "mtu", &mtu_s],
+                        );
+                    }
+                }
+                for (vidx, vrf) in snap_after.vrfs.iter().enumerate() {
+                    if vrf.name.is_empty() || vrf.name == "main" {
+                        continue;
+                    }
+                    let table_id = if vrf.table > 0 {
+                        vrf.table.to_string()
+                    } else {
+                        (1000 + vidx).to_string()
+                    };
+                    if self.find_ifindex(&vrf.name).is_err() {
+                        Self::run_cmd_best_effort(
+                            ip,
+                            &["link", "add", &vrf.name, "type", "vrf", "table", &table_id],
+                        );
+                    }
+                    Self::run_cmd_best_effort(ip, &["link", "set", "dev", &vrf.name, "up"]);
+                    for member in vrf.interfaces.iter().map(String::as_str).filter(|s| !s.is_empty())
+                    {
+                        Self::run_cmd_best_effort(
+                            ip,
+                            &["link", "set", "dev", member, "master", &vrf.name],
+                        );
+                    }
+                }
+                for a6 in &snap_after.ipv6_addresses {
+                    if !a6.disabled && !a6.address.is_empty() && !a6.interface.is_empty() {
+                        Self::run_cmd_best_effort(
+                            ip,
+                            &["-6", "addr", "replace", &a6.address, "dev", &a6.interface],
+                        );
+                    }
+                }
+                for r6 in &snap_after.ipv6_routes {
+                    if !r6.disabled
+                        && !r6.dst_address.is_empty()
+                        && !r6.gateway.is_empty()
+                    {
+                        let metric = r6.distance.max(1).to_string();
+                        let dst = if r6.dst_address == "::/0" {
+                            "default"
+                        } else {
+                            r6.dst_address.as_str()
+                        };
+                        if r6.gateway.parse::<std::net::Ipv6Addr>().is_ok() {
+                            Self::run_cmd_best_effort(
+                                ip,
+                                &[
+                                    "-6",
+                                    "route",
+                                    "replace",
+                                    dst,
+                                    "via",
+                                    &r6.gateway,
+                                    "metric",
+                                    &metric,
+                                ],
+                            );
+                        } else {
+                            Self::run_cmd_best_effort(
+                                ip,
+                                &[
+                                    "-6",
+                                    "route",
+                                    "replace",
+                                    dst,
+                                    "dev",
+                                    &r6.gateway,
+                                    "metric",
+                                    &metric,
+                                ],
+                            );
+                        }
+                    }
+                }
+                for arp in &snap_after.arp_entries {
+                    if !arp.disabled
+                        && !arp.dynamic
+                        && !arp.address.is_empty()
+                        && !arp.mac_address.is_empty()
+                        && !arp.interface.is_empty()
+                    {
+                        Self::run_cmd_best_effort(
+                            ip,
+                            &[
+                                "neigh",
+                                "replace",
+                                &arp.address,
+                                "lladdr",
+                                &arp.mac_address,
+                                "dev",
+                                &arp.interface,
+                                "nud",
+                                "permanent",
+                            ],
+                        );
+                    }
+                }
             }
             res
         }

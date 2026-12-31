@@ -441,6 +441,22 @@ pub fn sync_freeradius_from_tables(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
 ) -> (String, String) {
     let empty = Vec::new();
+    let settings = tables.get(UM_SETTINGS).and_then(|v| v.first());
+    let enabled = settings
+        .and_then(|s| s.get("enabled"))
+        .map(String::as_str)
+        != Some("no");
+    let auth_port = settings
+        .and_then(|s| s.get("auth-port"))
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(1812);
+    let acct_port = settings
+        .and_then(|s| s.get("acct-port"))
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(1813);
+
     let routers = tables.get(UM_ROUTERS).unwrap_or(&empty);
     let users = tables.get(UM_USERS).unwrap_or(&empty);
     let user_profiles = tables.get(UM_USER_PROFILES).unwrap_or(&empty);
@@ -456,8 +472,41 @@ pub fn sync_freeradius_from_tables(
     let _ = fs::write(FREERADIUS_CLIENTS_PATH, &clients_cfg);
     let _ = fs::write(FREERADIUS_USERS_PATH, &users_cfg);
 
+    // [F-20] Honor `enabled=no` and custom `auth-port`/`acct-port` in FreeRADIUS config
+    let disabled_marker = Path::new(FREERADIUS_DIR).join("disabled");
+    let radiusd_conf_path = Path::new(FREERADIUS_DIR).join("radiusd.conf");
+    if let Ok(mut rconf) = fs::read_to_string(&radiusd_conf_path) {
+        let mut out_lines = Vec::new();
+        let mut in_type = "";
+        for line in rconf.lines() {
+            let trimmed = line.trim();
+            if trimmed == "type = auth" {
+                in_type = "auth";
+            } else if trimmed == "type = acct" {
+                in_type = "acct";
+            } else if trimmed == "}" {
+                in_type = "";
+            }
+            if trimmed.starts_with("port =") && in_type == "auth" {
+                out_lines.push(format!("        port = {auth_port}"));
+            } else if trimmed.starts_with("port =") && in_type == "acct" {
+                out_lines.push(format!("        port = {acct_port}"));
+            } else {
+                out_lines.push(line.to_string());
+            }
+        }
+        rconf = out_lines.join("\n") + "\n";
+        let _ = fs::write(&radiusd_conf_path, rconf);
+    }
+    if !enabled {
+        let _ = fs::write(&disabled_marker, "disabled\n");
+    } else {
+        let _ = fs::remove_file(&disabled_marker);
+    }
+
     if Path::new(FREERADIUS_BIN).exists() {
-        // 50-user-manager.sh supervises freeradius in a respawn loop; terminating it reloads cleanly.
+        // 50-user-manager.sh supervises freeradius in a respawn loop; terminating it reloads cleanly
+        // (and when `disabled` marker exists, the supervisor keeps it stopped).
         pkill_exact("freeradius");
     }
     (clients_cfg, users_cfg)

@@ -27,6 +27,10 @@ pub const CAPWAP_DISCOVERY_REQUEST: u32 = 1;
 pub const CAPWAP_DISCOVERY_RESPONSE: u32 = 2;
 pub const CAPWAP_JOIN_REQUEST: u32 = 3;
 pub const CAPWAP_JOIN_RESPONSE: u32 = 4;
+pub const CAPWAP_CONFIG_STATUS_REQUEST: u32 = 5;
+pub const CAPWAP_CONFIG_STATUS_RESPONSE: u32 = 6;
+pub const CAPWAP_CHANGE_STATE_REQUEST: u32 = 11;
+pub const CAPWAP_CHANGE_STATE_RESPONSE: u32 = 12;
 pub const CAPWAP_ECHO_REQUEST: u32 = 13;
 pub const CAPWAP_ECHO_RESPONSE: u32 = 14;
 
@@ -49,6 +53,12 @@ pub struct CapsmanManagerConfig {
     pub upgrade_policy: String,
     pub allowed_interfaces: Vec<String>,
     pub forbidden_interfaces: Vec<String>,
+    /// [F-29] Subnets (IPv4, prefix_len) of allowed interfaces for source filtering.
+    #[serde(default)]
+    pub allowed_subnets: Vec<(Ipv4Addr, u8)>,
+    /// [F-29] Subnets (IPv4, prefix_len) of forbidden interfaces for source filtering.
+    #[serde(default)]
+    pub forbidden_subnets: Vec<(Ipv4Addr, u8)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -292,6 +302,39 @@ impl CapsmanState {
         if !self.config.enabled {
             return None;
         }
+        // [F-29] Enforce `/caps-man/manager/interface` forbid=yes ACLs (including interface=all)
+        let in_subnet = |ip: Ipv4Addr, net: Ipv4Addr, pfx: u8| -> bool {
+            if pfx == 0 {
+                return true;
+            }
+            let mask = !0u32 << (32 - pfx.min(32));
+            (u32::from(ip) & mask) == (u32::from(net) & mask)
+        };
+        let forbid_all = self
+            .config
+            .forbidden_interfaces
+            .iter()
+            .any(|i| i == "all");
+        if let std::net::IpAddr::V4(peer_v4) = peer.ip() {
+            let explicitly_allowed = self
+                .config
+                .allowed_subnets
+                .iter()
+                .any(|&(net, pfx)| in_subnet(peer_v4, net, pfx));
+            let explicitly_forbidden = self
+                .config
+                .forbidden_subnets
+                .iter()
+                .any(|&(net, pfx)| in_subnet(peer_v4, net, pfx));
+            if explicitly_forbidden && !explicitly_allowed {
+                return None;
+            }
+            if forbid_all && !explicitly_allowed {
+                return None;
+            }
+        } else if forbid_all && self.config.allowed_interfaces.is_empty() {
+            return None;
+        }
         self.control_packets = self.control_packets.saturating_add(1);
         let pkt = parse_capwap_control(raw)?;
 
@@ -313,6 +356,8 @@ impl CapsmanState {
                 "Discovered"
             }
             CAPWAP_JOIN_REQUEST => "Joined",
+            CAPWAP_CONFIG_STATUS_REQUEST => "Configured",
+            CAPWAP_CHANGE_STATE_REQUEST => "Run",
             CAPWAP_ECHO_REQUEST => "Run",
             _ => "Connected",
         };
@@ -363,6 +408,8 @@ impl CapsmanState {
         let resp_type = match pkt.msg_type {
             CAPWAP_DISCOVERY_REQUEST => CAPWAP_DISCOVERY_RESPONSE,
             CAPWAP_JOIN_REQUEST => CAPWAP_JOIN_RESPONSE,
+            CAPWAP_CONFIG_STATUS_REQUEST => CAPWAP_CONFIG_STATUS_RESPONSE,
+            CAPWAP_CHANGE_STATE_REQUEST => CAPWAP_CHANGE_STATE_RESPONSE,
             CAPWAP_ECHO_REQUEST => CAPWAP_ECHO_RESPONSE,
             _ => return None,
         };

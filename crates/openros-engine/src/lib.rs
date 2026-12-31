@@ -888,6 +888,65 @@ impl<B: SystemBackend> Engine<B> {
                 // Enforce RouterOS 7.24.8 explicit refusal registry (zero silent ignores)
                 if matches!(v.as_str(), "add" | "set") {
                     let (_, kv_chk) = parse_args(&args);
+                    // [E-02] Refuse EoIP until IP proto 47 + TAP data plane is wired
+                    if menu_path == "interface/eoip"
+                        && (v == "add"
+                            || kv_chk.get("disabled").map(String::as_str) == Some("no"))
+                    {
+                        return Err(
+                            "refused: EoIP L2 tunnel data plane (IP proto 47 + TAP) is not yet implemented; use GRE, IPIP, or VXLAN instead".into(),
+                        );
+                    }
+                    // [E-03] Refuse VRRP until live IP proto 112 election/advertisement loop is wired
+                    if menu_path == "interface/vrrp"
+                        && (v == "add"
+                            || kv_chk.get("disabled").map(String::as_str) == Some("no"))
+                    {
+                        return Err(
+                            "refused: VRRP advertisement/election daemon (IP proto 112) is not yet active; refusing static VIP macvlan without failover".into(),
+                        );
+                    }
+                    // [F-12] Refuse enabling SSTP server until TUN/PPP data plane is wired
+                    if menu_path == "interface/sstp-server/server"
+                        && matches!(
+                            kv_chk.get("enabled").map(String::as_str),
+                            Some("yes" | "true")
+                        )
+                    {
+                        return Err(
+                            "refused: SSTP server TUN/PPP data plane is not yet wired; use WireGuard, IPsec, OpenVPN, L2TP/IPsec, or PPPoE instead".into(),
+                        );
+                    }
+                    // [J-05] Refuse DHCPv6 client until a live prefix-delegation daemon is wired
+                    if menu_path == "ipv6/dhcp-client" && v == "add" {
+                        return Err(
+                            "refused: DHCPv6 client (prefix delegation) daemon is not yet implemented".into(),
+                        );
+                    }
+                    // [F-34] Refuse unenforced User Manager quota/validity properties
+                    if matches!(
+                        menu_path.as_str(),
+                        "user-manager/profile" | "user-manager/limitation"
+                    ) {
+                        for k in [
+                            "validity",
+                            "transfer-limit",
+                            "download-limit",
+                            "upload-limit",
+                            "uptime-limit",
+                        ] {
+                            if let Some(val) = kv_chk.get(k) {
+                                let t = val.trim();
+                                if !t.is_empty()
+                                    && !matches!(t, "0" | "0s" | "0B" | "unlimited")
+                                {
+                                    return Err(format!(
+                                        "refused: User Manager property '{k}' is not yet enforced by FreeRADIUS accounting; use session-limit and rate-limit-rx/tx instead"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     let schema = openros_model::schema::RouterOsSchema::embedded_7248();
                     match &resolved_menu {
                         ResolvedMenu::Core(m) => {
@@ -1010,6 +1069,15 @@ impl<B: SystemBackend> Engine<B> {
                         let _ = user_manager::sync_freeradius_from_tables(
                             &self.backend.snapshot().generic_tables,
                         );
+                    }
+                    // [J-04] Sync radvd.conf and reload radvd whenever /ipv6/nd* changes via CLI/REST/WinBox/WebFig
+                    if is_live_backend
+                        && matches!(
+                            menu_path.as_str(),
+                            "ipv6/nd" | "ipv6/nd/prefix" | "ipv6/nd/settings"
+                        )
+                    {
+                        sync_radvd_from_snapshot(&self.backend.snapshot());
                     }
                     if let Some(snap) = before {
                         self.history.record_before(line.trim(), snap);
@@ -10127,7 +10195,7 @@ pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), 
         })
         .unwrap_or_default();
 
-    let simple: Vec<openros_qos::SimpleQueue> = tables
+    let mut simple: Vec<openros_qos::SimpleQueue> = tables
         .get("queue/simple")
         .map(|rows| {
             rows.iter()
@@ -10158,6 +10226,50 @@ pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), 
                 .collect()
         })
         .unwrap_or_default();
+
+    // [F-22] Enforce Hotspot user-profile `rate-limit` on active Hotspot sessions via tc QoS
+    if let Some(hs_active) = tables.get(hotspot::HS_ACTIVE) {
+        let empty = Vec::new();
+        let hs_users = tables.get(hotspot::HS_USERS).unwrap_or(&empty);
+        let hs_profs = tables.get(hotspot::HS_USER_PROFILES).unwrap_or(&empty);
+        for a in hs_active {
+            let Some(ip) = a.get("address").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let uname = a.get("user").map(String::as_str).unwrap_or("");
+            let prof_name = hs_users
+                .iter()
+                .find(|u| u.get("name").map(String::as_str) == Some(uname))
+                .and_then(|u| u.get("profile"))
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            if let Some(rl) = hs_profs
+                .iter()
+                .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+                .and_then(|p| p.get("rate-limit"))
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "0/0")
+            {
+                let max_limit = if rl.contains('/') {
+                    rl.to_string()
+                } else {
+                    format!("{rl}/{rl}")
+                };
+                simple.push(openros_qos::SimpleQueue {
+                    name: format!("hs-{uname}-{ip}"),
+                    target: format!("{ip}/32"),
+                    dst: String::new(),
+                    max_limit,
+                    limit_at: String::new(),
+                    priority: 8,
+                    queue_type: "default-small".into(),
+                    disabled: false,
+                });
+            }
+        }
+    }
 
     let tree: Vec<openros_qos::TreeQueue> = tables
         .get("queue/tree")
@@ -11304,7 +11416,140 @@ pub fn disconnect_active_ppp_session(selector: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_policy_routing_from_tables(
+/// [J-04] Render `/rw/etc/radvd.conf` from `/ipv6/nd` + `/ipv6/nd/prefix` and reload `radvd`.
+pub fn sync_radvd_from_snapshot(snap: &openros_sys::StateSnapshot) {
+    let empty = Vec::new();
+    let nd_ifaces = snap.generic_tables.get("ipv6/nd").unwrap_or(&empty);
+    let nd_prefixes = snap.generic_tables.get("ipv6/nd/prefix").unwrap_or(&empty);
+    let sys_ifaces: Vec<&str> = snap
+        .interfaces
+        .iter()
+        .map(|i| i.name.as_str())
+        .filter(|n| *n != "lo")
+        .collect();
+
+    let is_yes = |r: &BTreeMap<String, String>, k: &str, def: bool| match r
+        .get(k)
+        .map(String::as_str)
+    {
+        Some("yes" | "true" | "1") => true,
+        Some("no" | "false" | "0") => false,
+        _ => def,
+    };
+    let get_u32 = |r: &BTreeMap<String, String>, k: &str, def: u32| {
+        r.get(k)
+            .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+            .unwrap_or(def)
+    };
+
+    let mut out = String::from("# Generated by OpenROS-Rust IPv6 ND engine\n");
+    for nd in nd_ifaces {
+        if is_yes(nd, "disabled", false) {
+            continue;
+        }
+        let iface_name = nd.get("interface").map(String::as_str).unwrap_or("all");
+        let targets: Vec<&str> = if iface_name == "all" {
+            sys_ifaces.clone()
+        } else {
+            vec![iface_name]
+        };
+        let ra_min = get_u32(nd, "ra-interval-min", 200).max(3);
+        let ra_max = get_u32(nd, "ra-interval-max", 600).max(ra_min.max(4));
+        let ra_lifetime = get_u32(nd, "ra-lifetime", 1800);
+        let hop_limit = get_u32(nd, "hop-limit", 64);
+        let mtu = get_u32(nd, "mtu", 0);
+        let managed = is_yes(nd, "managed-address-configuration", false);
+        let other = is_yes(nd, "other-configuration", false);
+
+        for t_if in targets {
+            out.push_str(&format!("interface {t_if} {{\n"));
+            out.push_str("    AdvSendAdvert on;\n");
+            out.push_str(&format!("    MinRtrAdvInterval {ra_min};\n"));
+            out.push_str(&format!("    MaxRtrAdvInterval {ra_max};\n"));
+            out.push_str(&format!("    AdvDefaultLifetime {ra_lifetime};\n"));
+            out.push_str(&format!("    AdvCurHopLimit {hop_limit};\n"));
+            out.push_str(&format!(
+                "    AdvManagedFlag {};\n",
+                if managed { "on" } else { "off" }
+            ));
+            out.push_str(&format!(
+                "    AdvOtherConfigFlag {};\n",
+                if other { "on" } else { "off" }
+            ));
+            if mtu >= 1280 {
+                out.push_str(&format!("    AdvLinkMTU {mtu};\n"));
+            }
+            let matching_prefixes: Vec<&BTreeMap<String, String>> = nd_prefixes
+                .iter()
+                .filter(|p| {
+                    !is_yes(p, "disabled", false)
+                        && matches!(
+                            p.get("interface").map(String::as_str),
+                            Some(n) if n == t_if || n == "all"
+                        )
+                })
+                .collect();
+            if matching_prefixes.is_empty() {
+                out.push_str(
+                    "    prefix ::/64 {\n        AdvOnLink on;\n        AdvAutonomous on;\n    };\n",
+                );
+            } else {
+                for p in matching_prefixes {
+                    let pfx = p.get("prefix").map(String::as_str).unwrap_or("::/64");
+                    let on_link = is_yes(p, "on-link", true);
+                    let auto = is_yes(p, "autonomous", true);
+                    let valid = get_u32(p, "valid-lifetime", 2_592_000);
+                    let preferred = get_u32(p, "preferred-lifetime", 604_800);
+                    out.push_str(&format!("    prefix {pfx} {{\n"));
+                    out.push_str(&format!(
+                        "        AdvOnLink {};\n",
+                        if on_link { "on" } else { "off" }
+                    ));
+                    out.push_str(&format!(
+                        "        AdvAutonomous {};\n",
+                        if auto { "on" } else { "off" }
+                    ));
+                    out.push_str(&format!("        AdvValidLifetime {valid};\n"));
+                    out.push_str(&format!("        AdvPreferredLifetime {preferred};\n"));
+                    out.push_str("    };\n");
+                }
+            }
+            out.push_str("};\n\n");
+        }
+    }
+    let _ = std::fs::create_dir_all("/rw/etc");
+    let _ = std::fs::write("/rw/etc/radvd.conf", &out);
+    if !std::path::Path::new("/usr/sbin/radvd").exists() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let s = name.to_string_lossy();
+            if s.chars().all(|c| c.is_ascii_digit())
+                && std::fs::read_to_string(ent.path().join("comm"))
+                    .is_ok_and(|c| c.trim() == "radvd")
+            {
+                let _ = std::process::Command::new("/bin/kill")
+                    .arg(s.as_ref())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+    if out.contains("interface ") {
+        let _ = std::process::Command::new("/usr/sbin/radvd")
+            .args(["-u", "root", "-C", "/rw/etc/radvd.conf"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+pub fn apply_policy_routing_from_tables(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
 ) -> Result<(), String> {
     let rt_rows = tables.get("routing/table").cloned().unwrap_or_default();

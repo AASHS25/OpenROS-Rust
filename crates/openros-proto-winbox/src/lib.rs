@@ -6204,19 +6204,24 @@ mod tests {
             Some(ipv4_to_le_u32(Ipv4Addr::new(10, 50, 0, 1)))
         );
 
-        // 4. Enable SSTP [27, 61], PPTP [27, 21], L2TP [27, 31] & verify Default Profile ID roundtrip
+        // 4. [F-12] Enabling SSTP [27, 61] must be refused until TUN/PPP data plane is wired;
+        //    L2TP [27, 31] remains enabled & roundtrips Default Profile ID.
         let mut sstp_set = M2Message::new();
         sstp_set.add_u32_array(SYS_TO, vec![27, 61]);
         sstp_set.add_u32(SYS_CMD, STD_ITEM_SET);
         sstp_set.add_bool(0x03, true);
         sstp_set.add_u32(0x04, 0); // default
-        let _ = dispatch_message(&mut session, &sstp_set, &engine);
+        let s_set_rep = dispatch_message(&mut session, &sstp_set, &engine);
+        assert!(
+            s_set_rep[0].get_u32(SYS_ERRNO).is_some(),
+            "enabling SSTP server without data plane must return an error"
+        );
 
         let mut sstp_get = M2Message::new();
         sstp_get.add_u32_array(SYS_TO, vec![27, 61]);
         sstp_get.add_u32(SYS_CMD, STD_ITEM_GET);
         let s_rep = dispatch_message(&mut session, &sstp_get, &engine);
-        assert_eq!(s_rep[0].get_bool(0x03), Some(true));
+        assert_eq!(s_rep[0].get_bool(0x03), Some(false));
         assert_eq!(s_rep[0].get_u32(0x04), Some(0));
 
         let mut l2tp_set = M2Message::new();

@@ -27,6 +27,131 @@ pub fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
+/// [F-22] Parse RouterOS duration strings (`5s`, `10m`, `1h`, `1d2h30m`, `00:05:00`, or plain seconds).
+pub fn parse_duration_secs(raw: &str) -> u64 {
+    let s = raw.trim();
+    if s.is_empty() || s == "none" || s == "0" {
+        return 0;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return n;
+    }
+    if s.contains(':') {
+        let parts: Vec<u64> = s.split(':').filter_map(|p| p.parse::<u64>().ok()).collect();
+        return match parts.len() {
+            3 => parts[0] * 3600 + parts[1] * 60 + parts[2],
+            2 => parts[0] * 60 + parts[1],
+            _ => 0,
+        };
+    }
+    let mut total = 0u64;
+    let mut cur = 0u64;
+    let mut had_digit = false;
+    for ch in s.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            cur = cur.saturating_mul(10).saturating_add(d as u64);
+            had_digit = true;
+        } else if had_digit {
+            let mult = match ch {
+                'w' | 'W' => 7 * 86_400,
+                'd' | 'D' => 86_400,
+                'h' | 'H' => 3_600,
+                'm' | 'M' => 60,
+                's' | 'S' => 1,
+                _ => 0,
+            };
+            total = total.saturating_add(cur.saturating_mul(mult));
+            cur = 0;
+            had_digit = false;
+        }
+    }
+    if had_digit {
+        total = total.saturating_add(cur);
+    }
+    total
+}
+
+/// [F-22] Expire active Hotspot sessions exceeding `session-timeout` or `limit-uptime`,
+/// record accumulated user uptime, and sync nftables/tc when sessions expire.
+pub fn expire_sessions<B: openros_sys::SystemBackend>(engine: &mut crate::Engine<B>) -> bool {
+    let now = now_epoch();
+    let snap = engine.backend().snapshot();
+    let empty = Vec::new();
+    let active = snap.generic_tables.get(HS_ACTIVE).unwrap_or(&empty);
+    if active.is_empty() {
+        return false;
+    }
+    let users = snap.generic_tables.get(HS_USERS).unwrap_or(&empty);
+    let user_profiles = snap.generic_tables.get(HS_USER_PROFILES).unwrap_or(&empty);
+
+    let mut expired: Vec<(String, String, u64)> = Vec::new();
+    for a in active {
+        let Some(aid) = a.get(".id").cloned() else {
+            continue;
+        };
+        let login_time = a
+            .get("started-epoch")
+            .or_else(|| a.get("login-time"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(now);
+        let elapsed = now.saturating_sub(login_time);
+        let uname = a.get("user").map(String::as_str).unwrap_or("");
+        let user_row = users
+            .iter()
+            .find(|u| u.get("name").map(String::as_str) == Some(uname));
+        let limit_uptime = user_row
+            .and_then(|u| u.get("limit-uptime"))
+            .map(|s| parse_duration_secs(s))
+            .unwrap_or(0);
+        let used_uptime = user_row
+            .and_then(|u| u.get("uptime"))
+            .map(|s| parse_duration_secs(s))
+            .unwrap_or(0);
+        let prof_name = user_row
+            .and_then(|u| u.get("profile"))
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let session_timeout = user_profiles
+            .iter()
+            .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+            .and_then(|p| p.get("session-timeout"))
+            .map(|s| parse_duration_secs(s))
+            .unwrap_or(0);
+
+        let hit_session = session_timeout > 0 && elapsed >= session_timeout;
+        let hit_limit = limit_uptime > 0 && used_uptime.saturating_add(elapsed) >= limit_uptime;
+        if hit_session || hit_limit {
+            expired.push((aid, uname.to_string(), elapsed));
+        }
+    }
+
+    if expired.is_empty() {
+        return false;
+    }
+
+    for (aid, uname, elapsed) in expired {
+        let _ = engine.backend_mut().remove_generic(HS_ACTIVE, &aid);
+        if !uname.is_empty() {
+            let cur_users = engine.backend().list_generic(HS_USERS);
+            if let Some(mut u) = cur_users
+                .into_iter()
+                .find(|r| r.get("name").map(String::as_str) == Some(uname.as_str()))
+                && let Some(uid) = u.remove(".id")
+            {
+                let prev = u
+                    .get("uptime")
+                    .map(|s| parse_duration_secs(s))
+                    .unwrap_or(0);
+                let new_total = prev.saturating_add(elapsed);
+                u.insert("uptime".into(), format!("{new_total}s"));
+                let _ = engine.backend_mut().set_generic(HS_USERS, &uid, u);
+            }
+        }
+    }
+    true
+}
+
 /// Look up the MAC address for an IPv4 client from `/proc/net/arp`.
 pub fn lookup_arp_mac(ip: &str) -> String {
     let Ok(txt) = fs::read_to_string("/proc/net/arp") else {
@@ -204,6 +329,18 @@ pub fn authenticate_guest(
         let expected_pw = u.get("password").map(String::as_str).unwrap_or("");
         if expected_pw != password {
             return Err("Invalid username or password".into());
+        }
+        // [F-22] Enforce cumulative `limit-uptime` on login
+        let limit_uptime = u
+            .get("limit-uptime")
+            .map(|s| parse_duration_secs(s))
+            .unwrap_or(0);
+        let used_uptime = u
+            .get("uptime")
+            .map(|s| parse_duration_secs(s))
+            .unwrap_or(0);
+        if limit_uptime > 0 && used_uptime >= limit_uptime {
+            return Err("User uptime limit reached".into());
         }
         if let Some(req_ip) = u.get("address").filter(|s| !s.is_empty() && *s != "0.0.0.0")
             && req_ip != client_ip

@@ -442,6 +442,7 @@ fn handle_captive_portal_http<B: SystemBackend>(
                     if live {
                         let new_snap = g.backend().snapshot();
                         let _ = openros_firewall::apply_nftables(&new_snap);
+                        let _ = openros_engine::apply_qos_from_snapshot(&new_snap);
                     }
                     let html = openros_engine::hotspot::render_status_html(
                         &shown_user,
