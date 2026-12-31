@@ -347,6 +347,8 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
 Thank you to everyone who has contributed to **OpenROS-Rust**!
 
 - **[@AgungBahtiarr](https://github.com/AgungBahtiarr)** (Agung Bahtiar) — Low-memory 128 MB boot fix (initramfs LZMA2 dict & zram swap, [#5](https://github.com/dionipe/OpenROS-Rust/issues/5), [#6](https://github.com/dionipe/OpenROS-Rust/pull/6))
+- **[@iluser](https://github.com/iluser)** (ILWAN) — Hotspot `table inet openros_hotspot`, removal of `fib daddr`, and `CONFIG_NFT_FIB_*` kernel support ([#8](https://github.com/dionipe/OpenROS-Rust/pull/8))
+- **[@idpanyoet](https://github.com/idpanyoet)** (PanyOet) — MikroTik Android app compatibility (bare `7.3` version, Hotspot active count, Detect Internet defaults, [#11](https://github.com/dionipe/OpenROS-Rust/pull/11))
 
 [![Contributors](https://contrib.rocks/image?repo=dionipe/OpenROS-Rust)](https://github.com/dionipe/OpenROS-Rust/graphs/contributors)
 
