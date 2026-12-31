@@ -6,7 +6,7 @@
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
 [![Release](https://img.shields.io/badge/Release-v0.8.0-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
-**OpenROS-Rust** is a clean-room, high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly).
+**OpenROS-Rust** is a high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly). It is inspired by and compatible with [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS), and includes adapted schema data and a disk-creation script under the MIT License (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 > **Website & Dokumentasi Resmi**
 > - **Website**: https://dionipe.github.io/OpenROS-Rust
@@ -390,12 +390,18 @@ Thank you to everyone who has contributed to **OpenROS-Rust**!
 - **[@AgungBahtiarr](https://github.com/AgungBahtiarr)** (Agung Bahtiar) — Low-memory 128 MB boot fix (initramfs LZMA2 dict & zram swap, [#5](https://github.com/dionipe/OpenROS-Rust/issues/5), [#6](https://github.com/dionipe/OpenROS-Rust/pull/6))
 - **[@iluser](https://github.com/iluser)** (ILWAN) — Hotspot `table inet openros_hotspot`, removal of `fib daddr`, and `CONFIG_NFT_FIB_*` kernel support ([#8](https://github.com/dionipe/OpenROS-Rust/pull/8))
 - **[@idpanyoet](https://github.com/idpanyoet)** (PanyOet) — MikroTik Android app compatibility (bare `7.3` version, Hotspot active count, Detect Internet defaults, [#11](https://github.com/dionipe/OpenROS-Rust/pull/11)), WebFig login-flash & live Interfaces table fixes ([#12](https://github.com/dionipe/OpenROS-Rust/pull/12)), and detailed firewall boot validation report ([#9](https://github.com/dionipe/OpenROS-Rust/issues/9))
-- **[@AASHS25](https://github.com/AASHS25)** — `/interface ethernet monitor` SFP/SFP+/SFP28 DDM diagnostics (SFF-8472 decoder & `ethtool` generic-netlink reader, [#13](https://github.com/dionipe/OpenROS-Rust/pull/13))
+- **[@AASHS25](https://github.com/AASHS25)** — `/interface ethernet monitor` SFP/SFP+/SFP28 DDM diagnostics (SFF-8472 decoder & `ethtool` generic-netlink reader, [#13](https://github.com/dionipe/OpenROS-Rust/pull/13)), Clippy `is_multiple_of` cleanup ([#14](https://github.com/dionipe/OpenROS-Rust/pull/14)), and `rustls-pemfile` → `rustls-pki-types` TLS migration ([#15](https://github.com/dionipe/OpenROS-Rust/pull/15))
 
 [![Contributors](https://contrib.rocks/image?repo=dionipe/OpenROS-Rust)](https://github.com/dionipe/OpenROS-Rust/graphs/contributors)
 
 
 See [image/build.sh](image/build.sh), [image/build-all-extra-pkgs.sh](image/build-all-extra-pkgs.sh), and [image/kernel.config](image/kernel.config) for build options.
+
+## License & Attribution
+
+OpenROS-Rust is distributed under the **MIT License** — see [LICENSE](LICENSE).
+
+Portions of this repository (including `tools/create-data-disk.sh` and the compacted schema files in `crates/openros-model/src/data/`) are adapted from [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS) (`Copyright (c) 2026 OpenROS contributors`, MIT License), and several Rust modules reference its Python implementations for behavioral and wire-format compatibility. Full copyright notices and third-party attributions are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and bundled inside every release image at `/usr/share/doc/openros/`.
 
 ## Documentation & User Guide
 

@@ -591,6 +591,11 @@ elif [ -x /sbin/resizepart ]; then
     bundle_bin_with_libs /sbin/resizepart "$ROOTFS_DIR/sbin/resizepart"
 fi
 
+# Bundle LICENSE & THIRD_PARTY_NOTICES.md so binary distributions carry all required MIT notices
+mkdir -p "$ROOTFS_DIR/usr/share/doc/openros"
+[ -f "$ROOT/LICENSE" ] && cp "$ROOT/LICENSE" "$ROOTFS_DIR/usr/share/doc/openros/LICENSE"
+[ -f "$ROOT/THIRD_PARTY_NOTICES.md" ] && cp "$ROOT/THIRD_PARTY_NOTICES.md" "$ROOTFS_DIR/usr/share/doc/openros/THIRD_PARTY_NOTICES.md"
+
 # Generate embedded CycloneDX SBOM (/etc/openros/sbom.json) for WebFig System -> Security & CVE/KEV
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/scripts/cve_kev_audit.py" ]; then
     log "Generating embedded CycloneDX SBOM (/etc/openros/sbom.json)..."

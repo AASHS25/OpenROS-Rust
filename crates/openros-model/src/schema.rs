@@ -1,5 +1,6 @@
-//! RouterOS 7.24.8 schema & refusal loader compatible with OpenROS
+//! RouterOS 7.24.8 schema & refusal loader adapted from PawanOsman/OpenROS (MIT License):
 //! `openros_model.json` (519 menus) and `openros_refusals.json` (379 refusal tables).
+//! See `LICENSE` and `THIRD_PARTY_NOTICES.md` for full copyright and attribution notices.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;

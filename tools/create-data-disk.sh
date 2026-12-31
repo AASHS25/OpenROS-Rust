@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 OpenROS contributors
+# SPDX-License-Identifier: MIT
+# Adapted from https://github.com/PawanOsman/OpenROS (tools/create-data-disk.sh)
 # Rootless 128 MiB OPENROS-DATA ext4 data disk builder for QEMU/VM deployments.
 set -euo pipefail
 umask 077
