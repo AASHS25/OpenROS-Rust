@@ -446,6 +446,26 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <a href="https://hosmon.net">hosmon.net</a>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="25%">
+      <a href="https://www.kencengsolusindo.co.id" target="_blank">
+        <img src="sponsor/kencengsolusindo.png" alt="Kenceng Solusindo" height="60" />
+      </a>
+      <br />
+      <strong>Kenceng Solusindo</strong><br />
+      <a href="https://www.kencengsolusindo.co.id">kencengsolusindo.co.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://winartha.net.id" target="_blank">
+        <img src="sponsor/winartha.png" alt="WinArtha" height="60" />
+      </a>
+      <br />
+      <strong>WinArtha</strong><br />
+      <a href="https://winartha.net.id">winartha.net.id</a>
+    </td>
+    <td width="25%"></td>
+    <td width="25%"></td>
+  </tr>
 </table>
 
 ## Contributors
