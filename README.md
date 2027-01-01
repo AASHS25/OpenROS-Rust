@@ -437,7 +437,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>MAJUIN</strong><br />
       <a href="https://maintek.net.id">maintek.net.id</a>
     </td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://hosmon.net" target="_blank">
+        <img src="sponsor/hosmon.png" alt="HOSMON.NET" height="60" />
+      </a>
+      <br />
+      <strong>HOSMON.NET</strong><br />
+      <a href="https://hosmon.net">hosmon.net</a>
+    </td>
   </tr>
 </table>
 
