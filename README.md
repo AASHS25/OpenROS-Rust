@@ -463,7 +463,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>WinArtha</strong><br />
       <a href="https://winartha.net.id">winartha.net.id</a>
     </td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://cloudolt.id" target="_blank">
+        <img src="sponsor/cloudolt.png" alt="CloudOLT" height="60" />
+      </a>
+      <br />
+      <strong>CloudOLT</strong><br />
+      <a href="https://cloudolt.id">cloudolt.id</a>
+    </td>
     <td width="25%"></td>
   </tr>
 </table>
