@@ -528,7 +528,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>Pakaicloud</strong><br />
       <a href="https://pakaicloud.com">pakaicloud.com</a>
     </td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://lexxadata.net.id" target="_blank">
+        <img src="sponsor/lexxadata.png" alt="Lexxa Data" height="60" />
+      </a>
+      <br />
+      <strong>Lexxa Data</strong><br />
+      <a href="https://lexxadata.net.id">lexxadata.net.id</a>
+    </td>
     <td width="25%"></td>
   </tr>
 </table>
