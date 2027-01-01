@@ -226,9 +226,21 @@ async fn read_encrypted_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
 struct TerminalStream {
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     child: Arc<Mutex<Option<std::process::Child>>>,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl TerminalStream {
+    fn from_rx(
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            rx,
+            child: Arc::new(Mutex::new(None)),
+            cancel_flag: Some(cancel_flag),
+        }
+    }
+
     fn spawn(program: &str, args: &[String]) -> Result<Self, String> {
         use std::io::Read;
         use std::process::{Command, Stdio};
@@ -281,10 +293,14 @@ impl TerminalStream {
         Ok(Self {
             rx,
             child: child_arc,
+            cancel_flag: None,
         })
     }
 
     fn stop(&self) {
+        if let Some(ref flag) = self.cancel_flag {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Ok(mut g) = self.child.lock()
             && let Some(mut c) = g.take()
         {
@@ -430,7 +446,7 @@ impl SessionState {
     }
 }
 
-async fn handle_client<B: SystemBackend>(
+async fn handle_client<B: SystemBackend + 'static>(
     mut stream: TcpStream,
     engine: Arc<Mutex<Engine<B>>>,
     _auth: Arc<Mutex<AuthStore>>,
@@ -1185,7 +1201,7 @@ fn item_snapshot_for_path<B: SystemBackend>(
     Some(m)
 }
 
-fn list_objects_for_path<B: SystemBackend>(
+fn list_objects_for_path<B: SystemBackend + 'static>(
     session: &mut SessionState,
     path: &[u32],
     engine: &Arc<Mutex<Engine<B>>>,
@@ -1210,7 +1226,7 @@ fn list_objects_for_path<B: SystemBackend>(
     found_any.then_some(all_objs)
 }
 
-fn collect_subscription_events<B: SystemBackend>(
+fn collect_subscription_events<B: SystemBackend + 'static>(
     session: &mut SessionState,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> Vec<M2Message> {
@@ -1323,7 +1339,7 @@ fn collect_subscription_events<B: SystemBackend>(
     events
 }
 
-fn dispatch_message<B: SystemBackend>(
+fn dispatch_message<B: SystemBackend + 'static>(
     session: &mut SessionState,
     msg: &M2Message,
     engine: &Arc<Mutex<Engine<B>>>,
@@ -4651,7 +4667,7 @@ fn handle_ip_services<B: SystemBackend>(
     }
 }
 
-fn handle_terminal<B: SystemBackend>(
+fn handle_terminal<B: SystemBackend + 'static>(
     session: &mut SessionState,
     msg: &M2Message,
     cmd: u32,
@@ -4855,6 +4871,105 @@ fn handle_terminal<B: SystemBackend>(
                             let guard = engine.lock().expect("engine mutex poisoned");
                             guard.backend().backend_name() == "mock"
                         };
+                        if !is_mock
+                            && let Some(action) =
+                                openros_engine::packages::parse_update_stream_action(
+                                    trimmed, &chan.ctx,
+                                )
+                        {
+                            let (paths, mut st) = {
+                                let guard = engine.lock().expect("engine mutex poisoned");
+                                (guard.package_paths(), guard.package_update_state())
+                            };
+                            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let cancel_thr = Arc::clone(&cancel);
+                            let eng = Arc::clone(engine);
+                            let user = session.username.clone();
+                            std::thread::spawn(move || {
+                                let mut last_sent = String::new();
+                                let mut on_progress =
+                                    |s: &openros_engine::packages::PackageUpdateState| {
+                                        if s.status != last_sent {
+                                            last_sent = s.status.clone();
+                                            let _ = tx.send(
+                                                format!("  status: {}\r\n", s.status).into_bytes(),
+                                            );
+                                            let mut g = eng.lock().expect("engine mutex poisoned");
+                                            let _ = g.save_package_update_state(s);
+                                        }
+                                    };
+                                if action == "check" {
+                                    match openros_engine::packages::check_for_updates_with_progress(
+                                        &mut st,
+                                        &mut on_progress,
+                                    ) {
+                                        Ok(_) => {
+                                            let _ = tx.send(
+                                                format!(
+                                                    "  installed-version: {}\r\n     latest-version: {}\r\n",
+                                                    st.installed_version, st.latest_version
+                                                )
+                                                .into_bytes(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(
+                                                format!("\x1b[1;31merror:\x1b[0m {e}\r\n")
+                                                    .into_bytes(),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    let auto_install = action == "install";
+                                    let res =
+                                        openros_engine::packages::download_update_with_progress(
+                                            &paths,
+                                            &mut st,
+                                            Some(&cancel_thr),
+                                            &mut on_progress,
+                                        );
+                                    let mut g = eng.lock().expect("engine mutex poisoned");
+                                    let _ = g.save_package_update_state(&st);
+                                    match res {
+                                        Ok(p) if auto_install => {
+                                            let _ = tx.send(
+                                                format!("staged: {}\r\n", p.display()).into_bytes(),
+                                            );
+                                            match g.execute("/system package update install", &user)
+                                            {
+                                                Ok(out) => {
+                                                    let _ = tx.send(
+                                                        out.text
+                                                            .replace('\n', "\r\n")
+                                                            .into_bytes(),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(
+                                                        format!("\x1b[1;31merror:\x1b[0m {e}\r\n")
+                                                            .into_bytes(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(p) => {
+                                            let _ = tx.send(
+                                                format!("staged: {}\r\n", p.display()).into_bytes(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(
+                                                format!("\x1b[1;31merror:\x1b[0m {e}\r\n")
+                                                    .into_bytes(),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                            chan.active_stream = Some(TerminalStream::from_rx(rx, cancel));
+                            continue;
+                        }
                         if !is_mock
                             && let Some((program, args)) =
                                 openros_cli::parse_streaming_command(trimmed, &chan.ctx)

@@ -182,6 +182,7 @@ a{color:var(--accent);text-decoration:none}
 .kpi .k-sub{font-size:11px;color:var(--text-muted);margin-top:2px}
 .prog{height:6px;background:var(--bg-pill);border-radius:999px;overflow:hidden;margin-top:6px}
 .prog > i{display:block;height:100%;background:var(--accent);border-radius:999px;transition:width .3s}
+@keyframes pulse{0%,100%{opacity:.45}50%{opacity:1}}
 /* Form layout */
 .form-grid{display:grid;grid-template-columns:180px 1fr;gap:8px 14px;align-items:center;max-width:680px}
 .form-grid label{text-align:right;font-weight:500;color:var(--text-muted);font-size:12px}
@@ -1213,11 +1214,14 @@ const VIEWS = {
   'system/clock': { title:'System Clock', icon:'system', tabs:[{ id:'clk', label:'Clock', kind:'singleton', endpoint:'/rest/system/clock', fields:[{k:'time-zone-name',l:'Time Zone Name',def:'Asia/Jakarta'}]}] },
   'system/packages': {
     title:'Packages', icon:'system',
-    tabs:[{ id:'list', label:'Packages', endpoint:'/rest/system/package', readonly:true, cols:[
-      {k:'name',l:'Name'},{k:'version',l:'Version'},{k:'installed',l:'Installed'},{k:'build-time',l:'Build Time'},{k:'scheduled',l:'Scheduled'}
-    ]}],
+    tabs:[
+      { id:'list', label:'Packages', endpoint:'/rest/system/package', readonly:true, cols:[
+        {k:'name',l:'Name'},{k:'version',l:'Version'},{k:'installed',l:'Installed'},{k:'build-time',l:'Build Time'},{k:'scheduled',l:'Scheduled'}
+      ]},
+      { id:'update', label:'Check For Updates', kind:'pkg_update' }
+    ],
     actions:[
-      { label:'Check For Updates', fn:()=>quickExec('/system package update check-for-updates') },
+      { label:'Check For Updates', fn:()=>{ switchSubTab('update'); runPkgUpdateAction('check'); } },
       { label:'Reboot to Apply', danger:true, fn:()=>confirmExec('Reboot to apply scheduled packages?','/system reboot') }
     ],
     configs:[{ label:'Upload .orospkg in Files', fn:()=>navigate('files') }]
@@ -1792,6 +1796,8 @@ async function refreshCurrent(){
     }else if(tab.kind === 'resources'){
       await pollOverview();
       renderResourcesView();
+    }else if(tab.kind === 'pkg_update'){
+      await renderPkgUpdateView();
     }else if(tab.kind === 'license'){
       await renderLicenseView();
     }else if(tab.kind === 'quickset'){
@@ -2214,6 +2220,99 @@ function renderResourcesView(){
         </div>
       </div>
     </div>`;
+}
+
+let _pkgUpdateTimer = null;
+
+function stopPkgUpdatePolling(){
+  if(_pkgUpdateTimer){
+    clearInterval(_pkgUpdateTimer);
+    _pkgUpdateTimer = null;
+  }
+}
+
+async function renderPkgUpdateView(){
+  stopPkgUpdatePolling();
+  const pane = document.getElementById('content-pane');
+  const st = await api('GET', '/rest/system/package/update/status');
+  const ch = st.channel || 'stable';
+  const busy = !!st.busy || st.state === 2;
+  const pct = (typeof st.progress_pct === 'number') ? st.progress_pct : (busy ? null : 0);
+  const canDownload = !!st.download_available && st.state === 1 && !busy;
+  const barWidth = (pct !== null && pct > 0) ? pct : (busy ? 35 : 0);
+  const barStyle = busy && pct === null ? 'width:35%;opacity:.75;animation:pulse 1.2s infinite ease-in-out' : `width:${barWidth}%`;
+  const statusColor = String(st.status||'').startsWith('ERROR:') ? 'var(--danger)' : (busy ? 'var(--accent)' : 'var(--text-strong)');
+
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="grid-4" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))">
+        <div class="kpi"><div class="k-lbl">Installed Version</div><div class="k-val">${esc(st.installed_version || '-')}</div></div>
+        <div class="kpi"><div class="k-lbl">Latest Version</div><div class="k-val">${esc(st.latest_version || '-')}</div></div>
+        <div class="kpi"><div class="k-lbl">Channel</div><div class="k-val" style="font-size:15px">${esc(ch)}</div></div>
+        <div class="kpi"><div class="k-lbl">Progress</div><div class="k-val" id="pu-pct">${pct !== null && busy ? (pct + '%') : (busy ? '...' : (st.state===1?'Ready':'Idle'))}</div></div>
+      </div>
+      <div class="card">
+        <h3>System Package Update</h3>
+        <div class="form-grid" style="grid-template-columns:150px 1fr">
+          <label>Channel</label>
+          <select id="pu-channel">
+            ${['stable','long-term','testing','development'].map(c=>`<option value="${c}" ${c===ch?'selected':''}>${c}</option>`).join('')}
+          </select>
+          <label>Status</label>
+          <div>
+            <div id="pu-status" style="font-weight:600;color:${statusColor}">${esc(st.status || 'System is up to date')}</div>
+            <div class="prog" style="height:8px;margin-top:8px"><i id="pu-bar" style="${barStyle}"></i></div>
+          </div>
+        </div>
+        <div class="form-actions" style="flex-wrap:wrap">
+          <button class="btn primary" ${busy?'disabled':''} onclick="runPkgUpdateAction('check')">Check For Updates</button>
+          <button class="btn" ${canDownload?'':'disabled'} onclick="runPkgUpdateAction('download')">Download</button>
+          <button class="btn primary" ${canDownload?'':'disabled'} onclick="runPkgUpdateAction('install')">Download &amp; Install</button>
+          ${busy ? `<button class="btn danger" onclick="runPkgUpdateAction('cancel')">Cancel</button>` : ''}
+          <button class="btn" style="margin-left:auto" onclick="confirmExec('Reboot router to apply upgrade?','/system reboot')">Reboot</button>
+        </div>
+      </div>
+      ${st.changelog ? `<div class="card"><h3>Changelog</h3><pre class="code-area" style="min-height:140px;max-height:280px;overflow:auto;margin:0;white-space:pre-wrap">${esc(st.changelog)}</pre></div>` : ''}
+    </div>`;
+
+  if(busy){
+    _pkgUpdateTimer = setInterval(async ()=>{
+      if(currentViewId !== 'system/packages' || currentSubTabId !== 'update'){
+        stopPkgUpdatePolling();
+        return;
+      }
+      try{
+        const s = await api('GET', '/rest/system/package/update/status');
+        const stillBusy = !!s.busy || s.state === 2;
+        const stEl = document.getElementById('pu-status');
+        const barEl = document.getElementById('pu-bar');
+        const pctEl = document.getElementById('pu-pct');
+        if(stEl) stEl.textContent = s.status || '';
+        if(typeof s.progress_pct === 'number'){
+          if(barEl){ barEl.style.width = s.progress_pct + '%'; barEl.style.opacity = '1'; }
+          if(pctEl) pctEl.textContent = s.progress_pct + '%';
+        }
+        if(!stillBusy){
+          stopPkgUpdatePolling();
+          renderPkgUpdateView();
+        }
+      }catch(_){
+        stopPkgUpdatePolling();
+      }
+    }, 1000);
+  }
+}
+
+async function runPkgUpdateAction(action){
+  const chEl = document.getElementById('pu-channel');
+  const channel = chEl ? chEl.value : undefined;
+  try{
+    const r = await api('POST', '/rest/system/package/update/action', channel ? {action, channel} : {action});
+    toast(r.status || ('Update action: ' + action));
+    await renderPkgUpdateView();
+  }catch(e){
+    toast(e.message, true);
+  }
 }
 
 async function renderLicenseView(){

@@ -935,7 +935,7 @@ fn authorize_rest_request<B: SystemBackend>(
 }
 
 /// Handle a single REST / WebFig HTTP request against `engine` and `auth`.
-pub fn handle_http_request<B: SystemBackend>(
+pub fn handle_http_request<B: SystemBackend + 'static>(
     req: &HttpRequest,
     engine: &Arc<Mutex<Engine<B>>>,
     auth: &Arc<Mutex<AuthStore>>,
@@ -1790,6 +1790,185 @@ pub fn handle_http_request<B: SystemBackend>(
                 "attachment; filename=\"openros-cgnat-pba.csv\"".into(),
             )],
         };
+    }
+
+    // System -> Packages -> Check For Updates / Download / Install / Cancel (non-blocking with live progress)
+    if menu_path == "system/package/update/status" && req.method == "GET" {
+        let st = engine
+            .lock()
+            .expect("engine mutex poisoned")
+            .package_update_state();
+        let busy = openros_engine::packages::is_update_job_running();
+        let pct = openros_engine::packages::parse_status_percent(&st.status);
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "channel": st.channel,
+                "mode": st.mode,
+                "check_certificate": st.check_certificate,
+                "ip_version": st.ip_version,
+                "installed_version": st.installed_version,
+                "latest_version": st.latest_version,
+                "status": st.status,
+                "changelog": st.changelog,
+                "state": st.state,
+                "busy": busy,
+                "progress_pct": pct,
+                "download_available": !st.download_url.is_empty(),
+            }),
+        );
+    }
+
+    if menu_path == "system/package/update/action" && req.method == "POST" {
+        let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "expected JSON {\"action\":\"check|download|install|cancel\"}"}),
+            );
+        };
+        let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let req_channel = val
+            .get("channel")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| matches!(*s, "long-term" | "stable" | "testing" | "development"));
+
+        if action == "cancel" {
+            let _ = openros_engine::packages::cancel_active_update_job();
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut st = g.package_update_state();
+            st.state = 0;
+            st.status = "Cancelled".into();
+            let _ = g.save_package_update_state(&st);
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({"ok": true, "status": st.status, "state": st.state, "busy": false}),
+            );
+        }
+
+        if !matches!(action, "check" | "download" | "install") {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "unsupported action (use check, download, install, or cancel)"}),
+            );
+        }
+
+        let (paths, mut st, is_mock) = {
+            let mut g = engine.lock().expect("engine mutex poisoned");
+            let mut st = g.package_update_state();
+            if let Some(ch) = req_channel {
+                st.channel = ch.to_string();
+                let _ = g.save_package_update_state(&st);
+            }
+            (g.package_paths(), st, g.backend().backend_name() == "mock")
+        };
+
+        if is_mock {
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({"ok": true, "status": st.status, "state": st.state, "busy": false}),
+            );
+        }
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if openros_engine::packages::begin_update_job(Arc::clone(&cancel)) {
+            if action == "check" {
+                st.status = "finding out latest version...".into();
+            } else {
+                st.state = 2;
+                st.status = "starting download...".into();
+            }
+            {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let _ = g.save_package_update_state(&st);
+            }
+            let eng = Arc::clone(engine);
+            let act = action.to_string();
+            let user = actor.clone();
+            let mut job_st = st.clone();
+            std::thread::spawn(move || {
+                let _guard = openros_engine::packages::UpdateJobGuard;
+                let mut last_save =
+                    std::time::Instant::now() - std::time::Duration::from_secs(1);
+                let mut last_state = job_st.state;
+                let mut on_progress = |s: &openros_engine::packages::PackageUpdateState| {
+                    let phase_changed =
+                        s.state != last_state || !s.status.starts_with("downloading:");
+                    if phase_changed
+                        || last_save.elapsed() >= std::time::Duration::from_millis(400)
+                    {
+                        last_save = std::time::Instant::now();
+                        last_state = s.state;
+                        let mut g = eng.lock().expect("engine mutex poisoned");
+                        let _ = g.save_package_update_state(s);
+                    }
+                };
+                if act == "check" {
+                    if let Err(e) = openros_engine::packages::check_for_updates_with_progress(
+                        &mut job_st,
+                        &mut on_progress,
+                    ) {
+                        job_st.state = 0;
+                        job_st.status = if e.starts_with("ERROR:") {
+                            e
+                        } else {
+                            format!("ERROR: {e}")
+                        };
+                    }
+                    let mut g = eng.lock().expect("engine mutex poisoned");
+                    let _ = g.save_package_update_state(&job_st);
+                    g.record_log("system,info", format!("{user}: {}", job_st.status));
+                } else {
+                    let auto_install = act == "install";
+                    let res = openros_engine::packages::download_update_with_progress(
+                        &paths,
+                        &mut job_st,
+                        Some(&cancel),
+                        &mut on_progress,
+                    );
+                    let mut g = eng.lock().expect("engine mutex poisoned");
+                    let _ = g.save_package_update_state(&job_st);
+                    match res {
+                        Ok(_) if auto_install => {
+                            if let Err(e) = g.execute("/system package update install", &user) {
+                                job_st.state = 0;
+                                job_st.status = format!("ERROR: {e}");
+                                let _ = g.save_package_update_state(&job_st);
+                            }
+                        }
+                        Ok(_) => {
+                            g.record_log("system,info", format!("{user}: {}", job_st.status));
+                        }
+                        Err(e) => {
+                            if e != "Cancelled" {
+                                job_st.status = if e.starts_with("ERROR:") {
+                                    e
+                                } else {
+                                    format!("ERROR: {e}")
+                                };
+                                let _ = g.save_package_update_state(&job_st);
+                            }
+                            g.record_log("system,warning", format!("{user}: {}", job_st.status));
+                        }
+                    }
+                }
+            });
+        }
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "status": st.status,
+                "state": st.state,
+                "busy": true,
+            }),
+        );
     }
 
     // System -> Security & CVE/KEV (Embedded SBOM + Live OSV.dev & CISA KEV Correlator)
@@ -2858,7 +3037,7 @@ pub async fn handle_sstp_connection<S, B>(
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    B: SystemBackend,
+    B: SystemBackend + 'static,
 {
     let (enabled, default_profile, mtu) = {
         let g = engine.lock().expect("engine mutex poisoned");
@@ -2978,7 +3157,7 @@ async fn handle_conn<S, B>(
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    B: SystemBackend,
+    B: SystemBackend + 'static,
 {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -3069,7 +3248,7 @@ async fn write_http_chunk<S: AsyncWriteExt + Unpin>(stream: &mut S, data: &[u8])
     stream.flush().await
 }
 
-async fn handle_streaming_exec<B: SystemBackend, S: AsyncWriteExt + Unpin>(
+async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Unpin>(
     req: &HttpRequest,
     stream: &mut S,
     engine: &Arc<Mutex<Engine<B>>>,
@@ -3115,7 +3294,79 @@ async fn handle_streaming_exec<B: SystemBackend, S: AsyncWriteExt + Unpin>(
         let g = engine.lock().expect("engine mutex poisoned");
         g.backend().backend_name() == "mock"
     };
-    if !is_mock && let Some((program, args)) = openros_cli::parse_streaming_command(&cmd, &[]) {
+    if !is_mock
+        && let Some(action) = openros_engine::packages::parse_update_stream_action(&cmd, &[])
+    {
+        let is_check = action == "check";
+        let is_install = action == "install";
+        let (paths, mut st) = {
+            let g = engine.lock().expect("engine mutex poisoned");
+            (g.package_paths(), g.package_update_state())
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let eng = Arc::clone(engine);
+        let user = actor.clone();
+        std::thread::spawn(move || {
+            let mut last_sent = String::new();
+            let mut on_progress = |s: &openros_engine::packages::PackageUpdateState| {
+                if s.status != last_sent {
+                    last_sent = s.status.clone();
+                    let _ = tx.send(format!("  status: {}\n", s.status));
+                    let mut g = eng.lock().expect("engine mutex poisoned");
+                    let _ = g.save_package_update_state(s);
+                }
+            };
+            if is_check {
+                match openros_engine::packages::check_for_updates_with_progress(
+                    &mut st,
+                    &mut on_progress,
+                ) {
+                    Ok(_) => {
+                        let _ = tx.send(format!(
+                            "  installed-version: {}\n     latest-version: {}\n",
+                            st.installed_version, st.latest_version
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(format!("error: {e}\n"));
+                    }
+                }
+            } else {
+                let res = openros_engine::packages::download_update_with_progress(
+                    &paths,
+                    &mut st,
+                    None,
+                    &mut on_progress,
+                );
+                let mut g = eng.lock().expect("engine mutex poisoned");
+                let _ = g.save_package_update_state(&st);
+                match res {
+                    Ok(p) if is_install => {
+                        let _ = tx.send(format!("staged: {}\n", p.display()));
+                        match g.execute("/system package update install", &user) {
+                            Ok(out) => {
+                                let _ = tx.send(out.text);
+                            }
+                            Err(e) => {
+                                let _ = tx.send(format!("error: {e}\n"));
+                            }
+                        }
+                    }
+                    Ok(p) => {
+                        let _ = tx.send(format!("staged: {}\n", p.display()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(format!("error: {e}\n"));
+                    }
+                }
+            }
+        });
+        while let Some(line) = rx.recv().await {
+            if write_http_chunk(stream, line.as_bytes()).await.is_err() {
+                return Ok(());
+            }
+        }
+    } else if !is_mock && let Some((program, args)) = openros_cli::parse_streaming_command(&cmd, &[]) {
         use std::io::Read;
         use std::process::{Command, Stdio};
 
