@@ -151,9 +151,10 @@ done
 bundle_bin_with_libs() {
     local bin_path="$1"
     local dst_path="$2"
+    mkdir -p "$(dirname "$dst_path")"
     cp -L "$bin_path" "$dst_path"
     chmod +x "$dst_path"
-    for lib in $(ldd "$bin_path" | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}'); do
+    for lib in $({ ldd "$bin_path" 2>/dev/null || true; } | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}'); do
         if [ -f "$lib" ]; then
             mkdir -p "$ROOTFS_DIR$(dirname "$lib")"
             cp -L "$lib" "$ROOTFS_DIR$lib"
@@ -164,6 +165,25 @@ bundle_bin_with_libs() {
         cp -L /lib64/ld-linux-x86-64.so.2 "$ROOTFS_DIR/lib64/ld-linux-x86-64.so.2"
     fi
 }
+
+# Optionally bundle 4G/5G WWAN modem control tools (QMI / MBIM / usb_modeswitch) if installed on build host
+for pair in \
+    "qmicli:/usr/bin/qmicli" \
+    "qmi-network:/usr/bin/qmi-network" \
+    "mbimcli:/usr/bin/mbimcli" \
+    "mbim-network:/usr/bin/mbim-network" \
+    "usb_modeswitch:/usr/sbin/usb_modeswitch"; do
+    cmd="${pair%%:*}"
+    dst="${pair#*:}"
+    if p="$(command -v "$cmd" 2>/dev/null || true)" && [ -n "$p" ] && [ -x "$p" ]; then
+        bundle_bin_with_libs "$p" "$ROOTFS_DIR$dst"
+    fi
+done
+for proxy in /usr/libexec/qmi-proxy /usr/libexec/mbim-proxy /usr/lib/libqmi/qmi-proxy /usr/lib/libmbim/mbim-proxy; do
+    if [ -x "$proxy" ]; then
+        bundle_bin_with_libs "$proxy" "$ROOTFS_DIR$proxy"
+    fi
+done
 
 # Bundle nftables (nft + required shared libraries) for live kernel firewall & NAT
 if command -v nft >/dev/null 2>&1; then
