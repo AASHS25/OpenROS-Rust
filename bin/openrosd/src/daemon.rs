@@ -1054,8 +1054,9 @@ fn ssh_passwd_hash_for_user(u: &BTreeMap<String, String>) -> String {
         }
     }
     let pw = u.get("password").map(String::as_str).unwrap_or("");
-    if pw.is_empty() {
-        return String::new();
+    if pw.is_empty() || openros_auth::is_locked_password(pw) {
+        // OR-01 / OR-15: Disable SSH password login while permitting SSH public-key auth.
+        return "*".to_string();
     }
     if openros_auth::is_crypt_hash(pw) {
         return pw.to_string();
@@ -2776,7 +2777,7 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                     if let Some(secs) = guard.is_ip_locked(console_key) {
                         Err(format!("too many failed login attempts (retry in {secs}s)"))
                     } else {
-                        match guard.authenticate(&req.actor, &req.line, openros_auth::Policy::Read)
+                        match guard.authenticate(&req.actor, &req.line, openros_auth::Policy::Local)
                         {
                             Ok(canonical) => {
                                 guard.record_login_success(console_key);
@@ -3190,7 +3191,15 @@ mod tests {
 
         let mut empty = BTreeMap::new();
         empty.insert("password".into(), String::new());
-        assert_eq!(ssh_passwd_hash_for_user(&empty), "");
+        assert_eq!(
+            ssh_passwd_hash_for_user(&empty),
+            "*",
+            "OR-01: blank password must lock SSH password login while permitting pubkey auth"
+        );
+
+        let mut locked = BTreeMap::new();
+        locked.insert("password".into(), "!".into());
+        assert_eq!(ssh_passwd_hash_for_user(&locked), "*");
     }
 
     #[test]

@@ -236,16 +236,25 @@ impl<B: SystemBackend> Engine<B> {
         id: &str,
         mut fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
-        if table == "user" && fields.contains_key("password") {
-            let uname = fields.get("name").cloned().unwrap_or_else(|| {
-                self.backend
-                    .list_generic("user")
-                    .into_iter()
-                    .find(|r| r.get(".id").map(String::as_str) == Some(id))
-                    .and_then(|r| r.get("name").cloned())
-                    .unwrap_or_default()
-            });
-            protect_user_credentials(&uname, &mut fields);
+        if table == "user" {
+            let disabling = fields.get("disabled").map(String::as_str) == Some("yes");
+            let demoting = fields
+                .get("group")
+                .is_some_and(|g| !self.is_full_policy_group(g));
+            if disabling || demoting {
+                self.ensure_active_full_admin_remains(&[id.to_string()])?;
+            }
+            if fields.contains_key("password") {
+                let uname = fields.get("name").cloned().unwrap_or_else(|| {
+                    self.backend
+                        .list_generic("user")
+                        .into_iter()
+                        .find(|r| r.get(".id").map(String::as_str) == Some(id))
+                        .and_then(|r| r.get("name").cloned())
+                        .unwrap_or_default()
+                });
+                protect_user_credentials(&uname, &mut fields);
+            }
         }
         self.backend.set_generic(table, id, fields)?;
         self.bump_revision();
@@ -284,7 +293,46 @@ impl<B: SystemBackend> Engine<B> {
         migrated
     }
 
+    fn is_full_policy_group(&self, group_name: &str) -> bool {
+        if group_name == "full" {
+            return true;
+        }
+        self.backend
+            .list_generic("user/group")
+            .into_iter()
+            .find(|g| g.get("name").map(String::as_str) == Some(group_name))
+            .and_then(|g| g.get("policy").cloned())
+            .is_some_and(|p| p.split(',').map(str::trim).any(|tok| tok == "policy"))
+    }
+
+    /// Ensure at least one enabled user with `policy` privilege remains after removing,
+    /// disabling, or demoting the users identified by `affected_targets` (`.id` or `name`).
+    fn ensure_active_full_admin_remains(&self, affected_targets: &[String]) -> Result<(), String> {
+        let rows = self.backend.list_generic("user");
+        let remaining_full = rows
+            .iter()
+            .filter(|r| {
+                let id = r.get(".id").map(String::as_str).unwrap_or("");
+                let name = r.get("name").map(String::as_str).unwrap_or("");
+                let affected = affected_targets.iter().any(|t| t == id || t == name);
+                if affected {
+                    return false;
+                }
+                let disabled = r.get("disabled").map(String::as_str) == Some("yes");
+                let group = r.get("group").map(String::as_str).unwrap_or("");
+                !disabled && self.is_full_policy_group(group)
+            })
+            .count();
+        if remaining_full == 0 {
+            return Err("cannot remove or disable the last active full administrator".into());
+        }
+        Ok(())
+    }
+
     pub fn remove_generic_entry(&mut self, table: &str, id: &str) -> Result<(), String> {
+        if table == "user" {
+            self.ensure_active_full_admin_remains(&[id.to_string()])?;
+        }
         self.backend.remove_generic(table, id)?;
         self.bump_revision();
         self.persist_if_enabled()?;
@@ -8288,20 +8336,30 @@ impl<B: SystemBackend> Engine<B> {
                 {
                     return Err(format!("user '{name}' already exists"));
                 }
+                let raw_pw = kv.get("password").cloned().unwrap_or_default();
+                let is_passwordless =
+                    raw_pw.is_empty() || openros_auth::is_locked_password(&raw_pw);
                 let mut fields = BTreeMap::new();
                 fields.insert("name".into(), name.clone());
                 fields.insert("group".into(), group);
+                // OR-14: A user created without a password (e.g. via `/import` of an `/export`)
+                // must have a locked password and start disabled so it can never log in blank.
                 fields.insert(
                     "password".into(),
-                    kv.get("password").cloned().unwrap_or_default(),
+                    if is_passwordless {
+                        openros_auth::LOCKED_PASSWORD_HASH.to_string()
+                    } else {
+                        raw_pw
+                    },
                 );
                 protect_user_credentials(&name, &mut fields);
                 fields.insert(
                     "disabled".into(),
-                    if kv
-                        .get("disabled")
-                        .and_then(|v| Value::parse_bool(v))
-                        .unwrap_or(false)
+                    if is_passwordless
+                        || kv
+                            .get("disabled")
+                            .and_then(|v| Value::parse_bool(v))
+                            .unwrap_or(false)
                     {
                         "yes"
                     } else {
@@ -8334,6 +8392,13 @@ impl<B: SystemBackend> Engine<B> {
                     let b = Value::parse_bool(&dis)
                         .ok_or_else(|| format!("invalid boolean '{dis}'"))?;
                     updates.insert("disabled".into(), if b { "yes" } else { "no" }.into());
+                }
+                if updates.get("disabled").map(String::as_str) == Some("yes")
+                    || updates
+                        .get("group")
+                        .is_some_and(|g| !self.is_full_policy_group(g))
+                {
+                    self.ensure_active_full_admin_remains(&targets)?;
                 }
                 for t in targets {
                     let mut row_updates = updates.clone();
@@ -10374,6 +10439,9 @@ impl<B: SystemBackend> Engine<B> {
             (path, "remove") => {
                 let rows = self.backend.list_generic(path);
                 let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                if path == "user" {
+                    self.ensure_active_full_admin_remains(&targets)?;
+                }
                 for t in targets {
                     self.backend.remove_generic(path, &t)?;
                 }
@@ -10398,6 +10466,9 @@ impl<B: SystemBackend> Engine<B> {
             (path, "disable") => {
                 let rows = self.backend.list_generic(path);
                 let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                if path == "user" {
+                    self.ensure_active_full_admin_remains(&targets)?;
+                }
                 let mut upd = BTreeMap::new();
                 upd.insert("disabled".into(), "yes".into());
                 for t in targets {
@@ -10807,7 +10878,7 @@ impl<B: SystemBackend> Engine<B> {
                     if tbl == "user" && r.get("name").map(String::as_str) == Some("admin") {
                         continue;
                     }
-                    let parts: Vec<String> = r
+                    let mut parts: Vec<String> = r
                         .iter()
                         .filter(|(k, v)| {
                             !k.starts_with('.')
@@ -10815,16 +10886,26 @@ impl<B: SystemBackend> Engine<B> {
                                 && !(tbl == "user"
                                     && matches!(
                                         k.as_str(),
-                                        "password" | "winbox-verifier" | "ssh-hash"
+                                        "password" | "winbox-verifier" | "ssh-hash" | "disabled"
                                     ))
                         })
                         .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                         .collect();
+                    if tbl == "user" {
+                        // OR-14: Passwords are never exported; mark exported users disabled
+                        // so importing them never creates active passwordless accounts.
+                        parts.push("disabled=yes".into());
+                    }
                     if !parts.is_empty() {
                         section.push_str(&format!("add {}\n", parts.join(" ")));
                     }
                 }
                 if !section.is_empty() {
+                    if tbl == "user" {
+                        out.push_str(
+                            "# Note: exported users omit passwords and are disabled until passwords are set\n",
+                        );
+                    }
                     out.push_str(&format!("{header}\n{section}"));
                 }
             }
@@ -15131,17 +15212,21 @@ pub fn service_allows_peer(
 pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
     if let Some(raw_pw) = fields.get("password").cloned() {
         let was_hashed = openros_auth::is_stored_password_hash(&raw_pw);
+        let was_locked = openros_auth::is_locked_password(&raw_pw);
         let (stored_hash, verifier_opt) = openros_auth::prepare_user_credentials(username, &raw_pw);
         fields.insert("password".into(), stored_hash);
         if let Some(verifier) = verifier_opt {
             fields.insert("winbox-verifier".into(), verifier);
+        } else if was_locked || raw_pw.is_empty() {
+            fields.remove("winbox-verifier");
         }
-        if was_hashed {
+        if was_locked || raw_pw.is_empty() {
+            // `*` disables SSH password login while still allowing SSH public-key authentication.
+            fields.insert("ssh-hash".into(), "*".into());
+        } else if was_hashed {
             if openros_auth::is_crypt_hash(&raw_pw) {
                 fields.insert("ssh-hash".into(), raw_pw);
             }
-        } else if raw_pw.is_empty() {
-            fields.insert("ssh-hash".into(), String::new());
         } else {
             fields.insert(
                 "ssh-hash".into(),
@@ -16500,5 +16585,98 @@ mod tests {
             openros_qos::simple_queue_upload_fwmark(0)
         );
         assert!(nft.contains(&expected), "missing {expected} in nft output");
+    }
+
+    #[test]
+    fn or01_cannot_remove_or_disable_last_active_full_admin() {
+        let mut engine = Engine::new(MockBackend::new());
+        assert!(
+            engine.execute("/user remove admin", "admin").is_err(),
+            "must not allow removing the last active full admin"
+        );
+        assert!(
+            engine.execute("/user disable admin", "admin").is_err(),
+            "must not allow disabling the last active full admin"
+        );
+        assert!(
+            engine
+                .execute("/user set admin disabled=yes", "admin")
+                .is_err(),
+            "must not allow disabling last active full admin via set"
+        );
+
+        // Adding a second active full admin allows disabling the first, but not both
+        engine
+            .execute("/user add name=ops group=full password=OpsSecret123!", "admin")
+            .unwrap();
+        engine.execute("/user disable admin", "ops").unwrap();
+        assert!(
+            engine.execute("/user remove ops", "ops").is_err(),
+            "must not allow removing the remaining active full admin"
+        );
+    }
+
+    #[test]
+    fn or14_export_import_user_without_password_is_disabled_and_locked() {
+        let mut src = Engine::new(MockBackend::new());
+        src.execute(
+            "/user add name=ops group=full password=Kuat-Sekali-99",
+            "admin",
+        )
+        .unwrap();
+        let exported = src.export_all();
+        assert!(
+            exported.contains("name=ops"),
+            "export should include user ops"
+        );
+        assert!(
+            !exported.contains("Kuat-Sekali-99"),
+            "export must not leak plaintext password"
+        );
+
+        // Import exported lines into a fresh engine
+        let mut dst = Engine::new(MockBackend::new());
+        let mut ctx = String::new();
+        for raw in exported.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('/') {
+                ctx = line.to_string();
+                continue;
+            }
+            if ctx == "/user" {
+                let cmd = format!("{ctx} {line}");
+                dst.execute(&cmd, "admin").unwrap();
+            }
+        }
+
+        let ops_row = dst
+            .backend()
+            .list_generic("user")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("ops"))
+            .expect("ops user imported");
+        assert_eq!(
+            ops_row.get("disabled").map(String::as_str),
+            Some("yes"),
+            "imported passwordless user must be disabled"
+        );
+        assert_eq!(
+            ops_row.get("password").map(String::as_str),
+            Some("!"),
+            "imported passwordless user must have locked password"
+        );
+
+        // Even if re-enabled without setting a password, blank login must fail
+        dst.execute("/user enable ops", "admin").unwrap();
+        let mut auth = openros_auth::AuthStore::with_admin_password("adminpw");
+        auth.sync_from_tables(
+            &dst.backend().list_generic("user/group"),
+            &dst.backend().list_generic("user"),
+        );
+        assert!(auth.authenticate("ops", "", openros_auth::Policy::RestApi).is_err());
+        assert!(auth.authenticate("ops", "", openros_auth::Policy::Local).is_err());
     }
 }

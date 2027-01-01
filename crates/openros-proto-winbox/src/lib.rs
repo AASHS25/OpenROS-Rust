@@ -59,11 +59,17 @@ impl WinboxCredentials {
         let mut store = Self {
             accounts: BTreeMap::new(),
         };
-        store.set_user("admin", password);
+        if !password.is_empty() && !openros_auth::is_locked_password(password) {
+            store.set_user("admin", password);
+        }
         store
     }
 
     pub fn set_user(&mut self, username: &str, password: &str) {
+        if password.is_empty() || openros_auth::is_locked_password(password) {
+            self.accounts.remove(username);
+            return;
+        }
         let mut salt = [0u8; 16];
         fill_random(&mut salt);
         let xg = make_validator(username, password, &salt);
@@ -96,13 +102,17 @@ impl WinboxCredentials {
             let Some(name) = u.get("name") else {
                 continue;
             };
+            let pass = u.get("password").map(String::as_str).unwrap_or("");
+            // OR-01 / OR-15: Never allow blank or locked passwords over WinBox.
+            if pass.is_empty() || openros_auth::is_locked_password(pass) {
+                continue;
+            }
             if let Some(verifier) = u.get("winbox-verifier")
                 && let Some((salt, xg)) = openros_auth::winbox_srp::decode_winbox_verifier(verifier)
             {
                 next.insert(name.clone(), (salt, xg));
                 continue;
             }
-            let pass = u.get("password").map(String::as_str).unwrap_or("");
             if openros_auth::is_stored_password_hash(pass) {
                 // One-way password hash without a WinBox verifier yet; do not treat the hash
                 // string itself as the user's password.
@@ -5986,8 +5996,10 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
         let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
-        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("")));
-        let creds = Arc::new(Mutex::new(WinboxCredentials::with_admin_password("")));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("testpass123")));
+        let creds = Arc::new(Mutex::new(WinboxCredentials::with_admin_password(
+            "testpass123",
+        )));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -6013,7 +6025,7 @@ mod tests {
         let salt = &s0_rep[33..49];
 
         // Client EC-SRP5 stage 1
-        let i_priv = password_validator_priv("admin", "", salt);
+        let i_priv = password_validator_priv("admin", "testpass123", salt);
         let i_int = BigUint::from_bytes_be(&i_priv);
         let (xg_cli, _) = to_montgomery(&ec_mul(&i_int, &generator_g()).unwrap());
         let w_b_pt = lift_x(&BigUint::from_bytes_be(x_w_b), x_w_b_par).unwrap();
@@ -6089,8 +6101,10 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
-            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("")));
-            let creds = Arc::new(Mutex::new(WinboxCredentials::with_admin_password("")));
+            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("testpass123")));
+            let creds = Arc::new(Mutex::new(WinboxCredentials::with_admin_password(
+                "testpass123",
+            )));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let srv_task = tokio::spawn(serve_listener(listener, engine, auth, creds));
@@ -6103,7 +6117,11 @@ mod tests {
             s0_body.push(x_w_a_par);
             send_handshake_packet(&mut stream, &s0_body).await.unwrap();
             let s0_rep = read_handshake_packet(&mut stream).await.unwrap();
-            let i_int = BigUint::from_bytes_be(&password_validator_priv("admin", "", &s0_rep[33..49]));
+            let i_int = BigUint::from_bytes_be(&password_validator_priv(
+                "admin",
+                "testpass123",
+                &s0_rep[33..49],
+            ));
             let (xg_cli, _) = to_montgomery(&ec_mul(&i_int, &generator_g()).unwrap());
             let w_b_pt = lift_x(&BigUint::from_bytes_be(&s0_rep[..32]), s0_rep[32]).unwrap();
             let pub_b = ec_add(Some(&w_b_pt), Some(&ec_neg(&redp1(&xg_cli, 0)))).unwrap();
@@ -9280,5 +9298,46 @@ mod tests {
             Some("fd00::".parse().unwrap())
         );
         assert_eq!(msgs[2].get_u32(0x04), Some(64));
+    }
+
+    #[test]
+    fn or01_winbox_rejects_blank_and_locked_password_accounts() {
+        let creds_default = WinboxCredentials::with_admin_password("");
+        assert!(
+            creds_default.lookup("admin").is_none(),
+            "blank admin password must not be accepted by WinBox"
+        );
+
+        let mut creds = WinboxCredentials::with_admin_password("initialpw");
+        assert!(creds.lookup("admin").is_some());
+
+        let mut blank_user = BTreeMap::new();
+        blank_user.insert("name".into(), "admin".into());
+        blank_user.insert("password".into(), String::new());
+        blank_user.insert("disabled".into(), "no".into());
+
+        let mut locked_user = BTreeMap::new();
+        locked_user.insert("name".into(), "ops".into());
+        locked_user.insert("password".into(), "!".into());
+        locked_user.insert("disabled".into(), "no".into());
+
+        let mut valid_user = BTreeMap::new();
+        valid_user.insert("name".into(), "noc".into());
+        valid_user.insert("password".into(), "StrongPass123!".into());
+        valid_user.insert("disabled".into(), "no".into());
+
+        creds.sync_from_users(&[blank_user, locked_user, valid_user]);
+        assert!(
+            creds.lookup("admin").is_none(),
+            "blank-password user must be excluded from WinBox credentials"
+        );
+        assert!(
+            creds.lookup("ops").is_none(),
+            "locked-password user must be excluded from WinBox credentials"
+        );
+        assert!(
+            creds.lookup("noc").is_some(),
+            "user with non-empty password must be present in WinBox credentials"
+        );
     }
 }

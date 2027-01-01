@@ -853,7 +853,7 @@ fn prompt_console_login(config_path: Option<&str>) -> Option<String> {
                         &eng.backend().list_generic("user/group"),
                         &eng.backend().list_generic("user"),
                     );
-                    store.authenticate(username, password, openros_auth::Policy::Read)
+                    store.authenticate(username, password, openros_auth::Policy::Local)
                 })
             }
         };

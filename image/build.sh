@@ -639,7 +639,7 @@ fi
 # Minimal /etc files for Dropbear SSH + BusyBox (root UID 0 locked; RouterOS users use UID 1000+)
 cat > "$ROOTFS_DIR/etc/passwd" <<'EOF'
 root:!:0:0:root:/root:/sbin/nologin
-admin::1000:1000:OpenROS Administrator:/run/openros-ssh/admin:/bin/openrosd-ssh-shell
+admin:*:1000:1000:OpenROS Administrator:/run/openros-ssh/admin:/bin/openrosd-ssh-shell
 EOF
 cat > "$ROOTFS_DIR/etc/group" <<'EOF'
 root:x:0:
@@ -983,15 +983,12 @@ if [ -x /usr/lib/ipsec/charon ]; then
     ) &
 fi
 
-# Start Dropbear SSH server (TCP 22): always disallow root login (-w); disable blank passwords once admin password is set
+# Start Dropbear SSH server (TCP 22): always disallow root login (-w) and never allow blank passwords
 if [ -x /sbin/dropbear ]; then
     (
         set_oom_adj -500
         while true; do
             DB_FLAGS="-F -E -R -w -p 22"
-            if [ ! -f /rw/etc/openros/.admin-password-set ]; then
-                DB_FLAGS="$DB_FLAGS -B"
-            fi
             /sbin/dropbear $DB_FLAGS >/run/openros-ssh.log 2>&1 || true
             sleep 2
         done

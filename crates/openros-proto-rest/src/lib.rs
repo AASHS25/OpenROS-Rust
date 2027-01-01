@@ -934,6 +934,112 @@ fn authorize_rest_request<B: SystemBackend>(
     Ok(actor)
 }
 
+fn normalize_host_header(raw: &str) -> (String, Option<&str>) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((ipv6, after)) = rest.split_once(']')
+    {
+        let port = after.strip_prefix(':');
+        return (ipv6.to_ascii_lowercase(), port);
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return (host.to_ascii_lowercase(), Some(port));
+    }
+    (trimmed.to_ascii_lowercase(), None)
+}
+
+/// OR-01 / W2-23: Reject DNS-rebinding `Host` headers and cross-origin `Origin` mismatches.
+fn validate_host_and_origin<B: SystemBackend>(
+    req: &HttpRequest,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> Result<(), HttpResponse> {
+    let host_raw = req.headers.get("host").map(String::as_str);
+    let origin_raw = req.headers.get("origin").map(String::as_str);
+
+    if let Some(origin) = origin_raw {
+        let origin_host_port = origin
+            .trim()
+            .strip_prefix("http://")
+            .or_else(|| origin.trim().strip_prefix("https://"))
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if origin_host_port.is_empty() {
+            return Err(HttpResponse::json(
+                403,
+                "Forbidden",
+                &json!({"error": 403, "message": "invalid Origin header"}),
+            ));
+        }
+        if let Some(host_hdr) = host_raw {
+            let (oh, op) = normalize_host_header(origin_host_port);
+            let (hh, hp) = normalize_host_header(host_hdr);
+            fn norm_port(p: Option<&str>) -> Option<&str> {
+                match p {
+                    Some("80") | Some("443") | None => None,
+                    other => other,
+                }
+            }
+            if oh != hh || norm_port(op) != norm_port(hp) {
+                return Err(HttpResponse::json(
+                    403,
+                    "Forbidden",
+                    &json!({"error": 403, "message": "Origin does not match Host"}),
+                ));
+            }
+        }
+    }
+
+    if let Some(host_hdr) = host_raw {
+        let (host_only, _) = normalize_host_header(host_hdr);
+        if host_only.is_empty() {
+            return Err(HttpResponse::json(
+                403,
+                "Forbidden",
+                &json!({"error": 403, "message": "empty Host header"}),
+            ));
+        }
+        let is_ip = host_only.parse::<std::net::IpAddr>().is_ok();
+        let is_local = host_only == "localhost" || host_only.ends_with(".localhost");
+        if !is_ip && !is_local {
+            let allowed_name = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                let ident = guard.identity().to_ascii_lowercase();
+                let matches_ident = !ident.is_empty()
+                    && (host_only == ident
+                        || host_only == format!("{ident}.local")
+                        || host_only == format!("{ident}.lan"));
+                let matches_dns = guard
+                    .backend()
+                    .list_dns_static()
+                    .into_iter()
+                    .any(|d| d.name.eq_ignore_ascii_case(&host_only));
+                let matches_hs = guard
+                    .backend()
+                    .list_generic(openros_engine::hotspot::HS_PROFILES)
+                    .into_iter()
+                    .any(|p| {
+                        p.get("dns-name")
+                            .is_some_and(|n| !n.is_empty() && n.eq_ignore_ascii_case(&host_only))
+                    });
+                matches_ident || matches_dns || matches_hs
+            };
+            if !allowed_name {
+                return Err(HttpResponse::json(
+                    403,
+                    "Forbidden",
+                    &json!({"error": 403, "message": "invalid Host header"}),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Handle a single REST / WebFig HTTP request against `engine` and `auth`.
 pub fn handle_http_request<B: SystemBackend + 'static>(
     req: &HttpRequest,
@@ -963,6 +1069,10 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
             "Not Found",
             &json!({"error": 404, "message": "not found"}),
         );
+    }
+
+    if let Err(resp) = validate_host_and_origin(req, engine) {
+        return resp;
     }
 
     let is_write = !matches!(req.method.as_str(), "GET" | "HEAD");
@@ -2175,6 +2285,13 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "admin".into());
         let hs_pass = fields.get("admin_password").cloned().unwrap_or_default();
+        if hs_pass.trim().is_empty() {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "admin_password is required for hotspot setup and cannot be blank"}),
+            );
+        }
         let masquerade = fields.get("masquerade").map(String::as_str) != Some("no");
 
         let mut g = engine.lock().expect("engine mutex poisoned");
@@ -4741,6 +4858,107 @@ mod tests {
                 .len(),
             0,
             "GET must never create firewall address-list entries"
+        );
+    }
+
+    #[test]
+    fn or01_rest_rejects_blank_password_and_dns_rebinding_host_origin() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth_blank = Arc::new(Mutex::new(AuthStore::with_admin_password("")));
+
+        // 1. Blank admin password must be rejected over REST (401)
+        let mut hdrs_blank = BTreeMap::new();
+        hdrs_blank.insert("authorization".into(), "Basic YWRtaW46".into()); // admin:
+        hdrs_blank.insert("host".into(), "192.168.88.1".into());
+        let req_blank = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/system/identity".into(),
+            headers: hdrs_blank,
+            body: Vec::new(),
+        };
+        let resp_blank = handle_http_request(&req_blank, &engine, &auth_blank);
+        assert_eq!(
+            resp_blank.status, 401,
+            "blank admin password must be rejected over REST"
+        );
+
+        // 2. DNS rebinding: untrusted Host header must be rejected (403)
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+        let mut hdrs_evil_host = BTreeMap::new();
+        hdrs_evil_host.insert("authorization".into(), "Basic YWRtaW46cHcxMjM=".into()); // admin:pw123
+        hdrs_evil_host.insert("host".into(), "evil.example".into());
+        hdrs_evil_host.insert("origin".into(), "http://evil.example".into());
+        let req_evil = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/system/identity".into(),
+            headers: hdrs_evil_host,
+            body: Vec::new(),
+        };
+        assert_eq!(
+            handle_http_request(&req_evil, &engine, &auth).status,
+            403,
+            "untrusted Host header (DNS rebinding) must be rejected with 403"
+        );
+
+        // 3. Cross-origin mismatch between Origin and Host must be rejected (403)
+        let mut hdrs_mismatch = BTreeMap::new();
+        hdrs_mismatch.insert("authorization".into(), "Basic YWRtaW46cHcxMjM=".into());
+        hdrs_mismatch.insert("host".into(), "192.168.88.1".into());
+        hdrs_mismatch.insert("origin".into(), "http://evil.example".into());
+        let req_mismatch = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/system/identity".into(),
+            headers: hdrs_mismatch,
+            body: Vec::new(),
+        };
+        assert_eq!(
+            handle_http_request(&req_mismatch, &engine, &auth).status,
+            403,
+            "Origin not matching Host must be rejected with 403"
+        );
+
+        // 4. Legitimate IP Host + matching Origin succeeds (200)
+        let mut hdrs_ok = BTreeMap::new();
+        hdrs_ok.insert("authorization".into(), "Basic YWRtaW46cHcxMjM=".into());
+        hdrs_ok.insert("host".into(), "192.168.88.1".into());
+        hdrs_ok.insert("origin".into(), "http://192.168.88.1".into());
+        let req_ok = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/system/identity".into(),
+            headers: hdrs_ok,
+            body: Vec::new(),
+        };
+        assert_eq!(handle_http_request(&req_ok, &engine, &auth).status, 200);
+    }
+
+    #[test]
+    fn or50_hotspot_setup_rejects_blank_admin_password() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), "Basic YWRtaW46cHcxMjM=".into());
+        hdrs.insert("content-type".into(), "application/json".into());
+
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/rest/ip/hotspot/setup".into(),
+            headers: hdrs,
+            body: br#"{"interface":"ether1","local_address":"10.5.50.1/24","address_pool":"10.5.50.2-10.5.50.254"}"#.to_vec(),
+        };
+        let resp = handle_http_request(&req, &engine, &auth);
+        assert_eq!(
+            resp.status, 400,
+            "hotspot setup without admin_password must return 400"
+        );
+        assert!(
+            engine
+                .lock()
+                .unwrap()
+                .backend()
+                .list_generic(openros_engine::hotspot::HS_USERS)
+                .is_empty(),
+            "no blank-password hotspot user may be created"
         );
     }
 }
