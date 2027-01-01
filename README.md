@@ -511,7 +511,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>RoosterCorp</strong><br />
       <a href="https://roostercorp.id">roostercorp.id</a>
     </td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://pakaicloud.com" target="_blank">
+        <img src="sponsor/pakaicloud.png" alt="Pakaicloud" height="60" />
+      </a>
+      <br />
+      <strong>Pakaicloud</strong><br />
+      <a href="https://pakaicloud.com">pakaicloud.com</a>
+    </td>
     <td width="25%"></td>
     <td width="25%"></td>
   </tr>
