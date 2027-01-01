@@ -488,7 +488,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>CloudOLT</strong><br />
       <a href="https://cloudolt.id">cloudolt.id</a>
     </td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://armeda.id" target="_blank">
+        <img src="sponsor/armeda.png" alt="ARMEDA - PT. Arus Media Data" height="60" />
+      </a>
+      <br />
+      <strong>ARMEDA</strong><br />
+      <a href="https://armeda.id">armeda.id</a>
+    </td>
   </tr>
 </table>
 
