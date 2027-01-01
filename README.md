@@ -536,7 +536,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>Lexxa Data</strong><br />
       <a href="https://lexxadata.net.id">lexxadata.net.id</a>
     </td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://paymenku.com" target="_blank">
+        <img src="sponsor/paymenku.png" alt="Paymenku" height="60" />
+      </a>
+      <br />
+      <strong>Paymenku</strong><br />
+      <a href="https://paymenku.com">paymenku.com</a>
+    </td>
   </tr>
 </table>
 
