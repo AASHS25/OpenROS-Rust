@@ -2847,6 +2847,26 @@ pub mod native {
             self.shadow
                 .add_dns_static(name, address, record_type, comment)
         }
+        fn add_dns_static_ex(
+            &mut self,
+            name: String,
+            address: String,
+            record_type: String,
+            comment: String,
+            forward_to: String,
+            match_subdomain: bool,
+            regexp: String,
+        ) -> Result<String, String> {
+            self.shadow.add_dns_static_ex(
+                name,
+                address,
+                record_type,
+                comment,
+                forward_to,
+                match_subdomain,
+                regexp,
+            )
+        }
         fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String> {
             self.shadow.remove_dns_static(id_or_index)
         }
