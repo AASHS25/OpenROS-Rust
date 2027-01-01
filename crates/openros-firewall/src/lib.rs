@@ -2287,7 +2287,7 @@ mod tests {
 
     #[test]
     fn dst_nat_with_only_to_ports_redirects_locally() {
-        let mut backend = MockBackend::new();
+        let backend = MockBackend::new();
         let mut rule = FirewallRuleRecord {
             id: "*1".into(),
             table: "nat".into(),
