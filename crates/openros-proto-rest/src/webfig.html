@@ -2067,6 +2067,7 @@ async function saveIfaceModal(name){
 function openFormModal(existing){
   const tab = activeTabSpec();
   const isEdit = !!existing;
+  const isSelfUser = isEdit && tab.endpoint === '/rest/user' && creds && existing.name === creds.user;
   window._modalOriginal = isEdit ? { ...existing } : null;
   const id = isEdit ? (existing['.id'] || existing.name) : null;
   document.getElementById('modal-title').textContent = (isEdit ? 'Edit ' : 'New ') + tab.label;
@@ -2082,7 +2083,8 @@ function openFormModal(existing){
       // [V-01] Preserve any existing custom value (e.g. custom user group) not in static opts
       const opts = f.opts.slice();
       if(isEdit && val !== '' && !opts.includes(String(val))) opts.push(String(val));
-      fieldsHtml += `<select id="ef-${f.k}">${opts.map(o=>`<option value="${esc(o)}" ${String(val)===o?'selected':''}>${esc(o||'(none)')}</option>`).join('')}</select>`;
+      const lockSelfGroup = isSelfUser && f.k === 'group';
+      fieldsHtml += `<select id="ef-${f.k}"${lockSelfGroup?' disabled title="Cannot change your own group while logged in"':''}>${opts.map(o=>`<option value="${esc(o)}" ${String(val)===o?'selected':''}>${esc(o||'(none)')}</option>`).join('')}</select>`;
     }else if(f.type === 'textarea'){
       fieldsHtml += `<textarea id="ef-${f.k}" placeholder="${esc(f.placeholder||'')}">${esc(val)}</textarea>`;
     }else{
@@ -2092,7 +2094,7 @@ function openFormModal(existing){
   fieldsHtml += '</div>';
   document.getElementById('modal-body').innerHTML = fieldsHtml;
   document.getElementById('modal-ftr').innerHTML = `
-    ${isEdit && !tab.noAdd ? `<button class="btn danger" style="margin-right:auto" data-id="${esc(id)}" onclick="deleteFromModal(this.dataset.id)">Remove</button>` : ''}
+    ${isEdit && !tab.noAdd && !isSelfUser ? `<button class="btn danger" style="margin-right:auto" data-id="${esc(id)}" onclick="deleteFromModal(this.dataset.id)">Remove</button>` : ''}
     <button class="btn" onclick="closeModal()">Cancel</button>
     <button class="btn primary" data-id="${isEdit?esc(id):''}" onclick="saveFormModal(this.dataset.id||null)">OK</button>`;
   document.getElementById('modal-bg').classList.add('open');

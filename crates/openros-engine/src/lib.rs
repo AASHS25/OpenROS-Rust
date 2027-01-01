@@ -7266,13 +7266,20 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 for t in targets {
                     let mut row_updates = updates.clone();
+                    let target_row = rows.iter().find(|r| {
+                        r.get(".id").map(String::as_str) == Some(t.as_str())
+                            || r.get("name").map(String::as_str) == Some(t.as_str())
+                    });
+                    if let (Some(new_group), Some(row)) = (row_updates.get("group"), target_row) {
+                        let target_name = row.get("name").map(String::as_str).unwrap_or("");
+                        let cur_group = row.get("group").map(String::as_str).unwrap_or("");
+                        if target_name == actor && new_group != cur_group {
+                            return Err("cannot change group of currently logged-in user".into());
+                        }
+                    }
                     if row_updates.contains_key("password") {
                         let uname = row_updates.get("name").cloned().unwrap_or_else(|| {
-                            rows.iter()
-                                .find(|r| {
-                                    r.get(".id").map(String::as_str) == Some(t.as_str())
-                                        || r.get("name").map(String::as_str) == Some(t.as_str())
-                                })
+                            target_row
                                 .and_then(|r| r.get("name").cloned())
                                 .unwrap_or_default()
                         });
@@ -13505,32 +13512,51 @@ pub fn is_secret_param_key(key: &str) -> bool {
         || k.ends_with("-key")
 }
 
+fn redact_embedded_secrets(value: &str) -> String {
+    value
+        .split_whitespace()
+        .map(|part| {
+            let trimmed = part.trim_end_matches(';');
+            let trailing_semi = if part.len() > trimmed.len() { ";" } else { "" };
+            if let Some((k, _)) = trimmed.split_once('=')
+                && is_secret_param_key(k)
+            {
+                format!("{k}=***{trailing_semi}")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Redact sensitive parameter values (passwords, PSKs, secrets, private keys) before recording
 /// an executed CLI line in `/log` so read-only users and remote syslog cannot recover secrets.
+/// Also masks embedded secrets inside quoted script parameters (`on-event=...`, `up-script=...`,
+/// `down-script=...`, `source=...`).
 fn redact_command_secrets(line: &str) -> String {
     let Ok(tokens) = tokenize(line) else {
         // Fallback line-level scan if quotes are malformed
-        return line
-            .split_whitespace()
-            .map(|tok| {
-                if let Some((k, _)) = tok.split_once('=')
-                    && is_secret_param_key(k)
-                {
-                    format!("{k}=***")
-                } else {
-                    tok.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        return redact_embedded_secrets(line);
     };
     tokens
         .into_iter()
         .map(|tok| {
-            if let Some((k, _)) = tok.split_once('=')
-                && is_secret_param_key(k)
-            {
-                format!("{k}=***")
+            if let Some((k, v)) = tok.split_once('=') {
+                if is_secret_param_key(k) {
+                    format!("{k}=***")
+                } else {
+                    let clean_v = if v.contains('=') {
+                        redact_embedded_secrets(v)
+                    } else {
+                        v.to_string()
+                    };
+                    if clean_v.contains(' ') {
+                        format!("\"{k}={clean_v}\"")
+                    } else {
+                        format!("{k}={clean_v}")
+                    }
+                }
             } else if tok.contains(' ') {
                 format!("\"{tok}\"")
             } else {
@@ -14486,5 +14512,48 @@ mod tests {
                 .execute(nw.get("up-script").unwrap(), nw.get("owner").unwrap())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn redact_command_secrets_masks_embedded_on_event_passwords() {
+        let cmd = r#"/tool traffic-monitor add name=tes-full-1 interface=ether1 threshold=1 trigger=above on-event="/user add name=tes-lagi group=full password=SANDI_KUAT123""#;
+        let redacted = redact_command_secrets(cmd);
+        assert!(
+            !redacted.contains("SANDI_KUAT123"),
+            "embedded password leaked in redacted log line: {redacted}"
+        );
+        assert!(
+            redacted.contains("password=***"),
+            "expected password=*** in redacted log line: {redacted}"
+        );
+    }
+
+    #[test]
+    fn logged_in_user_cannot_change_own_group() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=Mixradius group=full password=pw", "admin")
+            .unwrap();
+        engine
+            .execute("/user add name=other group=write password=pw2", "Mixradius")
+            .unwrap();
+
+        assert!(
+            engine
+                .execute("/user set Mixradius group=read", "Mixradius")
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute("/user set Mixradius group=write", "Mixradius")
+                .is_err()
+        );
+        // Changing comment on self is allowed, changing another user's group is allowed
+        engine
+            .execute("/user set Mixradius comment=owner", "Mixradius")
+            .unwrap();
+        engine
+            .execute("/user set other group=read", "Mixradius")
+            .unwrap();
     }
 }

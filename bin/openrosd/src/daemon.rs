@@ -1022,6 +1022,35 @@ fn ssh_passwd_hash_for_user(u: &BTreeMap<String, String>) -> String {
     openros_auth::hash_linux_sha512_crypt(pw)
 }
 
+fn script_touches_user_mgmt(script: &str) -> bool {
+    for raw_stmt in script.split([';', '\n']) {
+        let normalized = raw_stmt.trim().trim_start_matches('/').replace('/', " ");
+        let toks: Vec<String> = normalized
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        if toks.is_empty() {
+            continue;
+        }
+        if toks[0] == "user" {
+            let verb_idx = if toks.get(1).map(String::as_str) == Some("group") {
+                2
+            } else {
+                1
+            };
+            if let Some(verb) = toks.get(verb_idx)
+                && matches!(
+                    verb.as_str(),
+                    "add" | "set" | "remove" | "enable" | "disable" | "comment" | "unset"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn sync_ssh_passwd(
     user_rows: &[BTreeMap<String, String>],
     ssh_key_rows: &[BTreeMap<String, String>],
@@ -2019,10 +2048,19 @@ pub fn run_unified_daemon(
                                 row.get(script_key).filter(|s| !s.is_empty()),
                                 owner,
                             ) {
-                                let mut ctx = Vec::new();
-                                let _ = openros_script::execute_cli_line(
-                                    &mut vm, &mut g, &mut ctx, script, owner,
-                                );
+                                if script_touches_user_mgmt(script) {
+                                    g.record_log(
+                                        "system,warning",
+                                        format!(
+                                            "netwatch script blocked for '{owner}': user management is not allowed in event scripts"
+                                        ),
+                                    );
+                                } else {
+                                    let mut ctx = Vec::new();
+                                    let _ = openros_script::execute_cli_line(
+                                        &mut vm, &mut g, &mut ctx, script, owner,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2167,7 +2205,17 @@ pub fn run_unified_daemon(
                             .cloned()
                             .unwrap_or_else(|| "admin".to_string());
                         let mut g = eng.lock().expect("engine mutex poisoned");
-                        let run_res = vm.eval(&script_source, &mut g, &owner);
+                        let run_res = if script_touches_user_mgmt(&script_source) {
+                            g.record_log(
+                                "system,warning",
+                                format!(
+                                    "scheduler '{name}' blocked for '{owner}': user management is not allowed in on-event scripts"
+                                ),
+                            );
+                            Err("user management is not allowed in on-event scripts".into())
+                        } else {
+                            vm.eval(&script_source, &mut g, &owner)
+                        };
                         let new_count = job
                             .get("run-count")
                             .and_then(|s| s.parse::<u64>().ok())
@@ -2390,16 +2438,25 @@ pub fn run_unified_daemon(
                             if !on_event.trim().is_empty()
                                 && let Some(owner) = owner
                             {
-                                let mut vm = openros_script::ScriptVm::default();
-                                let mut ctx = Vec::new();
-                                for stmt in on_event
-                                    .split([';', '\n'])
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    let _ = openros_script::execute_cli_line(
-                                        &mut vm, &mut g, &mut ctx, stmt, owner,
+                                if script_touches_user_mgmt(&on_event) {
+                                    g.record_log(
+                                        "system,warning",
+                                        format!(
+                                            "traffic-monitor '{name}' blocked for '{owner}': user management is not allowed in on-event scripts"
+                                        ),
                                     );
+                                } else {
+                                    let mut vm = openros_script::ScriptVm::default();
+                                    let mut ctx = Vec::new();
+                                    for stmt in on_event
+                                        .split([';', '\n'])
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let _ = openros_script::execute_cli_line(
+                                            &mut vm, &mut g, &mut ctx, stmt, owner,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3088,5 +3145,21 @@ mod tests {
         let mut empty = BTreeMap::new();
         empty.insert("password".into(), String::new());
         assert_eq!(ssh_passwd_hash_for_user(&empty), "");
+    }
+
+    #[test]
+    fn event_scripts_block_user_management() {
+        assert!(script_touches_user_mgmt(
+            "/user add name=tes-lagi group=full password=x"
+        ));
+        assert!(script_touches_user_mgmt("user set admin group=read"));
+        assert!(script_touches_user_mgmt(
+            "/system identity print; /user/group set full policy=read"
+        ));
+        assert!(script_touches_user_mgmt("/user remove *1"));
+        assert!(!script_touches_user_mgmt("/system identity print"));
+        assert!(!script_touches_user_mgmt(
+            "/log info message=\"user login\""
+        ));
     }
 }

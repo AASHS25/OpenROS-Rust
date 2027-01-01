@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.8.8-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.8.9-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly). It is inspired by and compatible with [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS), and includes adapted schema data and a disk-creation script under the MIT License (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
@@ -21,7 +21,13 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.8.8`)
+## What's New (`v0.6.x`–`v0.8.9`)
+
+- **Event-Script User-Mgmt Lock, Log Masking, Self-Group Lock & Persistent SSH Host Keys (`v0.8.9`, Package-Only — PR [#27](https://github.com/dionipe/OpenROS-Rust/pull/27))**:
+  - **Block `/user` Management in Event Scripts**: `scheduler`, `netwatch`, and `traffic-monitor` now block any statement modifying `/user` or `/user/group` (even when owned by a `full` user) and log a warning. User management is restricted to GUI (WebFig/WinBox), REST API (mutating methods + auth), and interactive terminal.
+  - **Mask Embedded Script Secrets in `/log`**: `redact_command_secrets()` now masks secrets inside quoted script parameters (e.g. `on-event="/user add ... password=***"`) so plaintext passwords never appear in `/log`.
+  - **Prevent Self-Group Downgrade**: Logged-in users cannot change their own `group` (enforced across CLI/WinBox/ROSAPI and REST `PATCH` `403 Forbidden`) and the `group` selector + `Remove` button are locked in WebFig when editing your own account.
+  - **Persistent SSH Host Keys (PR [#27](https://github.com/dionipe/OpenROS-Rust/pull/27), by @idpanyoet)**: Bind-mounts `/rw/etc/dropbear` to `/etc/dropbear` at boot so Dropbear SSH host keys survive reboots.
 
 - **REST API `GET` Read-Only Enforcement (`v0.8.8`, Package-Only)**:
   - **Prevent CLI Mutations via HTTP `GET`**: Rejected any `/rest/...` `GET` path containing `=` or mutating/action verb segments (`add`, `set`, `unset`, `remove`, `delete`, `enable`, `disable`, `move`, `comment`, `reset`, `reboot`, `shutdown`, etc.) with `405 Method Not Allowed`. Mutations must use `PUT` (create), `POST`/`PATCH` (update), or `DELETE` (remove), closing CSRF/method-safety bypasses via browser URL navigation.

@@ -2748,6 +2748,27 @@ fn handle_generic_rest<B: SystemBackend>(
             }
             let id = percent_decode(raw_id);
             let mut guard = engine.lock().expect("engine mutex poisoned");
+            if table == "user"
+                && let Some(new_group) = fields.get("group")
+            {
+                let target_row = guard.backend().list_generic("user").into_iter().find(|r| {
+                    r.get(".id").map(String::as_str) == Some(id.as_str())
+                        || r.get("name").map(String::as_str) == Some(id.as_str())
+                });
+                if let Some(row) = target_row
+                    && row.get("name").map(String::as_str) == Some(actor)
+                    && row.get("group").map(String::as_str) != Some(new_group.as_str())
+                {
+                    return HttpResponse::json(
+                        403,
+                        "Forbidden",
+                        &json!({
+                            "error": 403,
+                            "message": "cannot change group of currently logged-in user"
+                        }),
+                    );
+                }
+            }
             match guard.set_generic_entry(table, &id, fields) {
                 Ok(()) => {
                     sync_routing_if_generic(&guard, table);
