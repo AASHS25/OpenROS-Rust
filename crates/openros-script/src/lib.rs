@@ -779,20 +779,61 @@ impl ScriptVm {
 }
 
 /// Replay a declarative `.rsc` export file against `engine`.
+///
+/// OR-47: Atomic rollback on any line failure + multi-line quoted string support.
 pub fn import_rsc<B: SystemBackend>(
     engine: &mut Engine<B>,
     source: &str,
     actor: &str,
 ) -> Result<usize, String> {
-    let mut applied = 0usize;
+    // Coalesce physical lines when a double-quoted string spans multiple lines (e.g. multi-line comments).
+    let mut logical_lines: Vec<(usize, String)> = Vec::new();
+    let mut buf = String::new();
+    let mut start_line = 1usize;
+    let mut in_quote = false;
+    let mut escaped = false;
     for (idx, raw_line) in source.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+        let line_no = idx + 1;
+        if !in_quote {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            start_line = line_no;
+            buf.clear();
+            buf.push_str(trimmed);
+        } else {
+            buf.push_str("\\n");
+            buf.push_str(raw_line);
         }
-        engine
-            .execute(line, actor)
-            .map_err(|e| format!("import line {}: {e}", idx + 1))?;
+        for ch in raw_line.chars() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && in_quote {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = !in_quote;
+            }
+        }
+        if !in_quote {
+            logical_lines.push((start_line, std::mem::take(&mut buf)));
+        }
+    }
+    if in_quote {
+        return Err(format!(
+            "import line {start_line}: unterminated double quote"
+        ));
+    }
+
+    let before = engine.backend().snapshot();
+    let saved_ctx = engine.context().to_vec();
+    let mut applied = 0usize;
+    for (line_no, line) in logical_lines {
+        if let Err(e) = engine.execute(&line, actor) {
+            let _ = engine.backend_mut().restore(before);
+            engine.set_context(saved_ctx);
+            return Err(format!("import line {line_no}: {e}"));
+        }
         applied += 1;
     }
     Ok(applied)
@@ -1392,5 +1433,24 @@ mod tests {
             .eval(":put [:find \"abc\"]", &mut engine, "admin")
             .unwrap_err();
         assert!(err.contains("usage: [:find"), "{err}");
+    }
+
+    #[test]
+    fn or47_import_handles_multiline_comments_and_rolls_back_atomically() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        // 1. Multi-line double-quoted comment in .rsc imports cleanly
+        let rsc_ok =
+            "/ip firewall address-list\nadd list=mgmt address=10.0.0.1 comment=\"line1\nline2\"\n";
+        let n = import_rsc(&mut engine, rsc_ok, "admin").unwrap();
+        assert_eq!(n, 2);
+        let list = engine.backend().list_address_lists();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].address, "10.0.0.1");
+
+        // 2. Error mid-file rolls back earlier lines atomically
+        let rsc_bad = "/system identity set name=partial-bad\n/ip firewall filter add chain=input action=drop place-before=bogus\n";
+        assert!(import_rsc(&mut engine, rsc_bad, "admin").is_err());
+        assert_ne!(engine.identity(), "partial-bad");
+        assert!(engine.backend().list_firewall_rules("filter").is_empty());
     }
 }
