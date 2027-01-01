@@ -16021,6 +16021,23 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
             validate_no_control_chars(k, v)?;
         }
     }
+    // [security] `("user", "add"/"set")` in the CLI calls `openros_auth::validate_username`
+    // directly before ever touching the backend, but that path writes via
+    // `self.backend.add_generic(...)` -- the raw backend method, bypassing this function
+    // entirely. `add_generic_entry`/`set_generic_entry` (what `PUT/PATCH /rest/generic/user`
+    // calls) go through `validate_generic_fields` instead, which never ran this check, so a
+    // `name` containing e.g. `:`/`/` (not a control character, so the generic check above
+    // doesn't catch it either) passed the generic-REST path straight through. That name is
+    // later formatted verbatim into a real `/etc/passwd` line
+    // (`"{name}:x:{uid}:1000:OpenROS User:{home_dir}:/bin/openrosd-ssh-shell"`), so an
+    // attacker-controlled `:` there splits into extra passwd fields -- UID, GID, home
+    // directory, login shell -- of the attacker's own choosing, on the real OS, not just
+    // inside the application's own RBAC model.
+    if table == "user"
+        && let Some(name) = fields.get("name")
+    {
+        openros_auth::validate_username(name)?;
+    }
     if matches!(
         table,
         "certificate"
@@ -18479,5 +18496,52 @@ mod tests {
             .map(|r| r.params.get("dst-port").cloned().unwrap_or_default())
             .collect();
         assert_eq!(ports, vec!["4", "5", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn generic_rest_user_add_set_reject_passwd_breaking_usernames() {
+        // `("user", "add"/"set")` in the CLI calls `openros_auth::validate_username` directly,
+        // but writes via `self.backend.add_generic(...)` -- bypassing `validate_generic_fields`
+        // entirely. `add_generic_entry`/`set_generic_entry` (what `PUT/PATCH
+        // /rest/generic/user` calls) go through `validate_generic_fields` instead, which never
+        // ran this check. The username later gets formatted verbatim into a real `/etc/passwd`
+        // line, so an unchecked `:` splits into extra passwd fields (UID, GID, home directory,
+        // login shell) of an attacker's own choosing.
+        let mut engine = Engine::new(MockBackend::new());
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), "evil:0:0::/root:/bin/sh".into());
+        fields.insert("group".into(), "full".into());
+        fields.insert("password".into(), "x".into());
+        let err = engine
+            .add_generic_entry("user", fields)
+            .expect_err("a username containing ':' must be rejected, not stored verbatim");
+        assert!(err.contains("invalid username"), "got: {err}");
+        assert!(
+            !engine
+                .backend()
+                .list_generic("user")
+                .iter()
+                .any(|u| u.get("name").is_some_and(|n| n.contains(':'))),
+            "no user row with a colon in its name may ever be persisted"
+        );
+
+        // A legitimate username still works normally through the same generic-REST path.
+        let mut ok_fields = BTreeMap::new();
+        ok_fields.insert("name".into(), "noc".into());
+        ok_fields.insert("group".into(), "write".into());
+        ok_fields.insert("password".into(), "NocPass123".into());
+        assert!(engine.add_generic_entry("user", ok_fields).is_ok());
+
+        // `set_generic_entry` (PATCH) is covered by the same check, via a rename attempt.
+        let uid = engine
+            .backend()
+            .list_generic("user")
+            .into_iter()
+            .find(|u| u.get("name").map(String::as_str) == Some("noc"))
+            .and_then(|u| u.get(".id").cloned())
+            .unwrap();
+        let mut rename = BTreeMap::new();
+        rename.insert("name".into(), "noc:0:0::/root:/bin/sh".into());
+        assert!(engine.set_generic_entry("user", &uid, rename).is_err());
     }
 }
