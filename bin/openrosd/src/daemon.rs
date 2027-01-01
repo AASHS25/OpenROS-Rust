@@ -2772,12 +2772,19 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
     let mut session_owns_safe_mode = false;
     let mut last_actor = String::from("admin");
 
+    use tokio::io::AsyncReadExt;
+    const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024;
     loop {
         line_buf.clear();
-        let Ok(n) = reader.read_line(&mut line_buf).await else {
+        // OR-49: Cap IPC request line length to 1 MiB so local clients cannot trigger OOM.
+        let Ok(n) = (&mut reader)
+            .take(MAX_IPC_LINE_BYTES + 1)
+            .read_line(&mut line_buf)
+            .await
+        else {
             break;
         };
-        if n == 0 {
+        if n == 0 || (n as u64) > MAX_IPC_LINE_BYTES {
             break;
         }
         let Ok(mut req) = serde_json::from_str::<IpcRequest>(line_buf.trim()) else {

@@ -158,9 +158,18 @@ pub async fn serve_listener<B: SystemBackend + 'static>(
     creds: Arc<Mutex<WinboxCredentials>>,
 ) -> io::Result<()> {
     let local = listener.local_addr()?;
+    // OR-17: Cap concurrent WinBox connections and recover on transient accept errors (EMFILE/ENFILE).
+    let sem = Arc::new(tokio::sync::Semaphore::new(128));
     eprintln!("openros-winbox ({VERSION_BANNER}) listening on {local}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("openros-winbox accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let allowed = {
             let g = engine.lock().expect("engine mutex poisoned");
             let svcs = g.backend().list_generic("ip/service");
@@ -170,10 +179,15 @@ pub async fn serve_listener<B: SystemBackend + 'static>(
             drop(stream);
             continue;
         }
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let engine = Arc::clone(&engine);
         let auth = Arc::clone(&auth);
         let creds = Arc::clone(&creds);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_client(stream, engine, auth, creds).await;
         });
     }
@@ -536,20 +550,49 @@ async fn handle_client<B: SystemBackend + 'static>(
     send_handshake_packet(&mut stream, &s0_reply).await?;
 
     // Stage 1: EC-SRP5 client confirmation -> derive AES-128-CBC + HMAC-SHA1 keys
-    let s1_body = match read_handshake_packet(&mut stream).await {
-        Ok(b) => b,
-        Err(e) => {
-            let note = format!("WinBox [{peer}] stage1 read failed: {e}");
-            eprintln!("openros-winbox: {note}");
-            if let Ok(mut g) = engine.lock() {
-                g.record_log("winbox,warning", note);
-            }
-            return Ok(());
+    let peer_ip = peer
+        .parse::<std::net::SocketAddr>()
+        .map(|s| s.ip().to_string())
+        .unwrap_or_else(|_| peer.clone());
+    // OR-30: Enforce unified per-IP brute-force lockout on WinBox login.
+    if let Some(rem) = auth
+        .lock()
+        .expect("auth mutex poisoned")
+        .is_ip_locked(&peer_ip)
+    {
+        let note = format!("WinBox [{peer}] login blocked: brute-force lockout ({rem}s remaining)");
+        eprintln!("openros-winbox: {note}");
+        if let Ok(mut g) = engine.lock() {
+            g.record_log("winbox,warning", note);
         }
-    };
+        return Ok(());
+    }
+    let s1_body =
+        match tokio::time::timeout(Duration::from_secs(15), read_handshake_packet(&mut stream))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                let note = format!("WinBox [{peer}] stage1 read failed: {e}");
+                eprintln!("openros-winbox: {note}");
+                if let Ok(mut g) = engine.lock() {
+                    g.record_log("winbox,warning", note);
+                }
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        };
     let (server_cc, keys): ([u8; 32], StreamKeys) = match srp.stage1(&s1_body) {
-        Ok(v) => v,
+        Ok(v) => {
+            auth.lock()
+                .expect("auth mutex poisoned")
+                .record_login_success(&peer_ip);
+            v
+        }
         Err(e) => {
+            auth.lock()
+                .expect("auth mutex poisoned")
+                .record_login_failure(&peer_ip);
             let is_crypt_only = engine
                 .lock()
                 .ok()
@@ -5460,18 +5503,25 @@ fn handle_terminal<B: SystemBackend + 'static>(
                     }
                     c if (0x20..=0x7E).contains(&c) => {
                         utf8_buf.clear();
-                        chan.line_buf.push(c as char);
-                        let prompt = {
-                            let guard = engine.lock().expect("engine mutex poisoned");
-                            guard.prompt_for_context(&session.username, &chan.ctx)
-                        };
-                        redraw_line(&mut out_bytes, &prompt, &chan.line_buf, &chan.ctx);
+                        // OR-52: Cap line_buf to 4 KiB and out_bytes to 128 KiB to prevent O(N^2) frame amplification.
+                        if chan.line_buf.len() < 4096 {
+                            chan.line_buf.push(c as char);
+                        }
+                        if out_bytes.len() < 128 * 1024 {
+                            let prompt = {
+                                let guard = engine.lock().expect("engine mutex poisoned");
+                                guard.prompt_for_context(&session.username, &chan.ctx)
+                            };
+                            redraw_line(&mut out_bytes, &prompt, &chan.line_buf, &chan.ctx);
+                        }
                     }
                     c if c >= 0x80 => {
                         // [B-05] Accept multi-byte UTF-8 characters (e.g., Café, passwords, comments)
                         utf8_buf.push(c);
                         if let Ok(s) = std::str::from_utf8(&utf8_buf) {
-                            chan.line_buf.push_str(s);
+                            if chan.line_buf.len() + s.len() <= 4096 {
+                                chan.line_buf.push_str(s);
+                            }
                             utf8_buf.clear();
                             let prompt = {
                                 let guard = engine.lock().expect("engine mutex poisoned");

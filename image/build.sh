@@ -970,7 +970,7 @@ if [ -x /sbin/dropbear ]; then
     (
         set_oom_adj -500
         while true; do
-            DB_FLAGS="-F -E -R -w -p 22"
+            DB_FLAGS="-F -E -R -w -j -k -p 22"
             /sbin/dropbear $DB_FLAGS >/run/openros-ssh.log 2>&1 || true
             sleep 2
         done
