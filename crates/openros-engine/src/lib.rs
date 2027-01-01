@@ -7376,7 +7376,7 @@ impl<B: SystemBackend> Engine<B> {
             }
             ("ip/firewall/address-list", "add") => {
                 let list = kv.get("list").ok_or("missing parameter 'list'")?.clone();
-                let address = kv
+                let raw_address = kv
                     .get("address")
                     .ok_or("missing parameter 'address'")?
                     .clone();
@@ -7386,11 +7386,39 @@ impl<B: SystemBackend> Engine<B> {
                     .transpose()?
                     .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
-                let id = self.backend.add_address_list(list, address, comment)?;
-                if disabled {
-                    self.backend.set_address_list_disabled(&id, true)?;
+                // RouterOS accepts DNS names in address-list entries and resolves them itself.
+                let addresses: Vec<String> = if is_ip_or_cidr_or_range(&raw_address) {
+                    vec![raw_address]
+                } else {
+                    use std::net::ToSocketAddrs;
+                    let resolved: Vec<String> =
+                        match (raw_address.as_str(), 0u16).to_socket_addrs() {
+                            Ok(it) => it
+                                .filter_map(|sa| match sa {
+                                    std::net::SocketAddr::V4(v4) => Some(v4.ip().to_string()),
+                                    _ => None,
+                                })
+                                .collect(),
+                            Err(_) => Vec::new(),
+                        };
+                    if resolved.is_empty() {
+                        return Err(format!(
+                            "cannot resolve address-list hostname '{raw_address}'"
+                        ));
+                    }
+                    resolved
+                };
+                let mut first_id = None;
+                for address in addresses {
+                    let id = self.backend.add_address_list(list.clone(), address, comment.clone())?;
+                    if disabled {
+                        self.backend.set_address_list_disabled(&id, true)?;
+                    }
+                    if first_id.is_none() {
+                        first_id = Some(id);
+                    }
                 }
-                Ok(ret_output(id))
+                Ok(ret_output(first_id.unwrap_or_default()))
             }
             ("ip/firewall/address-list", "set") | ("ip/firewall/address-list", "comment") => {
                 let targets = sel_targets()?;
@@ -8065,6 +8093,15 @@ impl<B: SystemBackend> Engine<B> {
                     if !r.comment.is_empty() {
                         row.insert("comment".into(), r.comment.clone());
                     }
+                    if !r.forward_to.is_empty() {
+                        row.insert("forward-to".into(), r.forward_to.clone());
+                    }
+                    if r.match_subdomain {
+                        row.insert("match-subdomain".into(), "yes".into());
+                    }
+                    if !r.regexp.is_empty() {
+                        row.insert("regexp".into(), r.regexp.clone());
+                    }
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -8073,11 +8110,34 @@ impl<B: SystemBackend> Engine<B> {
                 })
             }
             ("ip/dns/static", "add") => {
-                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
-                let address = kv
-                    .get("address")
-                    .ok_or("missing parameter 'address'")?
-                    .clone();
+                let regexp = kv.get("regexp").cloned().unwrap_or_default();
+                let forward_to = kv.get("forward-to").cloned().unwrap_or_default();
+                let match_subdomain = kv
+                    .get("match-subdomain")
+                    .map(|v| {
+                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let name = match kv.get("name") {
+                    Some(n) => n.clone(),
+                    // RouterOS allows regexp-only entries without a name.
+                    None if !regexp.is_empty() => String::new(),
+                    None => return Err("missing parameter 'name'".into()),
+                };
+                let address = match kv.get("address") {
+                    Some(a) => a.clone(),
+                    // FWD (forward zone) records have no address.
+                    None
+                        if kv
+                            .get("type")
+                            .map(|t| t.eq_ignore_ascii_case("FWD"))
+                            .unwrap_or(false) =>
+                    {
+                        String::new()
+                    }
+                    None => return Err("missing parameter 'address'".into()),
+                };
                 let rtype = kv
                     .get("type")
                     .cloned()
@@ -8088,7 +8148,15 @@ impl<B: SystemBackend> Engine<B> {
                     .transpose()?
                     .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
-                let id = self.backend.add_dns_static(name, address, rtype, comment)?;
+                let id = self.backend.add_dns_static_ex(
+                    name,
+                    address,
+                    rtype,
+                    comment,
+                    forward_to,
+                    match_subdomain,
+                    regexp,
+                )?;
                 if disabled {
                     self.backend
                         .set_dns_static(&id, None, None, Some(true), None)?;
@@ -10847,6 +10915,23 @@ impl ResolvedMenu {
     }
 }
 
+/// True when `value` is an IP literal, CIDR or IP range (RouterOS address-list syntax);
+/// anything else (e.g. `my-host.example.com`) is treated as a DNS name.
+fn is_ip_or_cidr_or_range(value: &str) -> bool {
+    let v = value.trim();
+    if v.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some((a, b)) = v.split_once('-') {
+        return a.trim().parse::<std::net::IpAddr>().is_ok()
+            && b.trim().parse::<std::net::IpAddr>().is_ok();
+    }
+    if let Some((addr, _)) = v.split_once('/') {
+        return addr.trim().parse::<std::net::IpAddr>().is_ok();
+    }
+    false
+}
+
 fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
     match menu_path {
         "ip/firewall/filter" | "ip/firewall/nat" | "ip/firewall/mangle" | "ip/firewall/raw" => &[
@@ -11399,6 +11484,27 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ipv6/pool" => &["name", "prefix", "prefix-length"],
         "ipv6/dhcp-server" => &["name", "interface", "address-pool", "lease-time"],
         "ipv6/dhcp-client" => &["interface", "pool-name", "pool-prefix-length", "request"],
+        "ip/dns" => &[
+            "cache-max-ttl",
+            "cache-max-negative-ttl",
+            "max-concurrent-queries",
+            "max-concurrent-tcp-sessions",
+            "verify-doh-cert",
+            "query-server-timeout",
+            "query-total-timeout",
+            "use-doh-server",
+        ],
+        "ip/dns/static" => &["forward-to", "match-subdomain", "regexp", "ttl", "address-list"],
+        "ip/dns/forwarders" => &["dns-servers", "verify-doh-cert", "doh-servers"],
+        "ip/service" => &["available-from", "certificate", "tls-version", "vrf"],
+        "snmp" => &[
+            "trap-generators",
+            "trap-version",
+            "trap-community",
+            "trap-target",
+            "trap-interval",
+            "src-address",
+        ],
         _ => &[],
     }
 }

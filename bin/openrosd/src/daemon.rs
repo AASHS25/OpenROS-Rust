@@ -515,6 +515,52 @@ fn sync_runtime_services(rt: &SharedRuntime) {
             .collect();
         let mut dns = rt.dns_resolver.lock().expect("dns mutex poisoned");
         dns.reconfigure(snap.dns.allow_remote_requests, upstreams, static_records);
+        // RouterOS DNS parity: FWD forward zones (/ip dns forwarders) and regexp= static entries.
+        let forwarder_map: std::collections::BTreeMap<String, Vec<SocketAddr>> = snap
+            .generic_tables
+            .get("ip/dns/forwarders")
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|r| {
+                        let name = r.get("name")?.trim().to_ascii_lowercase();
+                        let servers: Vec<SocketAddr> = r
+                            .get("dns-servers")
+                            .map(|s| {
+                                s.split(',')
+                                    .filter_map(|x| {
+                                        x.trim().parse::<IpAddr>().ok().map(|ip| {
+                                            SocketAddr::new(ip, 53)
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if name.is_empty() || servers.is_empty() {
+                            None
+                        } else {
+                            Some((name, servers))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut forward_zones = Vec::new();
+        let mut regex_static = Vec::new();
+        for r in snap.dns_static.iter().filter(|r| !r.disabled) {
+            if r.record_type.eq_ignore_ascii_case("FWD") {
+                if let Some(servers) =
+                    forwarder_map.get(&r.forward_to.trim().to_ascii_lowercase())
+                {
+                    forward_zones.push((r.name.clone(), r.match_subdomain, servers.clone()));
+                }
+            } else if !r.regexp.is_empty() {
+                if let Ok(ip) = r.address.parse::<std::net::Ipv4Addr>() {
+                    regex_static.push((r.regexp.clone(), ip));
+                }
+            }
+        }
+        dns.set_forward_zones(forward_zones);
+        dns.set_regex_static(regex_static);
         if Path::new("/run/openros-dns-flush").exists() {
             let _ = std::fs::remove_file("/run/openros-dns-flush");
             dns.flush_cache();
