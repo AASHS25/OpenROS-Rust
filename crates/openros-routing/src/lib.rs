@@ -553,6 +553,25 @@ pub fn render_bird_config(
 ///
 /// Note: BGP is intentionally owned by **BIRD 3** in OpenROS-Rust's Hybrid Routing architecture so
 /// `bgpd` never collides on TCP port 179.
+/// FRR's `vtysh`/`frr.conf` syntax is line-based (Cisco-style): each line is one statement, and
+/// there is no quoting or block-delimiter to escape -- a single embedded newline is enough to
+/// end the current statement and start a brand new one at any nesting level (e.g. inside
+/// `router ospf` ... `exit`, breaking out to a top-level `router bgp ...` statement of the
+/// attacker's own choosing). So, unlike `swanctl.conf`/BIRD (which at least need a matching
+/// brace to break out of a block), every interpolated token here must be restricted to a safe,
+/// single-line character set, not just "no newline".
+fn validate_frr_token(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '_' | '-' | ':'))
+    {
+        return Err(format!("invalid {what} '{value}' for FRR config"));
+    }
+    Ok(())
+}
+
 pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
     let mut out = String::new();
     out.push_str(BEGIN_MARKER);
@@ -561,6 +580,7 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
     if !cfg.bfd.is_empty() {
         out.push_str("bfd\n");
         for b in &cfg.bfd {
+            validate_frr_token(&b.interface, "BFD interface")?;
             out.push_str(&format!(" profile oros_{}\n", b.interface));
             out.push_str(&format!("  transmit-interval {}\n", b.min_tx_ms));
             out.push_str(&format!("  receive-interval {}\n", b.min_rx_ms));
@@ -576,6 +596,7 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
             .map_err(|_| format!("invalid OSPF area-id '{}'", o.area_id))?;
         // [E-18] Render per-interface `ip ospf area` bindings from interface-template `interfaces=`
         for iface in &o.interfaces {
+            validate_frr_token(iface, "OSPF interface")?;
             out.push_str(&format!(
                 "interface {iface}\n ip ospf area {}\nexit\n",
                 o.area_id
@@ -591,10 +612,12 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
         // Emit `network` statements only when no explicit per-interface bindings were emitted.
         if o.interfaces.is_empty() {
             for net in &o.networks {
+                validate_frr_token(net, "OSPF network")?;
                 out.push_str(&format!(" network {net} area {}\n", o.area_id));
             }
         }
         for p in &o.passive_interfaces {
+            validate_frr_token(p, "OSPF passive-interface")?;
             out.push_str(&format!(" passive-interface {p}\n"));
         }
         if o.redistribute_static {
@@ -620,11 +643,13 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(ldp.router_id.as_str())
         };
+        validate_frr_token(transport, "MPLS LDP transport-address")?;
         out.push_str("mpls ldp\n");
         out.push_str(&format!(" router-id {}\n", ldp.router_id));
         out.push_str(" address-family ipv4\n");
         out.push_str(&format!("  discovery transport-address {transport}\n"));
         for iface in &ldp.interfaces {
+            validate_frr_token(iface, "MPLS LDP interface")?;
             out.push_str(&format!("  interface {iface}\n"));
         }
         out.push_str(" exit-address-family\n");
@@ -1955,5 +1980,78 @@ bgp_isp1   BGP        ---        up     03:39:19.118  Established
         assert_eq!(s.exported_routes, 3);
         assert_eq!(s.preferred_routes, 140);
         assert_eq!(s.input_filter, "oros_chain_isp_in");
+    }
+
+    #[test]
+    fn frr_config_rejects_injection_via_unvalidated_network_interface_fields() {
+        // FRR's `frr.conf` is Cisco-style, line-based -- unlike `swanctl.conf`/BIRD (brace-
+        // delimited), a bare newline is enough to end the current statement and start a
+        // completely new, top-level one. `o.networks`/`o.interfaces`/`o.passive_interfaces`,
+        // `bfd.interface`, and MPLS LDP's `interfaces`/`transport-address` used to go into
+        // `format!()` with zero validation.
+        let base = RoutingConfig {
+            bgp: Vec::new(),
+            ospf: vec![OspfArea {
+                name: "backbone".into(),
+                area_id: "0.0.0.0".into(),
+                networks: vec!["10.0.0.0/24".into()],
+                interfaces: Vec::new(),
+                passive_interfaces: Vec::new(),
+                redistribute_static: false,
+                router_id: String::new(),
+                disabled: false,
+            }],
+            filters: Vec::new(),
+            bfd: Vec::new(),
+            rpki: Vec::new(),
+            mpls_ldp: None,
+        };
+
+        let injected_network =
+            "10.0.0.0/24\nexit\nrouter bgp 65000\n neighbor 1.2.3.4 remote-as 1".to_string();
+        let mut evil_network = base.clone();
+        evil_network.ospf[0].networks = vec![injected_network];
+        assert!(
+            render_frr_config(&evil_network).is_err(),
+            "an OSPF network containing a newline must not reach a brand new top-level statement"
+        );
+
+        let mut evil_iface = base.clone();
+        evil_iface.ospf[0].interfaces = vec!["ether1\nrouter bgp 65000".into()];
+        assert!(render_frr_config(&evil_iface).is_err());
+
+        let mut evil_passive = base.clone();
+        evil_passive.ospf[0].passive_interfaces = vec!["ether1\nrouter bgp 65000".into()];
+        assert!(render_frr_config(&evil_passive).is_err());
+
+        let mut evil_bfd = base.clone();
+        evil_bfd.bfd = vec![BfdConfig {
+            interface: "ether1\nexit\nrouter bgp 65000".into(),
+            min_tx_ms: 300,
+            min_rx_ms: 300,
+            multiplier: 3,
+        }];
+        assert!(render_frr_config(&evil_bfd).is_err());
+
+        let mut evil_ldp = base.clone();
+        evil_ldp.mpls_ldp = Some(MplsLdpConfig {
+            router_id: "10.255.0.1".into(),
+            interfaces: vec!["ether1\nrouter bgp 65000".into()],
+            transport_address: String::new(),
+            disabled: false,
+        });
+        assert!(render_frr_config(&evil_ldp).is_err());
+
+        let mut evil_ldp_transport = base.clone();
+        evil_ldp_transport.mpls_ldp = Some(MplsLdpConfig {
+            router_id: "10.255.0.1".into(),
+            interfaces: Vec::new(),
+            transport_address: "10.255.0.1\nrouter bgp 65000".into(),
+            disabled: false,
+        });
+        assert!(render_frr_config(&evil_ldp_transport).is_err());
+
+        // Legitimate, normal-looking values still render fine.
+        assert!(render_frr_config(&base).is_ok());
     }
 }
