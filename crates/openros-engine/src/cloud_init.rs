@@ -980,6 +980,10 @@ pub fn map_cloud_iface(
 }
 
 fn find_cloud_init_devices() -> Vec<String> {
+    // OR-62: Allow explicit opt-out and only consider devices explicitly labeled `CIDATA` or `CONFIG-2`.
+    if Path::new("/rw/etc/openros/.no-cloud-init").exists() {
+        return Vec::new();
+    }
     let mut devs = Vec::new();
     if let Ok(out) = Command::new("blkid").output()
         && out.status.success()
@@ -995,19 +999,6 @@ fn find_cloud_init_devices() -> Vec<String> {
                     devs.push(d);
                 }
             }
-        }
-    }
-    for cand in [
-        "/dev/sr0",
-        "/dev/sr1",
-        "/dev/vdb",
-        "/dev/vdc",
-        "/dev/sdb",
-        "/dev/sdc",
-        "/dev/nvme1n1",
-    ] {
-        if Path::new(cand).exists() && !devs.iter().any(|d| d == cand) {
-            devs.push(cand.to_string());
         }
     }
     devs
