@@ -495,10 +495,15 @@ const VIEWS = {
     title:'Interfaces', icon:'iface',
     tabs:[
       { id:'all', label:'Interface', kind:'live_ifaces', filterType:null },
-      { id:'list', label:'Interface List', endpoint:'/rest/interface/list', noEdit:true, cols:[
+      { id:'list', label:'Interface List', endpoint:'/rest/interface/list', cols:[
         {k:'name',l:'Name'},{k:'include',l:'Include'},{k:'exclude',l:'Exclude'},{k:'comment',l:'Comment'}
       ], fields:[
         {k:'name',l:'Name',req:true},{k:'include',l:'Include'},{k:'exclude',l:'Exclude'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'list-member', label:'Interface List Member', endpoint:'/rest/interface/list/member', cols:[
+        {k:'list',l:'List'},{k:'interface',l:'Interface'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'list',l:'List',req:true,def:'WAN'},{k:'interface',l:'Interface',req:true,def:'eth0'},{k:'comment',l:'Comment'}
       ]},
       { id:'ether', label:'Ethernet', kind:'live_ifaces', filterType:'ether' },
       { id:'bridge', label:'Bridge', endpoint:'/rest/interface/bridge', cols:[
