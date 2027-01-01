@@ -408,7 +408,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>BoxPhone</strong><br />
       <a href="https://boxphone.io">boxphone.io</a>
     </td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://sumopod.com" target="_blank">
+        <img src="sponsor/sumopod.png" alt="SumoPod" height="60" />
+      </a>
+      <br />
+      <strong>SumoPod</strong><br />
+      <a href="https://sumopod.com">sumopod.com</a>
+    </td>
     <td width="25%"></td>
     <td width="25%"></td>
   </tr>
