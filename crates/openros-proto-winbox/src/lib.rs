@@ -1505,10 +1505,11 @@ fn dispatch_message<B: SystemBackend>(
             vec![base_reply(msg)]
         }
         ([24, 1], STD_LIST) => vec![list_reply(msg, Vec::new())],
-        // WinBox 4 auxiliary item probe ([65] STD_ITEM_GET / STD_GET)
+        // WinBox 4 auxiliary item/list probe ([65])
         ([65], STD_ITEM_GET | STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE) => {
             vec![base_reply(msg)]
         }
+        ([65], STD_LIST) => vec![list_reply(msg, Vec::new())],
         // System Resources ([24, 2]): ITEM_GET = overview, LIST = CPU per-core table
         ([24, 2], STD_ITEM_GET) => vec![handle_resources(msg, engine)],
         ([24, 2], STD_LIST) => vec![windows::handle_resources_cpu(msg, engine)],
