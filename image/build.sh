@@ -888,6 +888,8 @@ export OPENROS_CONFIG=/rw/etc/openros/config.json
 export OPENROS_IPC_SOCKET=/run/openrosd.sock
 
 mkdir -p /dev/pts /rw/etc/openros /rw/etc/dropbear /rw/files /rw/packages /rw/upgrade /run/openros-ssh/admin/.ssh /etc/openros/packages.d /run/bird /etc/bird /run/frr /var/run/frr /var/tmp/frr /var/lib/frr /etc/frr /etc/swanctl/conf.d /etc/ppp/peers
+# /etc is a tmpfs overlay: keep the SSH host keys on /rw so they survive a reboot
+mount -o bind /rw/etc/dropbear /etc/dropbear 2>/dev/null || true
 chmod 1777 /rw/files 2>/dev/null || true
 chown -R 1000:1000 /run/openros-ssh/admin 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
