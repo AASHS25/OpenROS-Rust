@@ -1714,17 +1714,11 @@ pub(crate) fn handle_address_lists<B: SystemBackend>(
                 let mut o = M2Message::new();
                 o.add_u32(STD_ID, stable_obj_id(&e.id));
                 o.add_string(STD_NAME, &e.list);
-                if let Some((std::net::IpAddr::V4(ip), pfx)) =
-                    openros_model::Value::parse_cidr(&e.address)
-                {
-                    o.add_u32(0x03, ipv4_to_le_u32(ip));
-                    o.add_u32(0x04, prefix_to_mask_le(pfx));
-                } else if let Ok(ip) = Ipv4Addr::from_str(&e.address) {
-                    o.add_u32(0x03, ipv4_to_le_u32(ip));
-                    o.add_u32(0x04, prefix_to_mask_le(32));
-                } else {
-                    o.add_string(0x08, &e.address);
-                }
+                // WinBox schema [20,35] Address is a union: network fields (u3 address +
+                // maskid u4) or string s8. The network pair rendered CIDR entries as ranges in
+                // WinBox 4, so send the stored address string (WinBox displays it verbatim;
+                // decoder also accepts both binary fields and s8).
+                o.add_string(0x08, &e.address);
                 o.add_bool(STD_DISABLED, e.disabled);
                 if !e.comment.is_empty() {
                     o.add_string(STD_COMMENT, &e.comment);
