@@ -4820,9 +4820,8 @@ fn handle_ip_services<B: SystemBackend>(
                 o.add_u32(0x02, port);
                 o.add_u32(0x08, 1); // VRF = main (id=1)
                 o.add_bool(STD_DISABLED, disabled);
-                let addr_msgs = encode_service_address_list(
-                    r.get("address").map(String::as_str).unwrap_or(""),
-                );
+                let addr_msgs =
+                    encode_service_address_list(r.get("address").map(String::as_str).unwrap_or(""));
                 if !addr_msgs.is_empty() {
                     o.add_msg_array(0x06, addr_msgs);
                 }
@@ -9267,8 +9266,14 @@ mod tests {
     fn service_address_list_encodes_v4_v6_and_bare_host() {
         let msgs = encode_service_address_list("10.0.0.0/8,1.2.3.4,fd00::/64");
         assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[0].get_u32(0x01), Some(u32::from_le_bytes([10, 0, 0, 0])));
-        assert_eq!(msgs[0].get_u32(0x02), Some(u32::from_le_bytes([255, 0, 0, 0])));
+        assert_eq!(
+            msgs[0].get_u32(0x01),
+            Some(u32::from_le_bytes([10, 0, 0, 0]))
+        );
+        assert_eq!(
+            msgs[0].get_u32(0x02),
+            Some(u32::from_le_bytes([255, 0, 0, 0]))
+        );
         assert_eq!(msgs[1].get_u32(0x02), Some(u32::MAX));
         assert_eq!(
             msgs[2].get_ip6(0x03).map(std::net::Ipv6Addr::from),
