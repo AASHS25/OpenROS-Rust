@@ -416,7 +416,14 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>SumoPod</strong><br />
       <a href="https://sumopod.com">sumopod.com</a>
     </td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://maintek.net.id" target="_blank">
+        <img src="sponsor/maintek.png" alt="MAJUIN - PT Maintek Juara Intisolusi" height="60" />
+      </a>
+      <br />
+      <strong>MAJUIN</strong><br />
+      <a href="https://maintek.net.id">maintek.net.id</a>
+    </td>
     <td width="25%"></td>
   </tr>
 </table>
