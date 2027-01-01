@@ -1854,7 +1854,7 @@ fn run_local_update_with_progress<B: SystemBackend>(
 
 /// Split the RouterOS `without-paging` flag off a command line.
 /// Returns the line to execute and whether long output may be paged.
-fn split_without_paging(line: &str) -> (String, bool) {
+pub fn split_without_paging(line: &str) -> (String, bool) {
     if !line.split_whitespace().any(|t| t == "without-paging") {
         return (line.to_string(), true);
     }
@@ -1876,9 +1876,9 @@ fn write_paged(
     #[cfg(unix)]
     if paging
         && let Some((cols, rows)) = dims
-        && rows >= 3
         && let Some(mut keys) = pager::RawKeys::enter()
     {
+        let (rows, cols) = pager::effective_size(rows, cols, || keys.query_size(&mut *stdout));
         return pager::page_output(stdout, text, rows, cols, &mut || keys.read_key());
     }
     let _ = (dims, paging);
