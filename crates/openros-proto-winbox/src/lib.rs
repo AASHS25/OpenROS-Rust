@@ -4763,6 +4763,32 @@ fn handle_ip_routes<B: SystemBackend>(
     }
 }
 
+fn encode_service_address_list(raw: &str) -> Vec<M2Message> {
+    // WinBox [68,1] Available From: multi M6 of network (u1 addr + u2 mask) /
+    // network6 (a3 addr + u4 prefix length).
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (ip_s, pfx) = match part.split_once('/') {
+            Some((ip, p)) => match p.parse::<u8>() {
+                Ok(p) => (ip, Some(p)),
+                Err(_) => continue,
+            },
+            None => (part, None),
+        };
+        let mut m = M2Message::new();
+        if let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>() {
+            m.add_u32(0x01, ipv4_to_le_u32(ip));
+            m.add_u32(0x02, prefix_to_mask_le(pfx.unwrap_or(32).min(32)));
+            out.push(m);
+        } else if let Ok(ip) = ip_s.parse::<std::net::Ipv6Addr>() {
+            m.add_ip6(0x03, ip.octets());
+            m.add_u32(0x04, u32::from(pfx.unwrap_or(128).min(128)));
+            out.push(m);
+        }
+    }
+    out
+}
+
 fn handle_ip_services<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -4794,6 +4820,12 @@ fn handle_ip_services<B: SystemBackend>(
                 o.add_u32(0x02, port);
                 o.add_u32(0x08, 1); // VRF = main (id=1)
                 o.add_bool(STD_DISABLED, disabled);
+                let addr_msgs = encode_service_address_list(
+                    r.get("address").map(String::as_str).unwrap_or(""),
+                );
+                if !addr_msgs.is_empty() {
+                    o.add_msg_array(0x06, addr_msgs);
+                }
                 objs.push(o);
             }
             list_reply(msg, objs)
@@ -4825,6 +4857,12 @@ fn handle_ip_services<B: SystemBackend>(
                     rep.add_u32(0x02, port);
                     rep.add_u32(0x08, 1); // VRF = main
                     rep.add_bool(STD_DISABLED, disabled);
+                    let addr_msgs = encode_service_address_list(
+                        r.get("address").map(String::as_str).unwrap_or(""),
+                    );
+                    if !addr_msgs.is_empty() {
+                        rep.add_msg_array(0x06, addr_msgs);
+                    }
                     return rep;
                 }
             }
@@ -4852,6 +4890,26 @@ fn handle_ip_services<B: SystemBackend>(
             }
             if let Some(disabled) = msg.get_bool(STD_DISABLED) {
                 parts.push(format!("disabled={}", if disabled { "yes" } else { "no" }));
+            }
+            let cleared_m6 = msg
+                .get_u32_array(0x00FF_0014)
+                .map(|a| a.iter().any(|v| v & 0x00FF_FFFF == 0x06))
+                .unwrap_or(false);
+            if let Some(arr) = msg.get_msg_array(0x06) {
+                let mut cidrs = Vec::new();
+                for sub in arr {
+                    if let Some(ip_u32) = sub.get_u32(0x01) {
+                        let mask_u32 = sub.get_u32(0x02).unwrap_or(0xFFFF_FFFF);
+                        let pfx = u32::from(le_u32_to_ipv4(mask_u32)).leading_ones();
+                        cidrs.push(format!("{}/{}", le_u32_to_ipv4(ip_u32), pfx));
+                    } else if let Some(ip6) = sub.get_ip6(0x03) {
+                        let pfx = sub.get_u32(0x04).unwrap_or(128).min(128);
+                        cidrs.push(format!("{}/{}", std::net::Ipv6Addr::from(ip6), pfx));
+                    }
+                }
+                parts.push(format!("address={}", cidrs.join(",")));
+            } else if cleared_m6 {
+                parts.push("address=".to_string());
             }
             if let Err(e) = guard.execute(&parts.join(" "), &session.username) {
                 return error_reply(msg, ERR_FAILED, &e);
@@ -9203,5 +9261,19 @@ mod tests {
                 "CLI enable must re-stamp owner to enabling actor"
             );
         }
+    }
+
+    #[test]
+    fn service_address_list_encodes_v4_v6_and_bare_host() {
+        let msgs = encode_service_address_list("10.0.0.0/8,1.2.3.4,fd00::/64");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].get_u32(0x01), Some(u32::from_le_bytes([10, 0, 0, 0])));
+        assert_eq!(msgs[0].get_u32(0x02), Some(u32::from_le_bytes([255, 0, 0, 0])));
+        assert_eq!(msgs[1].get_u32(0x02), Some(u32::MAX));
+        assert_eq!(
+            msgs[2].get_ip6(0x03).map(std::net::Ipv6Addr::from),
+            Some("fd00::".parse().unwrap())
+        );
+        assert_eq!(msgs[2].get_u32(0x04), Some(64));
     }
 }
