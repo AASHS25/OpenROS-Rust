@@ -587,6 +587,7 @@ dependencies = [
 name = "openros-cli"
 version = "0.8.13"
 dependencies = [
+ "nix 0.29.0",
  "openros-engine",
  "openros-model",
  "openros-script",
