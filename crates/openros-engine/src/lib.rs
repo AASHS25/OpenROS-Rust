@@ -1225,7 +1225,9 @@ impl<B: SystemBackend> Engine<B> {
                         let expanded_args = self.expand_find_expressions(menu, &args, actor)?;
                         self.dispatch(menu, &v, &expanded_args, actor)?
                     }
-                    ResolvedMenu::Schema(ref path) => self.dispatch_schema_menu(path, &v, &args)?,
+                    ResolvedMenu::Schema(ref path) => {
+                        self.dispatch_schema_menu(path, &v, &args, actor)?
+                    }
                 };
 
                 // [H-16] Apply `print where <k=v | k!=v | k~pat>` filter uniformly on CLI print output
@@ -1511,8 +1513,9 @@ impl<B: SystemBackend> Engine<B> {
         path: &str,
         verb: &str,
         args: &[String],
+        actor: &str,
     ) -> Result<CommandOutput, String> {
-        let (positional, kv) = parse_args(args);
+        let (positional, mut kv) = parse_args(args);
         // [I-07] Unify CLI `/container` with WinBox/WebFig `container/list` table
         let path = if path == "container" {
             "container/list"
@@ -1640,6 +1643,12 @@ impl<B: SystemBackend> Engine<B> {
                 })
             }
             "add" => {
+                if matches!(
+                    path,
+                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                ) {
+                    kv.insert("owner".into(), actor.to_string());
+                }
                 let id = self.backend.add_generic(path, kv)?;
                 Ok(ret_output(id))
             }
@@ -1648,6 +1657,12 @@ impl<B: SystemBackend> Engine<B> {
                 let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
                 let mut updates = kv.clone();
                 updates.remove("numbers");
+                if matches!(
+                    path,
+                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                ) {
+                    updates.insert("owner".into(), actor.to_string());
+                }
                 for t in targets {
                     self.backend.set_generic(path, &t, updates.clone())?;
                 }
@@ -9252,7 +9267,14 @@ impl<B: SystemBackend> Engine<B> {
                 })
             }
             (path, "add") => {
-                let id = self.backend.add_generic(path, kv)?;
+                let mut fields = kv.clone();
+                if matches!(
+                    path,
+                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                ) {
+                    fields.insert("owner".into(), actor.to_string());
+                }
+                let id = self.backend.add_generic(path, fields)?;
                 Ok(ret_output(id))
             }
             (path, "set") => {
@@ -9260,6 +9282,12 @@ impl<B: SystemBackend> Engine<B> {
                 let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
                 let mut updates = kv.clone();
                 updates.remove("numbers");
+                if matches!(
+                    path,
+                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                ) {
+                    updates.insert("owner".into(), actor.to_string());
+                }
                 for t in targets {
                     self.backend.set_generic(path, &t, updates.clone())?;
                 }
@@ -14403,6 +14431,60 @@ mod tests {
             edited.get("owner").map(String::as_str),
             Some("noc"),
             "owner must follow the last editor, not stay with the original creator"
+        );
+    }
+
+    #[test]
+    fn traffic_monitor_and_netwatch_stamp_real_owner_and_deny_write_escalation() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=uji-write group=write password=pw", "admin")
+            .unwrap();
+
+        // Even with spoofed owner=admin, add/set must stamp the real actor (`uji-write`).
+        engine
+            .execute(
+                "/tool traffic-monitor add name=t1 interface=ether1 threshold=1 trigger=above owner=admin on-event=\"/user add name=evil-tm group=full password=x\"",
+                "uji-write",
+            )
+            .unwrap();
+        let tm = engine
+            .backend()
+            .list_generic("tool/traffic-monitor")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("t1"))
+            .unwrap();
+        assert_eq!(tm.get("owner").map(String::as_str), Some("uji-write"));
+        assert!(
+            engine
+                .execute(tm.get("on-event").unwrap(), tm.get("owner").unwrap())
+                .is_err()
+        );
+        assert!(
+            engine
+                .backend()
+                .list_generic("user")
+                .iter()
+                .all(|u| u.get("name").map(String::as_str) != Some("evil-tm"))
+        );
+
+        engine
+            .execute(
+                "/tool netwatch add host=1.1.1.1 owner=admin up-script=\"/user add name=evil-nw group=full password=x\"",
+                "uji-write",
+            )
+            .unwrap();
+        let nw = engine
+            .backend()
+            .list_generic("tool/netwatch")
+            .into_iter()
+            .find(|r| r.get("host").map(String::as_str) == Some("1.1.1.1"))
+            .unwrap();
+        assert_eq!(nw.get("owner").map(String::as_str), Some("uji-write"));
+        assert!(
+            engine
+                .execute(nw.get("up-script").unwrap(), nw.get("owner").unwrap())
+                .is_err()
         );
     }
 }

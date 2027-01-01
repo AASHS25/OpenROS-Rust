@@ -2010,10 +2010,18 @@ pub fn run_unified_daemon(
                                 ),
                             );
                             let script_key = if res.up { "up-script" } else { "down-script" };
-                            if let Some(script) = row.get(script_key).filter(|s| !s.is_empty()) {
+                            let owner = row
+                                .get("owner")
+                                .map(String::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let (Some(script), Some(owner)) = (
+                                row.get(script_key).filter(|s| !s.is_empty()),
+                                owner,
+                            ) {
                                 let mut ctx = Vec::new();
                                 let _ = openros_script::execute_cli_line(
-                                    &mut vm, &mut g, &mut ctx, script, "netwatch",
+                                    &mut vm, &mut g, &mut ctx, script, owner,
                                 );
                             }
                         }
@@ -2371,8 +2379,17 @@ pub fn run_unified_daemon(
                                     "traffic-monitor '{name}' triggered on {iface} ({bps} bps)"
                                 ),
                             );
-                            // [D-20] Execute configured `on-event` script/command when threshold triggers
-                            if !on_event.trim().is_empty() {
+                            // [D-20] Execute configured `on-event` script/command strictly as the
+                            // entry's real `owner` (never hardcoded `"admin"`). Fail closed if no
+                            // owner is recorded so unprivileged users cannot escalate privileges.
+                            let owner = r
+                                .get("owner")
+                                .map(String::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if !on_event.trim().is_empty()
+                                && let Some(owner) = owner
+                            {
                                 let mut vm = openros_script::ScriptVm::default();
                                 let mut ctx = Vec::new();
                                 for stmt in on_event
@@ -2381,7 +2398,7 @@ pub fn run_unified_daemon(
                                     .filter(|s| !s.is_empty())
                                 {
                                     let _ = openros_script::execute_cli_line(
-                                        &mut vm, &mut g, &mut ctx, stmt, "admin",
+                                        &mut vm, &mut g, &mut ctx, stmt, owner,
                                     );
                                 }
                             }

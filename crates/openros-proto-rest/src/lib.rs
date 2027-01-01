@@ -2603,7 +2603,10 @@ fn handle_generic_rest<B: SystemBackend>(
                     &json!({"error": 400, "message": msg}),
                 );
             }
-            if rest_table == "system/scheduler" {
+            if matches!(
+                rest_table,
+                "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+            ) {
                 fields.insert("owner".into(), actor.to_string());
             }
             let mut guard = engine.lock().expect("engine mutex poisoned");
@@ -2633,7 +2636,10 @@ fn handle_generic_rest<B: SystemBackend>(
                     &json!({"error": 400, "message": msg}),
                 );
             }
-            if rest_table == "system/scheduler" {
+            if matches!(
+                rest_table,
+                "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+            ) {
                 fields.insert("owner".into(), actor.to_string());
             }
             let mut guard = engine.lock().expect("engine mutex poisoned");
@@ -2679,7 +2685,10 @@ fn handle_generic_rest<B: SystemBackend>(
                     &json!({"error": 400, "message": msg}),
                 );
             }
-            if table == "system/scheduler" {
+            if matches!(
+                table,
+                "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+            ) {
                 fields.insert("owner".into(), actor.to_string());
             }
             let id = percent_decode(raw_id);
