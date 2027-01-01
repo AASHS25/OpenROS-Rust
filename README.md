@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.8.13-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.8.14-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly). It is inspired by and compatible with [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS), and includes adapted schema data and a disk-creation script under the MIT License (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
@@ -21,7 +21,11 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.8.13`)
+## What's New (`v0.6.x`–`v0.8.14`)
+
+- **RouterOS-Style Terminal Pager (`v0.8.14`, Package-Only — PR [#32](https://github.com/dionipe/OpenROS-Rust/pull/32), by @arunnurhuda)**:
+  - **Interactive Pager (`-- [Q quit|D dump|up|down]`)**: Added a unified pager across **CLI/SSH**, **WinBox Terminal**, and **WebFig Terminal** supporting `Space`/`PgDn`, `Enter`/`Down`, `Up`, `PgUp`/`b`, `D`, `Q`/`Esc`/`Ctrl+C`, wrapped/ANSI-aware line counting, and the `without-paging` flag.
+  - **Live Stream Bypass & SSH PTY Sizing**: Added `X-OpenROS-Live: 1` on `/rest/exec/stream` so live commands (`ping`, `torch`, downloads) keep scrolling without paging, plus `24x80` / cursor-query fallback when SSH PTY reports `0x0`.
 
 - **BGP Dynamic Route Flags, Filter Dropdowns, Session Filters & RTBH Blackhole (`v0.8.13`, Package-Only — PR [#31](https://github.com/dionipe/OpenROS-Rust/pull/31), by @arunnurhuda)**:
   - **Accurate WinBox Route Protocol Flags (`0x112`)**: Added `protocol` to `RouteRecord` (`#[serde(default)]`), `classify_route_protocol()`, and `route_kind_code()` so BIRD/BGP routes display as **`DAb`** (dynamic BGP) instead of `AS` (static).
@@ -534,7 +538,7 @@ Thank you to everyone who has contributed to **OpenROS-Rust**!
 - **[@AASHS25](https://github.com/AASHS25)** — `/interface ethernet monitor` SFP/SFP+/SFP28 DDM diagnostics (SFF-8472 decoder & `ethtool` generic-netlink reader, [#13](https://github.com/dionipe/OpenROS-Rust/pull/13)), Clippy `is_multiple_of` cleanup ([#14](https://github.com/dionipe/OpenROS-Rust/pull/14)), `rustls-pemfile` → `rustls-pki-types` TLS migration ([#15](https://github.com/dionipe/OpenROS-Rust/pull/15)), `resolve_file_path` `Files` directory sandbox fix ([#19](https://github.com/dionipe/OpenROS-Rust/pull/19)), strict structural password-hash validation ([#20](https://github.com/dionipe/OpenROS-Rust/pull/20)), generic REST `GET` secret-field redaction ([#21](https://github.com/dionipe/OpenROS-Rust/pull/21)), container `root-dir` recursive-delete sandbox fix ([#22](https://github.com/dionipe/OpenROS-Rust/pull/22)), and scheduler `owner` privilege-escalation fix ([#23](https://github.com/dionipe/OpenROS-Rust/pull/23))
 - **[@bembenk18](https://github.com/bembenk18)** (Bay) — Web XSS/CRLF/security-header hardening across `/userman`, WebFig & Hotspot redirects, plus `/rest/user-manager/reload` endpoint & input validation fixes ([#18](https://github.com/dionipe/OpenROS-Rust/pull/18)), and WinBox `Traffic Monitor` / CLI `enable` `owner` enforcement ([#29](https://github.com/dionipe/OpenROS-Rust/pull/29))
 - **[@wenasong](https://github.com/wenasong)** — FTLC native helpers pipeline (`openros-romon-tx/rx`, `openros-torch-cap`, `openros-rawio`), pure-Rust I2C/SMBus & M.2 slot power control, 4G/5G WWAN support (`/interface lte`), and Lenovo ThinkCentre M90n-1 Nano IoT bare-metal profile ([#28](https://github.com/dionipe/OpenROS-Rust/pull/28))
-- **[@arunnurhuda](https://github.com/arunnurhuda)** (Arun Nurhuda) — Pure `merge_ipv4_records()` fix ensuring unique `*D<n>` IDs so `/32` P2P IPv4 addresses never collide or disappear in WinBox ([#30](https://github.com/dionipe/OpenROS-Rust/pull/30)), plus BGP dynamic route flags (`DAb`), RTBH `RTD_BLACKHOLE`, humanized session filters, and WinBox `[44, 80]` chain dropdown ([#31](https://github.com/dionipe/OpenROS-Rust/pull/31))
+- **[@arunnurhuda](https://github.com/arunnurhuda)** (Arun Nurhuda) — Pure `merge_ipv4_records()` fix ensuring unique `*D<n>` IDs so `/32` P2P IPv4 addresses never collide or disappear in WinBox ([#30](https://github.com/dionipe/OpenROS-Rust/pull/30)), BGP dynamic route flags (`DAb`), RTBH `RTD_BLACKHOLE`, humanized session filters & WinBox `[44, 80]` chain dropdown ([#31](https://github.com/dionipe/OpenROS-Rust/pull/31)), and RouterOS-style interactive terminal pager across CLI/SSH, WinBox & WebFig ([#32](https://github.com/dionipe/OpenROS-Rust/pull/32))
 
 [![Contributors](https://contrib.rocks/image?repo=dionipe/OpenROS-Rust)](https://github.com/dionipe/OpenROS-Rust/graphs/contributors)
 

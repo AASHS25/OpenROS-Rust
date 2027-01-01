@@ -231,7 +231,7 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 /system package update install
 
 # Upgrade offline: upload .orospkg via SCP/SFTP ke /files/ (atau WinBox/WebFig Files)
-# scp openros-rust-0.8.13-x86_64.orospkg admin@<IP-ROUTER>:/files/
+# scp openros-rust-0.8.14-x86_64.orospkg admin@<IP-ROUTER>:/files/
 /system package upgrade
 /system reboot
 
