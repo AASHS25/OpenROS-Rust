@@ -3249,6 +3249,13 @@ async fn write_http_chunk<S: AsyncWriteExt + Unpin>(stream: &mut S, data: &[u8])
     stream.flush().await
 }
 
+/// `true` when `/rest/exec/stream` will stream `cmd` live instead of returning one result.
+fn exec_is_live(cmd: &str, is_mock: bool) -> bool {
+    !is_mock
+        && (openros_engine::packages::parse_update_stream_action(cmd, &[]).is_some()
+            || openros_cli::parse_streaming_command(cmd, &[]).is_some())
+}
+
 async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Unpin>(
     req: &HttpRequest,
     stream: &mut S,
@@ -3287,14 +3294,22 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
         .trim()
         .to_string();
 
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.flush().await?;
-
     let is_mock = {
         let g = engine.lock().expect("engine mutex poisoned");
         g.backend().backend_name() == "mock"
     };
+    // Live commands (ping, torch, package downloads) keep scrolling; everything else is a
+    // finished result that WebFig may show one screen at a time.
+    let live_hdr = if exec_is_live(&cmd, is_mock) {
+        "X-OpenROS-Live: 1\r\n"
+    } else {
+        ""
+    };
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\n{live_hdr}Connection: close\r\n\r\n"
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.flush().await?;
     if !is_mock
         && let Some(action) = openros_engine::packages::parse_update_stream_action(&cmd, &[])
     {
@@ -3826,6 +3841,16 @@ fn run_live_cve_kev_scan() -> JsonValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_stream_marks_only_live_commands() {
+        assert!(exec_is_live("/ping 192.0.2.1", false));
+        assert!(exec_is_live("/tool ping 192.0.2.1", false));
+        assert!(!exec_is_live("/ip route print", false));
+        assert!(!exec_is_live("", false));
+        // The mock backend never streams.
+        assert!(!exec_is_live("/ping 192.0.2.1", true));
+    }
     use openros_sys::MockBackend;
 
     fn basic_hdr(user: &str, pass: &str) -> String {

@@ -7,6 +7,8 @@
 //! - **Ctrl+X** Safe Mode toggle (`safe-mode take` / `safe-mode release`)
 //! - Persistent command history & search (`Ctrl+R`)
 
+pub mod pager;
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -1850,6 +1852,39 @@ fn run_local_update_with_progress<B: SystemBackend>(
     Ok(())
 }
 
+/// Split the RouterOS `without-paging` flag off a command line.
+/// Returns the line to execute and whether long output may be paged.
+pub fn split_without_paging(line: &str) -> (String, bool) {
+    if !line.split_whitespace().any(|t| t == "without-paging") {
+        return (line.to_string(), true);
+    }
+    let stripped: Vec<&str> = line
+        .split_whitespace()
+        .filter(|t| *t != "without-paging")
+        .collect();
+    (stripped.join(" "), false)
+}
+
+/// Write command output to an interactive terminal, paging it RouterOS-style when it is
+/// longer than one screen. `dims` is the terminal `(columns, rows)`.
+fn write_paged(
+    stdout: &mut io::Stdout,
+    text: &str,
+    dims: Option<(usize, usize)>,
+    paging: bool,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    if paging
+        && let Some((cols, rows)) = dims
+        && let Some(mut keys) = pager::RawKeys::enter()
+    {
+        let (rows, cols) = pager::effective_size(rows, cols, || keys.query_size(&mut *stdout));
+        return pager::page_output(stdout, text, rows, cols, &mut || keys.read_key());
+    }
+    let _ = (dims, paging);
+    write!(stdout, "{text}")
+}
+
 pub fn run_interactive_session<S: CliSession>(session: &mut S) -> io::Result<()> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {
@@ -1943,10 +1978,11 @@ pub fn run_interactive_session<S: CliSession>(session: &mut S) -> io::Result<()>
                     }
                     continue;
                 }
-                match session.execute_line(trimmed) {
+                let (cmd, paging) = split_without_paging(trimmed);
+                match session.execute_line(&cmd) {
                     Ok(text) => {
                         if !text.is_empty() {
-                            write!(stdout, "{text}")?;
+                            write_paged(&mut stdout, &text, rl.dimensions(), paging)?;
                         }
                     }
                     Err(err) => writeln!(stdout, "{RED_BOLD}error:{RESET} {err}")?,
@@ -2027,6 +2063,21 @@ mod tests {
     use super::*;
     use openros_sys::MockBackend;
     use std::io::Cursor;
+
+    #[test]
+    fn without_paging_flag_is_removed_from_the_command() {
+        assert_eq!(
+            split_without_paging("/ip route print without-paging"),
+            ("/ip route print".to_string(), false)
+        );
+        assert_eq!(
+            split_without_paging("/ip route print where dst-address~\"10.\""),
+            (
+                "/ip route print where dst-address~\"10.\"".to_string(),
+                true
+            )
+        );
+    }
 
     #[test]
     fn interactive_session_runs_commands_and_exits() {

@@ -328,6 +328,36 @@ struct TerminalChannel {
     history_idx: Option<usize>,
     esc_state: u8,
     active_stream: Option<TerminalStream>,
+    /// Long command output waiting for the next key (`-- [Q quit|D dump|up|down]`).
+    pager: Option<openros_cli::pager::Pager>,
+    /// Bytes of an escape sequence (arrow or page key) being collected while paging.
+    pager_seq: Vec<u8>,
+    rows: usize,
+    cols: usize,
+}
+
+/// Terminal size assumed until the WinBox client reports one.
+const TERMINAL_DEFAULT_ROWS: usize = 24;
+const TERMINAL_DEFAULT_COLS: usize = 80;
+
+/// Best-effort `(rows, cols)` from a MEPTY login/resize message. The field ids are not
+/// documented, so take the two small numeric fields (pixel sizes are larger than 400) and
+/// treat the larger one as the width. Set `OPENROS_DEBUG_TERMINAL=1` to log the raw fields.
+fn terminal_size_from_msg(msg: &M2Message) -> Option<(usize, usize)> {
+    if std::env::var_os("OPENROS_DEBUG_TERMINAL").is_some() {
+        eprintln!("winbox: terminal size message fields={:?}", msg.fields);
+    }
+    let vals: Vec<usize> = msg
+        .fields
+        .iter()
+        .filter(|(id, _)| (id & 0x00FF_0000) != 0x00FF_0000 && ![STD_ID, 0x02, 0x03].contains(id))
+        .filter_map(|(_, v)| match v {
+            crate::m2::M2Value::U32(n) if (5..=400).contains(n) => Some(*n as usize),
+            _ => None,
+        })
+        .collect();
+    let [a, b, ..] = vals[..] else { return None };
+    Some((a.min(b), a.max(b)))
 }
 
 #[derive(Clone, Copy)]
@@ -4708,6 +4738,8 @@ fn handle_terminal<B: SystemBackend + 'static>(
             };
             let prompt_bytes = prompt.into_bytes();
             let offset = prompt_bytes.len() as u32;
+            let (rows, cols) = terminal_size_from_msg(msg)
+                .unwrap_or((TERMINAL_DEFAULT_ROWS, TERMINAL_DEFAULT_COLS));
             session.terminals.insert(
                 handle,
                 TerminalChannel {
@@ -4720,6 +4752,10 @@ fn handle_terminal<B: SystemBackend + 'static>(
                     history_idx: None,
                     esc_state: 0,
                     active_stream: None,
+                    pager: None,
+                    pager_seq: Vec::new(),
+                    rows,
+                    cols,
                 },
             );
             let mut rep = base_reply(msg);
@@ -4753,6 +4789,44 @@ fn handle_terminal<B: SystemBackend + 'static>(
             let mut out_bytes = Vec::new();
             let mut utf8_buf: Vec<u8> = Vec::new();
             for &b in input {
+                // Long output is waiting on a key: Space/Enter/arrows/D/Q drive the pager.
+                if let Some(pager) = chan.pager.as_mut() {
+                    use openros_cli::pager::{PagerKey, parse_key};
+                    let key = if chan.pager_seq.is_empty() {
+                        if b == 0x1B {
+                            chan.pager_seq.push(b);
+                            None
+                        } else {
+                            Some(parse_key(&[b]))
+                        }
+                    } else {
+                        chan.pager_seq.push(b);
+                        let seq = &chan.pager_seq;
+                        if seq.len() == 2 && seq[1] != b'[' && seq[1] != b'O' {
+                            Some(PagerKey::Quit) // Esc followed by another key
+                        } else if seq.len() >= 3 && (b == b'~' || b.is_ascii_alphabetic()) {
+                            Some(parse_key(seq))
+                        } else if seq.len() > 6 {
+                            Some(PagerKey::Ignore)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(key) = key {
+                        chan.pager_seq.clear();
+                        let step = pager.key(key);
+                        out_bytes.extend_from_slice(step.out.replace('\n', "\r\n").as_bytes());
+                        if step.done {
+                            chan.pager = None;
+                            let guard = engine.lock().expect("engine mutex poisoned");
+                            let prompt = guard.prompt_for_context(&session.username, &chan.ctx);
+                            out_bytes.extend_from_slice(
+                                openros_cli::format_colored_prompt(&prompt).as_bytes(),
+                            );
+                        }
+                    }
+                    continue;
+                }
                 // If a live-streaming command is currently running, only Ctrl+C interrupts it
                 if chan.active_stream.is_some() {
                     if b == 0x03 {
@@ -5004,18 +5078,36 @@ fn handle_terminal<B: SystemBackend + 'static>(
                             }
                         }
                         let mut guard = engine.lock().expect("engine mutex poisoned");
+                        let mut paging_started = false;
                         if !trimmed.is_empty() {
+                            let (exec_line, paging) = openros_cli::split_without_paging(trimmed);
                             match openros_script::execute_cli_line(
                                 &mut chan.vm,
                                 &mut guard,
                                 &mut chan.ctx,
-                                trimmed,
+                                &exec_line,
                                 &session.username,
                             ) {
                                 Ok(out) => {
-                                    out_bytes.extend_from_slice(
-                                        out.text.replace('\n', "\r\n").as_bytes(),
-                                    );
+                                    let pager = if paging {
+                                        openros_cli::pager::Pager::new(
+                                            &out.text, chan.rows, chan.cols,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(pager) = pager {
+                                        let step = pager.begin();
+                                        out_bytes.extend_from_slice(
+                                            step.out.replace('\n', "\r\n").as_bytes(),
+                                        );
+                                        chan.pager = Some(pager);
+                                        paging_started = true;
+                                    } else {
+                                        out_bytes.extend_from_slice(
+                                            out.text.replace('\n', "\r\n").as_bytes(),
+                                        );
+                                    }
                                 }
                                 Err(err) => {
                                     out_bytes.extend_from_slice(
@@ -5024,10 +5116,12 @@ fn handle_terminal<B: SystemBackend + 'static>(
                                 }
                             }
                         }
-                        let prompt = guard.prompt_for_context(&session.username, &chan.ctx);
-                        out_bytes.extend_from_slice(
-                            openros_cli::format_colored_prompt(&prompt).as_bytes(),
-                        );
+                        if !paging_started {
+                            let prompt = guard.prompt_for_context(&session.username, &chan.ctx);
+                            out_bytes.extend_from_slice(
+                                openros_cli::format_colored_prompt(&prompt).as_bytes(),
+                            );
+                        }
                     }
                     0x08 | 0x7F => {
                         if chan.line_buf.pop().is_some() {
@@ -5116,7 +5210,16 @@ fn handle_terminal<B: SystemBackend + 'static>(
             }
             events
         }
-        MEPTY_RESIZE => Vec::new(),
+        MEPTY_RESIZE => {
+            if let Some(handle) = msg.get_u32(STD_ID)
+                && let Some(chan) = session.terminals.get_mut(&handle)
+                && let Some((rows, cols)) = terminal_size_from_msg(msg)
+            {
+                chan.rows = rows;
+                chan.cols = cols;
+            }
+            Vec::new()
+        }
         MEPTY_LOGOUT => {
             if let Some(handle) = msg.get_u32(STD_ID)
                 && let Some(chan) = session.terminals.remove(&handle)
@@ -5571,6 +5674,86 @@ mod tests {
         }
         names.sort();
         assert_eq!(names, vec!["RTBH-IN".to_string(), "export-out".to_string()]);
+    }
+
+    fn terminal_text(events: &[M2Message]) -> String {
+        events
+            .iter()
+            .filter_map(|m| m.get_raw(0x02))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn terminal_pager_pauses_long_output_and_follows_keys() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+        let mut login = M2Message::new();
+        login.add_u32_array(SYS_TO, vec![76]);
+        login.add_u32_array(SYS_FROM, vec![0, 1]);
+        login.add_u32(SYS_CMD, MEPTY_LOGIN);
+        let handle = dispatch_message(&mut session, &login, &engine)[0]
+            .get_u32(STD_ID)
+            .unwrap();
+        session.terminals.get_mut(&handle).unwrap().rows = 5;
+
+        let mut press = |bytes: &[u8]| -> String {
+            let mut m = M2Message::new();
+            m.add_u32_array(SYS_TO, vec![76]);
+            m.add_u32_array(SYS_FROM, vec![0, 1]);
+            m.add_u32(SYS_CMD, MEPTY_DATA);
+            m.add_u32(STD_ID, handle);
+            m.add_raw(0x02, bytes.to_vec());
+            terminal_text(&dispatch_message(&mut session, &m, &engine))
+        };
+
+        let paged = press(b"/system resource print\r");
+        // The output stops on the pager prompt, with no new CLI prompt after it.
+        assert!(
+            paged.ends_with(openros_cli::pager::PAGER_PROMPT),
+            "{paged:?}"
+        );
+        // Enter and Down scroll one line, and the pager keeps the terminal until it ends.
+        assert!(press(b"\r").contains(openros_cli::pager::PAGER_PROMPT));
+        assert!(press(b"\x1b[B").contains(openros_cli::pager::PAGER_PROMPT));
+        // Typing while paging is not added to the command line.
+        let ignored = press(b"x");
+        assert!(
+            ignored.contains(openros_cli::pager::PAGER_PROMPT),
+            "{ignored:?}"
+        );
+        let quit = press(b"q");
+        assert!(quit.contains("[admin@"), "prompt returns after Q: {quit:?}");
+        assert!(!quit.contains(openros_cli::pager::PAGER_PROMPT));
+
+        // D dumps the rest, and `without-paging` skips the pager.
+        press(b"/system resource print\r");
+        let dumped = press(b"d");
+        assert!(dumped.contains("[admin@") && !dumped.contains(openros_cli::pager::PAGER_PROMPT));
+        let plain = press(b"/system resource print without-paging\r");
+        assert!(
+            !plain.contains(openros_cli::pager::PAGER_PROMPT),
+            "{plain:?}"
+        );
+        assert!(plain.contains("[admin@"));
+    }
+
+    #[test]
+    fn terminal_size_is_read_from_small_numeric_fields_only() {
+        let mut m = M2Message::new();
+        m.add_u32_array(SYS_TO, vec![76]);
+        m.add_u32(STD_ID, 1);
+        m.add_u32(0x05, 120);
+        m.add_u32(0x06, 40);
+        assert_eq!(terminal_size_from_msg(&m), Some((40, 120)));
+        // Pixel sizes and a lone value are not a size.
+        let mut px = M2Message::new();
+        px.add_u32(0x05, 1024);
+        px.add_u32(0x06, 768);
+        assert_eq!(terminal_size_from_msg(&px), None);
+        let mut one = M2Message::new();
+        one.add_u32(0x05, 80);
+        assert_eq!(terminal_size_from_msg(&one), None);
     }
 
     #[test]
