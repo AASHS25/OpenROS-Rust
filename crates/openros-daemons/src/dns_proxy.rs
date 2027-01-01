@@ -944,8 +944,10 @@ mod tests {
     fn forward_zone_uses_longest_suffix() {
         let a: SocketAddr = "192.0.2.1:53".parse().unwrap();
         let b: SocketAddr = "192.0.2.2:53".parse().unwrap();
-        let mut r = DnsResolver::default();
-        r.upstreams = vec!["192.0.2.9:53".parse().unwrap()];
+        let mut r = DnsResolver {
+            upstreams: vec!["192.0.2.9:53".parse().unwrap()],
+            ..Default::default()
+        };
         r.set_forward_zones(vec![
             ("example.com".into(), true, vec![a]),
             ("sub.example.com".into(), true, vec![b]),

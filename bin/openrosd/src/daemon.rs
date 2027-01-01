@@ -553,10 +553,10 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                 {
                     forward_zones.push((r.name.clone(), r.match_subdomain, servers.clone()));
                 }
-            } else if !r.regexp.is_empty() {
-                if let Ok(ip) = r.address.parse::<std::net::Ipv4Addr>() {
-                    regex_static.push((r.regexp.clone(), ip));
-                }
+            } else if !r.regexp.is_empty()
+                && let Ok(ip) = r.address.parse::<std::net::Ipv4Addr>()
+            {
+                regex_static.push((r.regexp.clone(), ip));
             }
         }
         dns.set_forward_zones(forward_zones);

@@ -1375,6 +1375,7 @@ pub trait SystemBackend: Send {
         comment: String,
     ) -> Result<String, String>;
     /// RouterOS-extended static entry: `type=FWD` with `forward-to`/`match-subdomain`, or `regexp=`.
+    #[allow(clippy::too_many_arguments)]
     fn add_dns_static_ex(
         &mut self,
         name: String,
