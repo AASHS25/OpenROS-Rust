@@ -2206,6 +2206,7 @@ impl<B: SystemBackend> Engine<B> {
                 ) {
                     kv.insert("owner".into(), actor.to_string());
                 }
+                validate_user_manager_radius_fields(path, &kv)?;
                 let id = self.backend.add_generic(path, kv)?;
                 Ok(ret_output(id))
             }
@@ -2220,6 +2221,7 @@ impl<B: SystemBackend> Engine<B> {
                 ) {
                     updates.insert("owner".into(), actor.to_string());
                 }
+                validate_user_manager_radius_fields(path, &updates)?;
                 for t in targets {
                     self.backend.set_generic(path, &t, updates.clone())?;
                 }
@@ -16198,6 +16200,59 @@ pub fn validate_no_control_chars(key: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `/rw/etc/freeradius/clients.conf` (`render_freeradius_clients` in
+/// `crates/openros-engine/src/user_manager.rs`) is FreeRADIUS's brace-delimited config format:
+/// `client <name> { ipaddr = ...\n secret = "..." \n}`. `address`/`secret` from
+/// `user-manager/router` go into it with no character validation at all (unlike `name`, which
+/// the renderer itself already filters to a safe alphanumeric set). A newline followed by a `}`
+/// closes the current `client` block early and a fresh `client evil { ipaddr = 0.0.0.0/0
+/// secret = "..." }` can follow -- a rogue client trusted from *any* IP, with a secret the
+/// attacker chose. Reachable with plain `Policy::Write` via `/user-manager router add`/`set`
+/// (no dedicated CLI handler exists for this table at all).
+fn validate_freeradius_client_field(key: &str, val: &str) -> Result<(), String> {
+    validate_no_control_chars(key, val)?;
+    if val.contains(['{', '}']) {
+        return Err(format!(
+            "parameter '{key}' cannot contain '{{' or '}}' (FreeRADIUS clients.conf is brace-delimited)"
+        ));
+    }
+    Ok(())
+}
+
+/// Shared by the fully-generic CLI `"add"`/`"set"` dispatch arm (neither `user-manager/router`
+/// nor `user-manager/user` has a dedicated handler) and `validate_generic_fields` (REST
+/// generic), so both entry points enforce the same FreeRADIUS-safety rules.
+///
+/// `user-manager/user`'s `name` is written verbatim, starting at column 0, into
+/// `/rw/etc/freeradius/users` (`render_freeradius_users`) -- FreeRADIUS's `users` file treats
+/// any line starting at column 0 as a brand new user entry, so a bare newline in `name` is
+/// already enough to inject one (no brace/quote trick needed at all). `password`/`caller-id`
+/// sit inside a quoted string on the same line as `name`; the renderer escapes `"` in both but
+/// not a newline, so the same injection reaches the config through either field too.
+fn validate_user_manager_radius_fields(
+    path: &str,
+    fields: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    match path {
+        "user-manager/router" => {
+            for key in ["address", "shared-secret"] {
+                if let Some(v) = fields.get(key) {
+                    validate_freeradius_client_field(key, v)?;
+                }
+            }
+        }
+        "user-manager/user" => {
+            for key in ["name", "password", "caller-id"] {
+                if let Some(v) = fields.get(key) {
+                    validate_no_control_chars(key, v)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Returns true if `key` legitimately accepts multi-line text (scripts, notes, PEM certs, raw configs).
 pub fn is_multiline_allowed_key(key: &str) -> bool {
     matches!(
@@ -16290,6 +16345,10 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
     {
         openros_auth::validate_username(name)?;
     }
+    // [security] `user-manager/router` and `user-manager/user` have no dedicated CLI handler
+    // either -- same REST-generic-bypass pattern as `"user"` above, see
+    // `validate_user_manager_radius_fields` for the FreeRADIUS injection this closes.
+    validate_user_manager_radius_fields(table, fields)?;
     if matches!(
         table,
         "certificate"
@@ -18952,5 +19011,81 @@ mod tests {
         let mut rename = BTreeMap::new();
         rename.insert("name".into(), "noc:0:0::/root:/bin/sh".into());
         assert!(engine.set_generic_entry("user", &uid, rename).is_err());
+    }
+
+    #[test]
+    fn user_manager_rejects_freeradius_config_injection_via_cli_and_generic_rest() {
+        // Neither `user-manager/router` nor `user-manager/user` has a dedicated CLI handler, so
+        // `add`/`set` fall through to the fully generic dispatch arm, which used to write
+        // straight to the backend with zero validation. `address`/`shared-secret` from
+        // `user-manager/router` go unquoted into FreeRADIUS's brace-delimited clients.conf; a
+        // newline followed by `}` closes the current `client` block early and a rogue
+        // `client evil { ipaddr = 0.0.0.0/0 ... }` can follow, trusting RADIUS requests from
+        // *any* IP. `name` from `user-manager/user` is written verbatim at column 0 into the
+        // FreeRADIUS `users` file, where a bare newline alone is enough to start a brand new
+        // entry. Both reachable with plain Policy::Write.
+        let mut engine = Engine::new(MockBackend::new());
+
+        let err = engine
+            .execute(
+                "/user-manager router add address=\"10.0.0.1\n}\nclient evil {\" shared-secret=x",
+                "admin",
+            )
+            .expect_err("a brace-carrying router address must be rejected");
+        assert!(err.contains('{') || err.contains("newline"), "got: {err}");
+        assert!(
+            engine
+                .backend()
+                .list_generic("user-manager/router")
+                .is_empty()
+        );
+
+        let err = engine
+            .execute(
+                "/user-manager user add name=\"victim\nattacker Cleartext-Password := x\"",
+                "admin",
+            )
+            .expect_err("a newline-carrying username must be rejected");
+        assert!(err.contains("newline"), "got: {err}");
+        assert!(
+            engine
+                .backend()
+                .list_generic("user-manager/user")
+                .is_empty()
+        );
+
+        let mut evil_router = BTreeMap::new();
+        evil_router.insert("address".into(), "10.0.0.1\n}\nclient evil {".to_string());
+        evil_router.insert("shared-secret".into(), "x".into());
+        assert!(
+            engine
+                .add_generic_entry("user-manager/router", evil_router)
+                .is_err()
+        );
+
+        let mut evil_user = BTreeMap::new();
+        evil_user.insert("name".into(), "victim\nattacker".into());
+        assert!(
+            engine
+                .add_generic_entry("user-manager/user", evil_user)
+                .is_err()
+        );
+
+        // Legitimate entries still work normally through both paths.
+        assert!(
+            engine
+                .execute(
+                    "/user-manager router add address=10.0.0.1 shared-secret=NormalSecret123",
+                    "admin"
+                )
+                .is_ok()
+        );
+        let mut ok_user = BTreeMap::new();
+        ok_user.insert("name".into(), "normaluser".into());
+        assert!(
+            engine
+                .add_generic_entry("user-manager/user", ok_user)
+                .is_ok()
+        );
     }
 }
