@@ -2275,6 +2275,61 @@ pub fn handle_http_request<B: SystemBackend>(
 
     let (cmd, extra_args) = match req.method.as_str() {
         "GET" => {
+            let decoded_path = percent_decode(menu_path);
+            let is_mutating_segment = decoded_path.split('/').any(|seg| {
+                seg.contains('=')
+                    || matches!(
+                        seg.to_ascii_lowercase().as_str(),
+                        "add"
+                            | "set"
+                            | "unset"
+                            | "remove"
+                            | "delete"
+                            | "enable"
+                            | "disable"
+                            | "move"
+                            | "comment"
+                            | "reset"
+                            | "reset-counters"
+                            | "reset-configuration"
+                            | "reboot"
+                            | "shutdown"
+                            | "upgrade"
+                            | "install"
+                            | "uninstall"
+                            | "upload"
+                            | "import"
+                            | "restore"
+                            | "load"
+                            | "save"
+                            | "run"
+                            | "start"
+                            | "stop"
+                            | "restart"
+                            | "reload"
+                            | "kill"
+                            | "kick"
+                            | "flush"
+                            | "clear"
+                            | "make-static"
+                            | "copy"
+                            | "rename"
+                            | "renew"
+                            | "release"
+                            | "force-update"
+                            | "send"
+                    )
+            });
+            if is_mutating_segment {
+                return HttpResponse::json(
+                    405,
+                    "Method Not Allowed",
+                    &json!({
+                        "error": 405,
+                        "message": "HTTP GET is read-only; use PUT/POST/PATCH/DELETE for mutations"
+                    }),
+                );
+            }
             if let Some((parent, raw_id)) = menu_path.rsplit_once('/')
                 && (raw_id.starts_with('*')
                     || raw_id.starts_with("%2A")
@@ -4332,5 +4387,60 @@ mod tests {
             .find(|r| r.get(".id").map(String::as_str) == Some(id.as_str()))
             .and_then(|r| r.get("owner").cloned());
         assert_eq!(owner_after_patch.as_deref(), Some("noc"));
+    }
+
+    #[test]
+    fn rest_get_rejects_cli_mutations_in_url_path() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::default()));
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/user add name=noc group=write password=nocpw", "admin")
+                .unwrap();
+            let groups = g.backend().list_generic("user/group");
+            let users = g.backend().list_generic("user");
+            auth.lock().unwrap().sync_from_tables(&groups, &users);
+        }
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), "Basic bm9jOm5vY3B3".into()); // noc:nocpw
+
+        for bad_path in [
+            "/rest/ip/firewall/address-list/add/list=uji-t8/address=192.0.2.10",
+            "/rest/ip/firewall/address-list/set/*1/comment=hacked",
+            "/rest/ip/firewall/address-list/remove/*1",
+            "/rest/system/reboot",
+        ] {
+            let req = HttpRequest {
+                method: "GET".into(),
+                path: bad_path.into(),
+                headers: hdrs.clone(),
+                body: Vec::new(),
+            };
+            let resp = handle_http_request(&req, &engine, &auth);
+            assert_eq!(
+                resp.status, 405,
+                "GET {bad_path} must be rejected with 405 Method Not Allowed"
+            );
+        }
+
+        // Normal read-only GET still works.
+        let ok_req = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/ip/firewall/address-list".into(),
+            headers: hdrs,
+            body: Vec::new(),
+        };
+        let ok_resp = handle_http_request(&ok_req, &engine, &auth);
+        assert_eq!(ok_resp.status, 200);
+        assert_eq!(
+            engine
+                .lock()
+                .unwrap()
+                .backend()
+                .list_generic("ip/firewall/address-list")
+                .len(),
+            0,
+            "GET must never create firewall address-list entries"
+        );
     }
 }
