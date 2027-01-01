@@ -243,22 +243,37 @@ fn main() -> ExitCode {
             #[cfg(unix)]
             {
                 let sock = daemon::ipc_socket_path();
-                if config_path.is_none()
-                    && sock.exists()
-                    && let Ok(mut ipc_session) = daemon::IpcCliSession::connect(&sock, &actor)
-                {
-                    return match ipc_session.execute_line(&cmd) {
-                        Ok(text) => {
-                            if !text.is_empty() {
-                                print!("{text}");
-                            }
-                            ExitCode::SUCCESS
+                let over_ssh = std::env::var_os("SSH_CONNECTION").is_some()
+                    || std::env::var_os("SSH_CLIENT").is_some();
+                if over_ssh && (config_path.is_some() || !sock.exists()) {
+                    eprintln!("error: daemon IPC socket not available");
+                    return ExitCode::FAILURE;
+                }
+                if config_path.is_none() && sock.exists() {
+                    match daemon::IpcCliSession::connect(&sock, &actor) {
+                        Ok(mut ipc_session) => {
+                            return match ipc_session.execute_line(&cmd) {
+                                Ok(text) => {
+                                    if !text.is_empty() {
+                                        print!("{text}");
+                                    }
+                                    ExitCode::SUCCESS
+                                }
+                                Err(err) => {
+                                    eprintln!("error: {err}");
+                                    ExitCode::FAILURE
+                                }
+                            };
                         }
-                        Err(err) => {
+                        Err(err) if over_ssh => {
+                            // Never fall back to an in-process admin engine for SSH
+                            // sessions: daemon outage, ACL denial, or IPC errors must
+                            // fail closed instead of bypassing /ip service and RBAC.
                             eprintln!("error: {err}");
-                            ExitCode::FAILURE
+                            return ExitCode::FAILURE;
                         }
-                    };
+                        Err(_) => {}
+                    }
                 }
             }
             let mut engine = match make_engine(config_path) {
