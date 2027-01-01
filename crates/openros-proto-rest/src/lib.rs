@@ -851,7 +851,10 @@ fn authorize_rest_request<B: SystemBackend>(
                         || rest_sub.starts_with("generic/user/")
                         || rest_sub == "routing/bird/custom-config"
                         || rest_sub == "tool/proxy-lb/raw-config"
-                        || rest_sub == "container/action"
+                        || rest_sub == "container"
+                        || rest_sub.starts_with("container/")
+                        || rest_sub == "generic/container"
+                        || rest_sub.starts_with("generic/container/")
                         || rest_sub == "system/reset-configuration"
                         || rest_sub == "system/backup/load")
                     && !guard.has_policy(&canonical, Policy::Policy)
@@ -3509,6 +3512,23 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
     } else if !is_mock
         && let Some((program, args)) = openros_cli::parse_streaming_command(&cmd, &[])
     {
+        // OR-20: Enforce Policy::Write + Policy::Policy before spawning shell escape (`!cmd` / `sh`).
+        let allowed_stream = {
+            let guard = auth.lock().expect("auth mutex poisoned");
+            if program == "sh" {
+                guard.has_policy(&actor, Policy::Write) && guard.has_policy(&actor, Policy::Policy)
+            } else if matches!(program.as_str(), "iperf3" | "openros-pkg") {
+                guard.has_policy(&actor, Policy::Write)
+            } else {
+                guard.has_policy(&actor, Policy::Read)
+            }
+        };
+        if !allowed_stream {
+            let _ = write_http_chunk(stream, b"error: not enough permissions\n").await;
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+            let _ = stream.flush().await;
+            return Ok(());
+        }
         use std::io::Read;
         use std::process::{Command, Stdio};
 

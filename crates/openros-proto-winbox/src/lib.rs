@@ -1474,7 +1474,10 @@ fn dispatch_message<B: SystemBackend + 'static>(
         let allowed = {
             let guard = engine.lock().expect("engine mutex poisoned");
             let has_write = guard.actor_has_policy(&session.username, openros_auth::Policy::Write);
-            let needs_policy = matches!(to, [13, 1] | [13, 2]);
+            let needs_policy = matches!(
+                to,
+                [13, 1] | [13, 2] | [146] | [146, 1] | [146, 2] | [146, 3] | [146, 4] | [146, 5]
+            );
             has_write
                 && (!needs_policy
                     || guard.actor_has_policy(&session.username, openros_auth::Policy::Policy))
@@ -5323,18 +5326,29 @@ fn handle_terminal<B: SystemBackend + 'static>(
                             && let Some((program, args)) =
                                 openros_cli::parse_streaming_command(trimmed, &chan.ctx)
                         {
-                            // OR-21: Enforce RBAC before spawning terminal streaming commands.
+                            // OR-20 & OR-21: Enforce RBAC before spawning terminal streaming commands.
                             let allowed_stream = {
                                 let guard = engine.lock().expect("engine mutex poisoned");
-                                let needs_write =
-                                    matches!(program.as_str(), "iperf3" | "openros-pkg");
-                                guard
-                                    .actor_has_policy(&session.username, openros_auth::Policy::Read)
-                                    && (!needs_write
+                                if program == "sh" {
+                                    guard.actor_has_policy(
+                                        &session.username,
+                                        openros_auth::Policy::Write,
+                                    ) && guard.actor_has_policy(
+                                        &session.username,
+                                        openros_auth::Policy::Policy,
+                                    )
+                                } else {
+                                    let needs_write =
+                                        matches!(program.as_str(), "iperf3" | "openros-pkg");
+                                    guard.actor_has_policy(
+                                        &session.username,
+                                        openros_auth::Policy::Read,
+                                    ) && (!needs_write
                                         || guard.actor_has_policy(
                                             &session.username,
                                             openros_auth::Policy::Write,
                                         ))
+                                }
                             };
                             if !allowed_stream {
                                 out_bytes.extend_from_slice(

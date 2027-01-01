@@ -580,15 +580,12 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                     .cloned()
                     .unwrap_or_default();
                 let mut domains = std::collections::BTreeSet::new();
-                if let Some(fname) = r.get("file").filter(|s| !s.is_empty()) {
-                    let p = if fname.starts_with('/') {
-                        PathBuf::from(fname)
-                    } else {
-                        PathBuf::from("/rw/files").join(fname)
-                    };
-                    if let Ok(text) = std::fs::read_to_string(&p) {
-                        domains.extend(openros_daemons::dns_proxy::parse_adlist_text(&text));
-                    }
+                if let Some(fname) = r.get("file").filter(|s| !s.is_empty())
+                    && let Ok(p) =
+                        openros_engine::resolve_confined_file_path(Path::new("/rw/files"), fname)
+                    && let Ok(text) = std::fs::read_to_string(&p)
+                {
+                    domains.extend(openros_daemons::dns_proxy::parse_adlist_text(&text));
                 }
                 // Check cached downloaded adlist file by sanitized ID
                 let cache_path = format!("/run/openros-adlist-{}.txt", id.trim_start_matches('*'));

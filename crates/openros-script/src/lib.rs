@@ -770,14 +770,8 @@ pub fn execute_cli_line<B: SystemBackend>(
             }
         }
         let raw_name = file_arg.ok_or("usage: /import <file.rsc> [dry-run=yes]")?;
-        let path = {
-            let p = std::path::PathBuf::from(&raw_name);
-            if p.is_absolute() && p.exists() {
-                p
-            } else {
-                engine.files_dir().join(&raw_name)
-            }
-        };
+        // OR-39: Strictly confine `/import` to `engine.files_dir()` (reject absolute paths & `..`).
+        let path = openros_engine::resolve_confined_file_path(engine.files_dir(), &raw_name)?;
         let source = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
         let saved_ctx = engine.context().to_vec();

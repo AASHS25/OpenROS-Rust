@@ -246,6 +246,42 @@ pub fn process_rss_bytes(pid: u32) -> u64 {
     pages.saturating_mul(4096)
 }
 
+/// OR-11: Validate a container bind-mount source path so host root `/` or sensitive system
+/// directories can never be mounted into a container. Only paths strictly inside
+/// `<base_dir>/mounts/` (no `..` traversal) are permitted.
+pub fn validate_mount_src(src: &str, base_dir: &Path) -> Result<PathBuf, String> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        return Err("invalid container mount source".into());
+    }
+    let raw_path = Path::new(trimmed);
+    for comp in raw_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("container mount source cannot contain '..'".into());
+        }
+    }
+    let mounts_root = base_dir.join("mounts");
+    let resolved = if raw_path.is_absolute() {
+        if !raw_path.starts_with(&mounts_root) || raw_path == mounts_root {
+            return Err(format!(
+                "container mount source '{}' must reside inside '{}'",
+                trimmed,
+                mounts_root.display()
+            ));
+        }
+        raw_path.to_path_buf()
+    } else {
+        mounts_root.join(raw_path)
+    };
+    if let Ok(canon_root) = fs::canonicalize(&mounts_root)
+        && let Ok(canon_target) = fs::canonicalize(&resolved)
+        && !canon_target.starts_with(&canon_root)
+    {
+        return Err("container mount source escapes mounts directory via symlink".into());
+    }
+    Ok(resolved)
+}
+
 /// Render a valid OCI 1.0.2 `config.json` tailored for OpenROS-Rust `crun`.
 pub fn build_oci_config_json(
     spec: &ContainerSpec,
@@ -332,10 +368,14 @@ pub fn build_oci_config_json(
             "options": ["rbind", "ro"]
         }));
     }
+    let mounts_base = Path::new("/rw/containers");
     for (src, dst, ro) in &spec.mounts {
         if src.is_empty() || dst.is_empty() {
             continue;
         }
+        let Ok(safe_src) = validate_mount_src(src, mounts_base) else {
+            continue;
+        };
         let opts = if *ro {
             vec!["rbind", "ro"]
         } else {
@@ -344,7 +384,7 @@ pub fn build_oci_config_json(
         mounts.push(json!({
             "destination": dst,
             "type": "bind",
-            "source": src,
+            "source": safe_src.to_string_lossy(),
             "options": opts
         }));
     }
@@ -353,31 +393,16 @@ pub fn build_oci_config_json(
         "ociVersion": "1.0.2",
         "process": {
             "terminal": false,
-            "user": { "uid": 0, "gid": 0 },
+            "user": { "uid": 1000, "gid": 1000 },
             "args": args,
             "env": env_list,
             "cwd": cwd,
             "capabilities": {
-                "bounding": [
-                    "CAP_CHOWN","CAP_DAC_OVERRIDE","CAP_FSETID","CAP_FOWNER",
-                    "CAP_MKNOD","CAP_NET_RAW","CAP_SETGID","CAP_SETUID",
-                    "CAP_SETFCAP","CAP_SETPCAP","CAP_NET_BIND_SERVICE",
-                    "CAP_SYS_CHROOT","CAP_KILL","CAP_AUDIT_WRITE"
-                ],
-                "effective": [
-                    "CAP_CHOWN","CAP_DAC_OVERRIDE","CAP_FSETID","CAP_FOWNER",
-                    "CAP_MKNOD","CAP_NET_RAW","CAP_SETGID","CAP_SETUID",
-                    "CAP_SETFCAP","CAP_SETPCAP","CAP_NET_BIND_SERVICE",
-                    "CAP_SYS_CHROOT","CAP_KILL","CAP_AUDIT_WRITE"
-                ],
-                "permitted": [
-                    "CAP_CHOWN","CAP_DAC_OVERRIDE","CAP_FSETID","CAP_FOWNER",
-                    "CAP_MKNOD","CAP_NET_RAW","CAP_SETGID","CAP_SETUID",
-                    "CAP_SETFCAP","CAP_SETPCAP","CAP_NET_BIND_SERVICE",
-                    "CAP_SYS_CHROOT","CAP_KILL","CAP_AUDIT_WRITE"
-                ]
+                "bounding": ["CAP_NET_BIND_SERVICE"],
+                "effective": ["CAP_NET_BIND_SERVICE"],
+                "permitted": ["CAP_NET_BIND_SERVICE"]
             },
-            "noNewPrivileges": false
+            "noNewPrivileges": true
         },
         "root": {
             "path": "rootfs",
@@ -968,7 +993,10 @@ mod tests {
             hostname: "app1".into(),
             start_on_boot: false,
             envs: vec![("TZ".into(), "Asia/Jakarta".into())],
-            mounts: vec![("/rw/data".into(), "/data".into(), false)],
+            mounts: vec![
+                ("/rw/containers/mounts/data".into(), "/data".into(), false),
+                ("/".into(), "/host-escape".into(), false),
+            ],
             registry_user: String::new(),
             registry_pass: String::new(),
         };
@@ -976,10 +1004,16 @@ mod tests {
         let parsed: JsonValue = serde_json::from_str(&cfg).expect("valid JSON");
         assert_eq!(parsed["ociVersion"], "1.0.2");
         assert_eq!(parsed["process"]["terminal"], false);
+        assert_eq!(parsed["process"]["user"]["uid"], 1000);
+        assert_eq!(parsed["process"]["noNewPrivileges"], true);
         assert_eq!(parsed["process"]["args"][0], "/bin/sh");
         assert_eq!(parsed["process"]["args"][1], "-c");
         assert!(cfg.contains("TZ=Asia/Jakarta"));
         assert!(cfg.contains("\"/data\""));
+        assert!(
+            !cfg.contains("\"/host-escape\""),
+            "OR-11: host root bind mount must be omitted from OCI config"
+        );
     }
 
     #[test]
