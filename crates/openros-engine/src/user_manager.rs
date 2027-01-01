@@ -607,11 +607,11 @@ pub fn test_radius_auth(
     let combined = if !stdout.is_empty() && !stderr.is_empty() {
         format!("{stdout}\n{stderr}")
     } else if !stdout.is_empty() {
-        stdout
+        stdout.clone()
     } else {
         stderr
     };
-    if out.status.success() || combined.contains("Access-Accept") {
+    if is_radtest_accept(out.status.success(), &stdout) {
         Ok(combined)
     } else {
         Err(if combined.is_empty() {
@@ -620,6 +620,14 @@ pub fn test_radius_auth(
             combined
         })
     }
+}
+
+/// OR-16: Strictly require exit status 0 AND an explicit `Received Access-Accept` line on stdout.
+fn is_radtest_accept(exit_success: bool, stdout: &str) -> bool {
+    exit_success
+        && stdout
+            .lines()
+            .any(|l| l.trim_start().starts_with("Received Access-Accept"))
 }
 
 #[cfg(test)]
@@ -689,5 +697,19 @@ mod tests {
         assert_eq!(parse_routeros_duration_secs("1h30m"), 5_400);
         assert_eq!(parse_routeros_duration_secs("90s"), 90);
         assert_eq!(parse_routeros_duration_secs("bogus"), 0);
+    }
+
+    #[test]
+    fn or16_radtest_rejects_access_reject_even_if_message_mentions_access_accept() {
+        assert!(!is_radtest_accept(
+            false,
+            "rad_recv: Access-Reject packet from host 127.0.0.1 (expected Access-Accept)"
+        ));
+        assert!(!is_radtest_accept(false, "Received Access-Accept Id 1"));
+        assert!(!is_radtest_accept(true, "Received Access-Reject Id 1"));
+        assert!(is_radtest_accept(
+            true,
+            "Sent Access-Request Id 1 from 0.0.0.0:12345 to 127.0.0.1:1812\nReceived Access-Accept Id 1 from 127.0.0.1:1812"
+        ));
     }
 }

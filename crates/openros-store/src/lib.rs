@@ -252,6 +252,16 @@ impl ChangeHistory {
         self.redo_stack.len()
     }
 
+    /// Peek at the latest undo entry without modifying the stack.
+    pub fn peek_undo(&self) -> Option<&HistoryEntry> {
+        self.undo_stack.back()
+    }
+
+    /// Peek at the latest redo entry without modifying the stack.
+    pub fn peek_redo(&self) -> Option<&HistoryEntry> {
+        self.redo_stack.back()
+    }
+
     /// [H-17] Return undo history descriptions (newest first) for `/system history print`.
     pub fn undo_descriptions(&self) -> Vec<String> {
         self.undo_stack

@@ -489,7 +489,7 @@ impl SessionState {
 async fn handle_client<B: SystemBackend + 'static>(
     mut stream: TcpStream,
     engine: Arc<Mutex<Engine<B>>>,
-    _auth: Arc<Mutex<AuthStore>>,
+    auth: Arc<Mutex<AuthStore>>,
     creds: Arc<Mutex<WinboxCredentials>>,
 ) -> io::Result<()> {
     let peer = stream
@@ -582,16 +582,37 @@ async fn handle_client<B: SystemBackend + 'static>(
             return Ok(());
         }
     };
+    // OR-33 & OR-34: Canonicalize `root` -> `admin` and enforce `Policy::Winbox` before completing login.
+    let canonical_user = if srp.username == "root" {
+        "admin".to_string()
+    } else {
+        srp.username.clone()
+    };
+    let has_winbox = {
+        let guard = auth.lock().expect("auth mutex poisoned");
+        guard.has_policy(&canonical_user, openros_auth::Policy::Winbox)
+    };
+    if !has_winbox {
+        let note = format!(
+            "WinBox [{peer}] login denied for '{canonical_user}': user disabled or lacks 'winbox' policy"
+        );
+        eprintln!("openros-winbox: {note}");
+        if let Ok(mut g) = engine.lock() {
+            g.record_log("winbox,warning", note);
+        }
+        return Ok(());
+    }
+
     send_handshake_packet(&mut stream, &server_cc).await?;
     {
-        let note = format!("WinBox [{peer}] user '{}' logged in", srp.username);
+        let note = format!("WinBox [{peer}] user '{canonical_user}' logged in");
         eprintln!("openros-winbox: {note}");
         if let Ok(mut g) = engine.lock() {
             g.record_log("winbox,info", note);
         }
     }
 
-    let mut session = SessionState::new(srp.username);
+    let mut session = SessionState::new(canonical_user);
     let mut last_poll = Instant::now();
     let mut last_sub_poll = Instant::now();
 
@@ -1418,7 +1439,22 @@ fn dispatch_message<B: SystemBackend + 'static>(
         return vec![base_reply(msg)];
     }
 
-    // [R-01] & [V-03] Enforce RBAC policies on all mutating WinBox GUI commands
+    // [R-01], [V-03], OR-31 & OR-34: Re-verify user exists, is enabled, and holds Winbox/Read
+    // (plus Write/Policy for mutations) on EVERY WinBox message so deleted/disabled users are
+    // immediately cut off.
+    {
+        let guard = engine.lock().expect("engine mutex poisoned");
+        let is_active = guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
+            && guard.actor_has_policy(&session.username, openros_auth::Policy::Winbox);
+        if !is_active {
+            return vec![error_reply(
+                msg,
+                ERR_FAILED,
+                "session revoked: user disabled or lacks winbox/read policy",
+            )];
+        }
+    }
+
     let is_read_only_winbox = matches!(
         cmd,
         STD_LIST
@@ -5279,6 +5315,30 @@ fn handle_terminal<B: SystemBackend + 'static>(
                             && let Some((program, args)) =
                                 openros_cli::parse_streaming_command(trimmed, &chan.ctx)
                         {
+                            // OR-21: Enforce RBAC before spawning terminal streaming commands.
+                            let allowed_stream = {
+                                let guard = engine.lock().expect("engine mutex poisoned");
+                                let needs_write = matches!(program.as_str(), "iperf3" | "openros-pkg");
+                                guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
+                                    && (!needs_write
+                                        || guard.actor_has_policy(
+                                            &session.username,
+                                            openros_auth::Policy::Write,
+                                        ))
+                            };
+                            if !allowed_stream {
+                                out_bytes.extend_from_slice(
+                                    b"\x1b[1;31merror:\x1b[0m not enough permissions\r\n",
+                                );
+                                let prompt = {
+                                    let guard = engine.lock().expect("engine mutex poisoned");
+                                    guard.prompt_for_context(&session.username, &chan.ctx)
+                                };
+                                out_bytes.extend_from_slice(
+                                    openros_cli::format_colored_prompt(&prompt).as_bytes(),
+                                );
+                                continue;
+                            }
                             match TerminalStream::spawn(&program, &args) {
                                 Ok(stream) => {
                                     chan.active_stream = Some(stream);
@@ -5662,10 +5722,15 @@ fn handle_gui_transfer<B: SystemBackend>(
             if session.uploads.len() >= 16 {
                 return error_reply(msg, ERR_FAILED, "too many open uploads");
             }
-            let dir = {
+            let (dir, can_upload) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
-                guard.files_dir().to_path_buf()
+                let ok = guard.actor_has_policy(&session.username, openros_auth::Policy::Write)
+                    && guard.actor_has_policy(&session.username, openros_auth::Policy::Ftp);
+                (guard.files_dir().to_path_buf(), ok)
             };
+            if !can_upload {
+                return error_reply(msg, ERR_FAILED, "not enough permissions (requires ftp and write)");
+            }
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return error_reply(msg, ERR_FAILED, &format!("cannot create files dir: {e}"));
             }
@@ -5771,12 +5836,34 @@ fn handle_gui_transfer<B: SystemBackend>(
             let data = if let Some(d) = files.get(path) {
                 d.clone()
             } else if cmd == 3 {
-                // Allow reading local user files from engine's /rw/files directory
+                // OR-06 & OR-34: Require `Policy::Ftp` to download files from /rw/files, and
+                // additionally require `Policy::Sensitive` for backup/export/key files.
                 let safe_name = std::path::Path::new(path).file_name();
-                let dir = {
+                let is_sensitive_file = safe_name
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_ascii_lowercase())
+                    .is_some_and(|n| {
+                        n.ends_with(".backup")
+                            || n.ends_with(".rsc")
+                            || n.ends_with(".key")
+                            || n.ends_with(".pem")
+                    });
+                let (dir, can_download) = {
                     let guard = engine.lock().expect("engine mutex poisoned");
-                    guard.files_dir().to_path_buf()
+                    let has_ftp =
+                        guard.actor_has_policy(&session.username, openros_auth::Policy::Ftp);
+                    let has_sens = !is_sensitive_file
+                        || guard
+                            .actor_has_policy(&session.username, openros_auth::Policy::Sensitive);
+                    (guard.files_dir().to_path_buf(), has_ftp && has_sens)
                 };
+                if !can_download {
+                    return error_reply(
+                        msg,
+                        ERR_FAILED,
+                        "not enough permissions (requires ftp/sensitive)",
+                    );
+                }
                 if let Some(fname) = safe_name
                     && let Ok(bytes) = std::fs::read(dir.join(fname))
                 {
@@ -9339,5 +9426,57 @@ mod tests {
             creds.lookup("noc").is_some(),
             "user with non-empty password must be present in WinBox credentials"
         );
+    }
+
+    #[test]
+    fn or06_or31_or34_winbox_enforces_ftp_sensitive_and_revokes_disabled_sessions() {
+        let tmp = std::env::temp_dir().join(format!("openros-wb-rbac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("secret.backup"), b"dummy-backup-bytes").unwrap();
+
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        {
+            let mut g = engine.lock().unwrap();
+            g.set_files_dir(tmp.clone());
+            g.execute("/user add name=viewer group=read password=ViewerPass!1", "admin")
+                .unwrap();
+        }
+
+        // 1. Read user (lacks ftp & sensitive) must be denied downloading .backup via WinBox [2, 2] cmd=3
+        let mut viewer_sess = SessionState::new("viewer".into());
+        let mut dl = M2Message::new();
+        dl.add_u32_array(SYS_TO, vec![2, 2]);
+        dl.add_u32(SYS_CMD, 3);
+        dl.add_string(0x01, "secret.backup");
+        let rep = dispatch_message(&mut viewer_sess, &dl, &engine);
+        assert!(
+            rep[0].get_u32(SYS_ERRNO).is_some(),
+            "OR-06/OR-34: read user must not download .backup via WinBox"
+        );
+
+        // 2. Full admin can download .backup
+        let mut admin_sess = SessionState::new("admin".into());
+        let rep_admin = dispatch_message(&mut admin_sess, &dl, &engine);
+        assert!(
+            rep_admin[0].get_u32(SYS_ERRNO).is_none(),
+            "admin should be allowed to download .backup"
+        );
+
+        // 3. Disabling viewer immediately revokes their active WinBox session (OR-31)
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/user disable viewer", "admin").unwrap();
+        }
+        let mut list_req = M2Message::new();
+        list_req.add_u32_array(SYS_TO, vec![13, 4]);
+        list_req.add_u32(SYS_CMD, 7);
+        let rep_revoked = dispatch_message(&mut viewer_sess, &list_req, &engine);
+        assert!(
+            rep_revoked[0].get_u32(SYS_ERRNO).is_some(),
+            "OR-31: disabled user must be immediately cut off on existing WinBox session"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

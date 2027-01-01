@@ -23,6 +23,7 @@ const PBKDF2_ITERS: u32 = 100_000;
 pub enum Policy {
     Local,
     Ssh,
+    Ftp,
     Reboot,
     Read,
     Write,
@@ -41,6 +42,7 @@ impl Policy {
         BTreeSet::from([
             Self::Local,
             Self::Ssh,
+            Self::Ftp,
             Self::Reboot,
             Self::Read,
             Self::Write,
@@ -59,6 +61,7 @@ impl Policy {
         match raw.trim().to_ascii_lowercase().as_str() {
             "local" => Ok(Self::Local),
             "ssh" => Ok(Self::Ssh),
+            "ftp" => Ok(Self::Ftp),
             "reboot" => Ok(Self::Reboot),
             "read" => Ok(Self::Read),
             "write" => Ok(Self::Write),
@@ -645,6 +648,13 @@ pub fn validate_username(user: &str) -> Result<(), String> {
     {
         return Err(format!("invalid username '{user}'"));
     }
+    // OR-33: Prevent creating user accounts with reserved internal actor names.
+    if matches!(
+        user.to_ascii_lowercase().as_str(),
+        "root" | "system" | "cli" | "boot" | "startup" | "cloud-init" | "scheduler"
+    ) {
+        return Err(format!("reserved username '{user}' is not allowed"));
+    }
     Ok(())
 }
 
@@ -1108,5 +1118,17 @@ mod tests {
         assert!(store.authenticate("ops", "!", Policy::Local).is_err());
         assert!(store.authenticate("ops", "", Policy::RestApi).is_err());
         assert!(store.authenticate("ops", "!", Policy::RestApi).is_err());
+    }
+
+    #[test]
+    fn or33_reserved_internal_usernames_are_rejected() {
+        for name in ["root", "system", "cli", "boot", "startup", "cloud-init", "scheduler"] {
+            assert!(
+                validate_username(name).is_err(),
+                "reserved username '{name}' must be rejected"
+            );
+        }
+        assert!(validate_username("admin").is_ok());
+        assert!(validate_username("noc-ops").is_ok());
     }
 }

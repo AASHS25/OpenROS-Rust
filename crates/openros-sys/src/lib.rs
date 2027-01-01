@@ -2080,13 +2080,13 @@ fn default_user_groups() -> Vec<BTreeMap<String, String>> {
         (
             "*G1",
             "full",
-            "local,ssh,reboot,read,write,policy,test,winbox,password,web,sensitive,api,rest-api",
+            "local,ssh,ftp,reboot,read,write,policy,test,winbox,password,web,sensitive,api,rest-api",
             "Full administrative access",
         ),
         (
             "*G2",
             "write",
-            "local,ssh,reboot,read,write,test,winbox,password,web,api,rest-api",
+            "local,ssh,ftp,reboot,read,write,test,winbox,password,web,api,rest-api",
             "Read/write network configuration",
         ),
         (

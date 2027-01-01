@@ -756,7 +756,7 @@ impl<B: SystemBackend> Engine<B> {
             Some(Policy::Local),     // 0: local
             None,                    // 1: telnet
             Some(Policy::Ssh),       // 2: ssh
-            None,                    // 3: ftp
+            Some(Policy::Ftp),       // 3: ftp
             Some(Policy::Reboot),    // 4: reboot
             Some(Policy::Read),      // 5: read
             Some(Policy::Write),     // 6: write
@@ -832,10 +832,18 @@ impl<B: SystemBackend> Engine<B> {
                 return Ok(CommandOutput::empty());
             }
             "/export" if tokens.len() == 1 => {
-                return Ok(CommandOutput::message(self.export_all()));
+                if !self.actor_has_policy(actor, openros_auth::Policy::Read) {
+                    return Err("not enough permissions".into());
+                }
+                let inc_sens = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                return Ok(CommandOutput::message(self.export_all_for(inc_sens)));
             }
             "export" if tokens.len() == 1 && self.context.is_empty() => {
-                return Ok(CommandOutput::message(self.export_all()));
+                if !self.actor_has_policy(actor, openros_auth::Policy::Read) {
+                    return Err("not enough permissions".into());
+                }
+                let inc_sens = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                return Ok(CommandOutput::message(self.export_all_for(inc_sens)));
             }
             "/ping" | "ping" | "/tool/ping" | "tool/ping" => {
                 return self.exec_ping(&tokens[1..]);
@@ -847,7 +855,20 @@ impl<B: SystemBackend> Engine<B> {
                 if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
                     return Err("not enough permissions".into());
                 }
-                let Some((desc, prev)) = self.history.undo(self.backend.snapshot()) else {
+                let current = self.backend.snapshot();
+                if let Some(entry) = self.history.peek_undo() {
+                    let touches_users = entry.snapshot.generic_tables.get("user")
+                        != current.generic_tables.get("user")
+                        || entry.snapshot.generic_tables.get("user/group")
+                            != current.generic_tables.get("user/group");
+                    if touches_users && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+                    {
+                        return Err(
+                            "not enough permissions (requires policy to undo user changes)".into(),
+                        );
+                    }
+                }
+                let Some((desc, prev)) = self.history.undo(current) else {
                     return Err("nothing to undo".into());
                 };
                 self.backend.restore(prev)?;
@@ -856,13 +877,27 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 self.bump_revision();
                 self.persist_if_enabled()?;
-                return Ok(CommandOutput::message(format!("Undone: {desc}\n")));
+                let safe_desc = redact_command_secrets(&desc);
+                return Ok(CommandOutput::message(format!("Undone: {safe_desc}\n")));
             }
             "/redo" | "redo" if tokens.len() == 1 => {
                 if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
                     return Err("not enough permissions".into());
                 }
-                let Some((desc, next)) = self.history.redo(self.backend.snapshot()) else {
+                let current = self.backend.snapshot();
+                if let Some(entry) = self.history.peek_redo() {
+                    let touches_users = entry.snapshot.generic_tables.get("user")
+                        != current.generic_tables.get("user")
+                        || entry.snapshot.generic_tables.get("user/group")
+                            != current.generic_tables.get("user/group");
+                    if touches_users && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+                    {
+                        return Err(
+                            "not enough permissions (requires policy to redo user changes)".into(),
+                        );
+                    }
+                }
+                let Some((desc, next)) = self.history.redo(current) else {
                     return Err("nothing to redo".into());
                 };
                 self.backend.restore(next)?;
@@ -871,7 +906,8 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 self.bump_revision();
                 self.persist_if_enabled()?;
-                return Ok(CommandOutput::message(format!("Redone: {desc}\n")));
+                let safe_desc = redact_command_secrets(&desc);
+                return Ok(CommandOutput::message(format!("Redone: {safe_desc}\n")));
             }
             "?" | "help" => {
                 return Ok(CommandOutput::message(self.render_help()));
@@ -907,6 +943,12 @@ impl<B: SystemBackend> Engine<B> {
                     || menu_path == "tool/profile"
                     || menu_path == "tool/bandwidth-test"
                 {
+                    if menu_path == "system/reset-configuration"
+                        && (!self.actor_has_policy(actor, openros_auth::Policy::Write)
+                            || !self.actor_has_policy(actor, openros_auth::Policy::Policy))
+                    {
+                        return Err("not enough permissions (requires policy)".into());
+                    }
                     if matches!(
                         menu_path.as_str(),
                         "system/reboot"
@@ -987,16 +1029,28 @@ impl<B: SystemBackend> Engine<B> {
                     m2_power_action.as_ref(),
                     Some((act, false)) if matches!(act.as_str(), "discover" | "status")
                 );
-                if !is_read_only_verb {
+                if is_read_only_verb {
+                    if !self.actor_has_policy(actor, openros_auth::Policy::Read) {
+                        return Err("not enough permissions".into());
+                    }
+                } else {
                     if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
                         return Err("not enough permissions".into());
                     }
                     if (menu_path == "user"
                         || menu_path == "user/group"
-                        || menu_path.starts_with("user/"))
+                        || menu_path.starts_with("user/")
+                        || menu_path == "system/reset-configuration"
+                        || (menu_path == "system/backup" && v == "load"))
                         && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
                     {
                         return Err("not enough permissions (requires policy)".into());
+                    }
+                    if menu_path == "system/backup"
+                        && matches!(v.as_str(), "save" | "load" | "verify")
+                        && !self.actor_has_policy(actor, openros_auth::Policy::Sensitive)
+                    {
+                        return Err("not enough permissions (requires sensitive)".into());
                     }
                 }
 
@@ -1453,7 +1507,8 @@ impl<B: SystemBackend> Engine<B> {
                         sync_radvd_from_snapshot(&self.backend.snapshot());
                     }
                     if let Some(snap) = before {
-                        self.history.record_before(line.trim(), snap);
+                        self.history
+                            .record_before(redact_command_secrets(line.trim()), snap);
                     }
                     self.record_log(
                         "system,info,account",
@@ -1461,6 +1516,17 @@ impl<B: SystemBackend> Engine<B> {
                     );
                     self.bump_revision();
                     self.persist_if_enabled()?;
+                }
+                let mut out = out;
+                // OR-13: Centrally redact secret-shaped fields for any actor lacking `Policy::Sensitive`.
+                if !self.actor_has_policy(actor, openros_auth::Policy::Sensitive) {
+                    for row in &mut out.rows {
+                        row.retain(|k, _| {
+                            !is_secret_param_key(k)
+                                && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-hash"
+                        });
+                    }
                 }
                 Ok(out)
             }
@@ -4765,7 +4831,7 @@ impl<B: SystemBackend> Engine<B> {
                         openros_backup::BackupMode::PortablePassphrase,
                     ),
                     None => (
-                        b"openros-device-key".to_vec(),
+                        self.device_backup_key()?,
                         openros_backup::BackupMode::DeviceKey,
                     ),
                 };
@@ -4783,11 +4849,10 @@ impl<B: SystemBackend> Engine<B> {
                     .or_else(|| positional.first())
                     .ok_or("missing parameter 'name'")?;
                 let path = self.resolve_file_path(raw_name);
-                let secret = kv
-                    .get("password")
-                    .filter(|p| !p.is_empty())
-                    .map(|p| p.as_bytes().to_vec())
-                    .unwrap_or_else(|| b"openros-device-key".to_vec());
+                let secret = match kv.get("password").filter(|p| !p.is_empty()) {
+                    Some(p) => p.as_bytes().to_vec(),
+                    None => self.device_backup_key()?,
+                };
                 let meta = openros_backup::verify_backup(&path, &secret)?;
                 Ok(CommandOutput::message(format!(
                     "Backup OK: identity={}, mode={:?}, bytes={}\n",
@@ -4800,11 +4865,10 @@ impl<B: SystemBackend> Engine<B> {
                     .or_else(|| positional.first())
                     .ok_or("missing parameter 'name'")?;
                 let path = self.resolve_file_path(raw_name);
-                let secret = kv
-                    .get("password")
-                    .filter(|p| !p.is_empty())
-                    .map(|p| p.as_bytes().to_vec())
-                    .unwrap_or_else(|| b"openros-device-key".to_vec());
+                let secret = match kv.get("password").filter(|p| !p.is_empty()) {
+                    Some(p) => p.as_bytes().to_vec(),
+                    None => self.device_backup_key()?,
+                };
                 let snap = openros_backup::load_backup(&path, &secret)?;
                 self.backend.restore(snap)?;
                 // [H-11] Clear undo/redo history after full backup load so /undo cannot wipe restored state
@@ -8281,7 +8345,10 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::message("Safe Mode rolled back.\n"))
             }
 
-            (_, "export") => Ok(CommandOutput::message(self.export_all())),
+            (_, "export") => {
+                let inc_sens = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                Ok(CommandOutput::message(self.export_all_for(inc_sens)))
+            }
 
             ("user", "print") => {
                 let raw_rows = self.backend.list_generic("user");
@@ -10389,6 +10456,7 @@ impl<B: SystemBackend> Engine<B> {
 
             // ---- Generic RouterOS tables for all remaining menus in MENUS ----
             (path, "print") => {
+                let has_sensitive = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
                 let rows = self.backend.list_generic(path);
                 let mut lines = vec![format!("Flags: X - DISABLED (/{path})")];
                 for (i, r) in rows.iter().enumerate() {
@@ -10399,8 +10467,19 @@ impl<B: SystemBackend> Engine<B> {
                     };
                     let fields: Vec<String> = r
                         .iter()
-                        .filter(|(k, _)| k.as_str() != ".id" && k.as_str() != "disabled")
-                        .map(|(k, v)| format!("{k}={v}"))
+                        .filter(|(k, _)| {
+                            k.as_str() != ".id"
+                                && k.as_str() != "disabled"
+                                && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-hash"
+                        })
+                        .map(|(k, v)| {
+                            if !has_sensitive && is_secret_param_key(k) {
+                                format!("{k}=***")
+                            } else {
+                                format!("{k}={v}")
+                            }
+                        })
                         .collect();
                     lines.push(format!(" {:<2} {} {}", i, flag, fields.join(" ")));
                 }
@@ -10413,7 +10492,10 @@ impl<B: SystemBackend> Engine<B> {
                 let mut fields = kv.clone();
                 if matches!(
                     path,
-                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                    "system/scheduler"
+                        | "system/script"
+                        | "tool/traffic-monitor"
+                        | "tool/netwatch"
                 ) {
                     fields.insert("owner".into(), actor.to_string());
                 }
@@ -10427,7 +10509,10 @@ impl<B: SystemBackend> Engine<B> {
                 updates.remove("numbers");
                 if matches!(
                     path,
-                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                    "system/scheduler"
+                        | "system/script"
+                        | "tool/traffic-monitor"
+                        | "tool/netwatch"
                 ) {
                     updates.insert("owner".into(), actor.to_string());
                 }
@@ -10503,7 +10588,68 @@ impl<B: SystemBackend> Engine<B> {
         }
     }
 
+    /// Load or generate a per-device random 32-byte backup key stored with mode 0600 (OR-06).
+    fn device_backup_key(&self) -> Result<Vec<u8>, String> {
+        let key_path = if self.files_dir == std::path::Path::new("/rw/files") {
+            PathBuf::from("/rw/etc/openros/.device-backup.key")
+        } else {
+            self.files_dir.join(".device-backup.key")
+        };
+        if let Ok(existing) = std::fs::read(&key_path)
+            && existing.len() >= 32
+        {
+            return Ok(existing);
+        }
+        if let Some(parent) = key_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut key = [0u8; 32];
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            let mut urandom = std::fs::File::open("/dev/urandom")
+                .map_err(|e| format!("failed to open /dev/urandom for backup key: {e}"))?;
+            urandom
+                .read_exact(&mut key)
+                .map_err(|e| format!("failed to read random backup key: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            for (i, b) in key.iter_mut().enumerate() {
+                *b = ((now >> ((i % 16) * 8)) as u8) ^ (i as u8).wrapping_mul(37);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&key_path)
+                .map_err(|e| format!("failed to create device backup key: {e}"))?;
+            f.write_all(&key)
+                .map_err(|e| format!("failed to write device backup key: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&key_path, &key)
+                .map_err(|e| format!("failed to write device backup key: {e}"))?;
+        }
+        Ok(key.to_vec())
+    }
+
     pub fn export_all(&self) -> String {
+        self.export_all_for(false)
+    }
+
+    pub fn export_all_for(&self, include_sensitive: bool) -> String {
         let mut out = String::from("# OpenROS-Rust configuration export\n");
         out.push_str(&format!(
             "/system identity\nset name={}\n",
@@ -10888,6 +11034,7 @@ impl<B: SystemBackend> Engine<B> {
                                         k.as_str(),
                                         "password" | "winbox-verifier" | "ssh-hash" | "disabled"
                                     ))
+                                && (include_sensitive || !is_secret_param_key(k))
                         })
                         .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                         .collect();
@@ -15047,6 +15194,9 @@ pub fn is_secret_param_key(key: &str) -> bool {
             | "preshared-key"
             | "private-key"
             | "passphrase"
+            | "private-password"
+            | "community"
+            | "snmp-community"
             | "wpa-pre-shared-key"
             | "wpa2-pre-shared-key"
             | "authentication-password"
@@ -16678,5 +16828,120 @@ mod tests {
         );
         assert!(auth.authenticate("ops", "", openros_auth::Policy::RestApi).is_err());
         assert!(auth.authenticate("ops", "", openros_auth::Policy::Local).is_err());
+    }
+
+    #[test]
+    fn or04_undo_user_changes_requires_policy_and_redacts_secrets() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=noc group=write password=NocPass!1", "admin")
+            .unwrap();
+        engine
+            .execute("/user add name=tempfull group=full password=SecretOld99!", "admin")
+            .unwrap();
+        engine.execute("/user remove tempfull", "admin").unwrap();
+
+        // Write user must NOT be able to undo a change that restores a deleted full user
+        assert!(
+            engine.execute("/undo", "noc").is_err(),
+            "OR-04: write user must not undo user-table changes"
+        );
+        // Full admin can undo, and description must not leak plaintext password
+        let undone_rm = engine.execute("/undo", "admin").unwrap();
+        assert!(undone_rm.text.contains("Undone:"));
+        let undone_add = engine.execute("/undo", "admin").unwrap();
+        assert!(
+            !undone_add.text.contains("SecretOld99!"),
+            "OR-04: undo description must redact passwords: {}",
+            undone_add.text
+        );
+    }
+
+    #[test]
+    fn or06_backup_requires_policy_sensitive_and_uses_per_device_random_key() {
+        let tmp = std::env::temp_dir().join(format!(
+            "openros-or06-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut engine = Engine::new(MockBackend::new());
+        engine.set_files_dir(tmp.clone());
+        engine
+            .execute("/user add name=noc group=write password=NocPass!1", "admin")
+            .unwrap();
+
+        // Write user lacks `sensitive` and `policy` -> denied
+        assert!(engine.execute("/system backup save name=t1", "noc").is_err());
+        // Admin succeeds
+        engine.execute("/system backup save name=t1", "admin").unwrap();
+        // Backup must NOT decrypt with the old hardcoded "openros-device-key"
+        let backup_path = tmp.join("t1.backup");
+        assert!(
+            openros_backup::verify_backup(&backup_path, b"openros-device-key").is_err(),
+            "OR-06: device backup must not use hardcoded openros-device-key"
+        );
+        // Admin verify & load succeed with per-device key; write user denied
+        engine.execute("/system backup verify name=t1.backup", "admin").unwrap();
+        assert!(engine.execute("/system backup load name=t1.backup", "noc").is_err());
+        engine.execute("/system backup load name=t1.backup", "admin").unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn or07_reset_configuration_requires_policy() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=noc group=write password=NocPass!1", "admin")
+            .unwrap();
+        assert!(
+            engine.execute("/system reset-configuration", "noc").is_err(),
+            "OR-07: write user must not run /system reset-configuration"
+        );
+        assert!(
+            engine.execute("/system reset-configuration", "admin").is_ok(),
+            "full admin can run /system reset-configuration"
+        );
+    }
+
+    #[test]
+    fn or13_sensitive_policy_redacts_secrets_in_print_and_export() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=viewer group=read password=ViewerPass!1", "admin")
+            .unwrap();
+        engine
+            .execute(
+                "/ppp secret add name=cust1 password=SuperPppSecret!99 service=pppoe",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/interface wireguard add name=wg0 listen-port=51820 private-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "admin",
+            )
+            .unwrap();
+
+        // Read user must not see PPP password in print text or rows
+        let out_read = engine.execute("/ppp secret print", "viewer").unwrap();
+        assert!(
+            !out_read.text.contains("SuperPppSecret!99"),
+            "OR-13: read user print text must redact secret: {}",
+            out_read.text
+        );
+        assert!(
+            out_read.rows.iter().all(|r| !r.contains_key("password")),
+            "OR-13: read user rows must strip password"
+        );
+
+        // Read user export must not contain WireGuard private-key
+        let exp_read = engine.execute("/export", "viewer").unwrap();
+        assert!(
+            !exp_read.text.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            "OR-13: read user /export must strip WireGuard private-key"
+        );
     }
 }

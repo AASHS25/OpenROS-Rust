@@ -835,14 +835,15 @@ fn authorize_rest_request<B: SystemBackend>(
                         &json!({"error": 403, "message": "not enough permissions"}),
                     ));
                 }
-                // [V-03] Mutating /user, /user/group, raw daemon configs, or container runtime
-                // requires `policy` (not just `write`).
+                // [V-03] & OR-05: Normalize trailing slashes ONCE before RBAC policy checks so
+                // `/rest/user/` or `/rest/tool/proxy-lb/raw-config/` cannot bypass `Policy::Policy`.
                 let rest_sub = req
                     .path
                     .split('?')
                     .next()
                     .unwrap_or(&req.path)
-                    .trim_start_matches("/rest/");
+                    .trim_start_matches("/rest/")
+                    .trim_end_matches('/');
                 if is_write
                     && (rest_sub == "user"
                         || rest_sub.starts_with("user/")
@@ -850,7 +851,9 @@ fn authorize_rest_request<B: SystemBackend>(
                         || rest_sub.starts_with("generic/user/")
                         || rest_sub == "routing/bird/custom-config"
                         || rest_sub == "tool/proxy-lb/raw-config"
-                        || rest_sub == "container/action")
+                        || rest_sub == "container/action"
+                        || rest_sub == "system/reset-configuration"
+                        || rest_sub == "system/backup/load")
                     && !guard.has_policy(&canonical, Policy::Policy)
                 {
                     return Err(HttpResponse::json(
@@ -4960,5 +4963,43 @@ mod tests {
                 .is_empty(),
             "no blank-password hotspot user may be created"
         );
+    }
+
+    #[test]
+    fn or05_trailing_slash_on_rest_policy_paths_still_requires_policy() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("adminpw")));
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/user add name=noc group=write password=nocpw", "admin")
+                .unwrap();
+            let groups = g.backend().list_generic("user/group");
+            let users = g.backend().list_generic("user");
+            auth.lock().unwrap().sync_from_tables(&groups, &users);
+        }
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), "Basic bm9jOm5vY3B3".into()); // noc:nocpw
+        hdrs.insert("content-type".into(), "application/json".into());
+
+        for path in [
+            "/rest/user/",
+            "/rest/generic/user/",
+            "/rest/tool/proxy-lb/raw-config/",
+            "/rest/routing/bird/custom-config/",
+            "/rest/container/action/",
+        ] {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: path.into(),
+                headers: hdrs.clone(),
+                body: b"{}".to_vec(),
+            };
+            let resp = handle_http_request(&req, &engine, &auth);
+            assert_eq!(
+                resp.status, 403,
+                "POST {path} by write user must be rejected with 403 (requires policy)"
+            );
+        }
     }
 }
