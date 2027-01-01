@@ -1758,19 +1758,32 @@ impl<B: SystemBackend> Engine<B> {
         }
         match verb {
             "print" => {
-                let rows = self.backend.list_generic(path);
+                let has_sensitive = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                let mut rows = self.backend.list_generic(path);
                 let mut lines = vec![format!(
                     "Flags: X - DISABLED (/{path} [RouterOS 7.24.8 schema])"
                 )];
-                for (i, r) in rows.iter().enumerate() {
+                for (i, r) in rows.iter_mut().enumerate() {
                     let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
                         "X"
                     } else {
                         " "
                     };
+                    if !has_sensitive {
+                        r.retain(|k, _| {
+                            !is_secret_param_key(k)
+                                && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-hash"
+                        });
+                    }
                     let fields: Vec<String> = r
                         .iter()
-                        .filter(|(k, _)| k.as_str() != ".id" && k.as_str() != "disabled")
+                        .filter(|(k, _)| {
+                            k.as_str() != ".id"
+                                && k.as_str() != "disabled"
+                                && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-hash"
+                        })
                         .map(|(k, v)| format!("{k}={v}"))
                         .collect();
                     lines.push(format!(" {:<2} {} {}", i, flag, fields.join(" ")));
@@ -1835,7 +1848,10 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 Ok(CommandOutput::empty())
             }
-            "export" => Ok(CommandOutput::message(self.export_all())),
+            "export" => {
+                let inc_sens = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                Ok(CommandOutput::message(self.export_all_for(inc_sens)))
+            }
             _ => Err(format!(
                 "verb '{verb}' on '/{path}' is recognized in RouterOS 7.24.8 schema but not executable here"
             )),

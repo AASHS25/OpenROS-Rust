@@ -2779,14 +2779,17 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
     match exec_res {
         Ok(out) => {
             let project_row = |r: &BTreeMap<String, String>| -> BTreeMap<String, String> {
-                if let Some(pl) = &proplist {
-                    r.iter()
-                        .filter(|(k, _)| pl.contains(*k))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect()
-                } else {
-                    r.clone()
-                }
+                // GHSA-2v52-v4c2-932j: Same rule as `handle_generic_rest` and ROSAPI —
+                // credentials are write-only and never returned in REST GET responses.
+                r.iter()
+                    .filter(|(k, _)| {
+                        !openros_engine::is_secret_param_key(k)
+                            && k.as_str() != "winbox-verifier"
+                            && k.as_str() != "ssh-hash"
+                    })
+                    .filter(|(k, _)| proplist.as_ref().is_none_or(|pl| pl.contains(*k)))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
             };
             if let Some(want_id) = single_item_id {
                 if let Some(found) = out
@@ -2809,9 +2812,10 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
                     .rows
                     .iter()
                     .filter(|r| {
-                        query_filters
-                            .iter()
-                            .all(|(k, v)| r.get(k).is_some_and(|rv| rv == v))
+                        query_filters.iter().all(|(k, v)| {
+                            !openros_engine::is_secret_param_key(k)
+                                && r.get(k).is_some_and(|rv| rv == v)
+                        })
                     })
                     .map(project_row)
                     .collect();
@@ -5001,5 +5005,45 @@ mod tests {
                 "POST {path} by write user must be rejected with 403 (requires policy)"
             );
         }
+    }
+
+    #[test]
+    fn routeros_style_rest_get_never_echoes_secrets() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute(
+                "/ip ipsec peer add name=cabang address=203.0.113.10/32",
+                "admin",
+            )
+            .unwrap();
+            g.execute(
+                "/ip ipsec identity add peer=cabang secret=rahasia-uji-123",
+                "admin",
+            )
+            .unwrap();
+        }
+        let get = |path: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".into(), "Basic YWRtaW46cHcxMjM=".into()); // admin:pw123
+            let req = HttpRequest {
+                method: "GET".into(),
+                path: path.into(),
+                headers,
+                body: Vec::new(),
+            };
+            let resp = handle_http_request(&req, &engine, &auth);
+            assert_eq!(resp.status, 200);
+            String::from_utf8_lossy(&resp.body).into_owned()
+        };
+        let body = get("/rest/ip/ipsec/identity");
+        assert!(body.contains("cabang"), "{body}");
+        assert!(!body.contains("rahasia-uji-123"), "{body}");
+        let body = get("/rest/ip/ipsec/identity?.proplist=peer,secret");
+        assert!(!body.contains("rahasia-uji-123"), "{body}");
+        // A query on a secret must not confirm a guessed value.
+        let body = get("/rest/ip/ipsec/identity?secret=rahasia-uji-123");
+        assert!(!body.contains("cabang"), "{body}");
     }
 }
