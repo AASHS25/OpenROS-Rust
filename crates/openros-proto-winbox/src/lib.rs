@@ -1746,8 +1746,9 @@ fn dispatch_message<B: SystemBackend + 'static>(
         )],
         // ARP List ([20, 8])
         ([20, 8], _) => vec![handle_arp(session, msg, cmd, engine)],
-        // Interface Lists ([20, 90])
+        // Interface Lists ([20, 90]) and Interface List Members ([20, 91])
         ([20, 90], _) => vec![handle_interface_lists(session, msg, cmd, engine)],
+        ([20, 91], _) => vec![handle_interface_list_members(session, msg, cmd, engine)],
         // VRFs ([20, 101])
         ([20, 101], STD_LIST | STD_GET) => vec![handle_vrfs(msg, cmd, engine)],
         // DHCP Client ([43, 1]), Alerts ([43, 3]), Server ([23, 0]), Leases ([23, 1]),
@@ -2230,6 +2231,152 @@ fn handle_interface_lists<B: SystemBackend>(
                 if let Some(rec) = lists.iter().find(|l| stable_obj_id(&l.id) == *id) {
                     let _ = guard.execute(
                         &format!("/interface list remove {}", rec.id),
+                        &session.username,
+                    );
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        _ => base_reply(msg),
+    }
+}
+
+fn handle_interface_list_members<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let (lists, ifaces, members) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                (
+                    guard.backend().list_interface_lists(),
+                    guard.backend().list_interfaces(),
+                    guard.backend().list_interface_list_members(),
+                )
+            };
+            let objs = members
+                .iter()
+                .map(|m| {
+                    let mut o = M2Message::new();
+                    let raw_id = stable_obj_id(&m.id);
+                    // RouterOS/WinBox treats *FFFFFFFF / 0 as invalid sentinel; derive a stable ID
+                    // from (list, interface) for migrated rows that still carry that sentinel.
+                    let row_id = if raw_id == 0 || raw_id == u32::MAX {
+                        stable_obj_id(&format!("ilm:{}:{}", m.list, m.interface))
+                    } else {
+                        raw_id
+                    };
+                    o.add_u32(STD_ID, row_id);
+                    // WinBox [20,91] schema: u1 = Interface, u2 = List (enum object IDs).
+                    // [20,0] Interface enum rows use 1-based index IDs (idx+1), not hashes.
+                    let iface_id = ifaces
+                        .iter()
+                        .position(|i| i.name == m.interface)
+                        .map(|i| (i + 1) as u32)
+                        .unwrap_or(0);
+                    let list_id = lists
+                        .iter()
+                        .find(|l| l.name == m.list)
+                        .map(|l| stable_obj_id(&l.id))
+                        .unwrap_or(0);
+                    o.add_u32(0x01, iface_id);
+                    o.add_u32(0x02, list_id);
+                    if !m.comment.is_empty() {
+                        o.add_string(STD_COMMENT, &m.comment);
+                    }
+                    o
+                })
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let lists = guard.backend().list_interface_lists();
+            let ifaces = guard.backend().list_interfaces();
+            let list_name = msg
+                .get_u32(0x02)
+                .and_then(|id| {
+                    lists
+                        .iter()
+                        .find(|l| stable_obj_id(&l.id) == id)
+                        .map(|l| l.name.clone())
+                })
+                .or_else(|| msg.get_text(0x02))
+                .or_else(|| msg.get_text(STD_NAME))
+                .or_else(|| {
+                    msg.get_u32(0x02).and_then(|id| {
+                        if id == 0x00FF_0001 {
+                            Some("all".into())
+                        } else if id == 0x00FF_0002 {
+                            Some("none".into())
+                        } else {
+                            None
+                        }
+                    })
+                });
+            let iface_name = msg
+                .get_u32(0x01)
+                .and_then(|id| {
+                    // Interface enum [20,0] uses 1-based index IDs.
+                    if id >= 1 && (id as usize) <= ifaces.len() {
+                        Some(ifaces[(id - 1) as usize].name.clone())
+                    } else {
+                        ifaces
+                            .iter()
+                            .find(|i| stable_obj_id(&i.name) == id)
+                            .map(|i| i.name.clone())
+                    }
+                })
+                .or_else(|| msg.get_text(0x01));
+            let (Some(list_name), Some(iface_name)) = (list_name, iface_name) else {
+                return error_reply(
+                    msg,
+                    ERR_FAILED,
+                    "Missing interface list member list/interface",
+                );
+            };
+            let mut props = vec![
+                format!("list=\"{}\"", list_name.replace('"', "\\\"")),
+                format!("interface=\"{}\"", iface_name.replace('"', "\\\"")),
+            ];
+            if let Some(c) = msg.get_text(STD_COMMENT)
+                && !c.is_empty()
+            {
+                props.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+            }
+            match guard.execute(
+                &format!("/interface list member add {}", props.join(" ")),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            for id in &ids {
+                let members = guard.backend().list_interface_list_members();
+                if let Some(rec) = members.iter().find(|m| stable_obj_id(&m.id) == *id) {
+                    let _ = guard.execute(
+                        &format!("/interface list member remove {}", rec.id),
                         &session.username,
                     );
                 }
