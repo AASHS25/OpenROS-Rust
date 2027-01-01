@@ -371,7 +371,7 @@
           </svg>
           <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
         </a>
-        <span class="doc-badge">Docs v0.8.5</span>
+        <span class="doc-badge">Docs v0.8.12</span>
       </div>
       <nav class="nav-links" aria-label="Navigasi utama">
         <a href="index.html">Beranda</a>
@@ -923,7 +923,7 @@
         </ul>
         <div class="code-wrap">
           <div class="code-hdr"><span>SCP dari Host</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
-          <pre><code>scp openros-rust-0.8.5-x86_64.orospkg admin@&lt;IP-ROUTER&gt;:/files/</code></pre>
+          <pre><code>scp openros-rust-0.8.12-x86_64.orospkg admin@&lt;IP-ROUTER&gt;:/files/</code></pre>
         </div>
       </section>
 
@@ -1037,6 +1037,16 @@
         <p>
           Mulai <strong>v0.4.11</strong>, setiap image OpenROS-Rust menanamkan <strong>CycloneDX 1.5 SBOM</strong> (<code>/etc/openros/sbom.json</code>) yang memetakan seluruh <strong>Rust crates</strong> (<code>Cargo.lock</code>), <strong>daemon &amp; shared library sistem</strong> (<code>openssl</code>, <code>curl</code>, <code>glibc</code>, <code>dropbear</code>, <code>bird3</code>, <code>frr</code>, <code>accel-ppp</code>, <code>strongswan</code>, <code>nftables</code>, dll.), serta <strong>Linux 7.3 LTS Kernel</strong>.
         </p>
+        <h3>Security Hardening, Hardware/WWAN &amp; WinBox Fixes (v0.8.6–v0.8.12)</h3>
+        <ul>
+          <li><strong>SSH &amp; WinBox Auth Sync (v0.8.6)</strong>: Perbaikan regresi <code>pbkdf2_sha256</code> double-hash di <code>sync_ssh_passwd</code> via <code>ssh-hash</code> (<code>$6$</code> ter-redact), diagnostik gagal login WinBox, dan pembersihan spam log <code>[24, 1]</code> / <code>[65]</code>.</li>
+          <li><strong>Event-Script Hardening &amp; Log Masking (v0.8.7, v0.8.9)</strong>: <code>traffic-monitor</code> &amp; <code>netwatch</code> berjalan ketat sebagai <code>owner</code> asli; manajemen <code>/user</code> diblokir dari script event (termasuk <code>full</code>); password dalam string <code>on-event="..."</code> disamarkan di <code>/log</code>; user yang sedang login dilarang menurunkan <code>group</code> sendiri; host key Dropbear persisten (PR #27, oleh @idpanyoet).</li>
+          <li><strong>REST API <code>GET</code> Read-Only (v0.8.8)</strong>: Path mutasi atau <code>=</code> pada HTTP <code>GET</code> ditolak <code>405 Method Not Allowed</code>.</li>
+          <li><strong>Live Package Update Progress &amp; Cancel (v0.8.10)</strong>: Progres unduhan real-time &amp; tombol <code>Cancel</code> di WinBox, WebFig, REST, dan terminal.</li>
+          <li><strong>FTLC Native Helpers, I2C/SMBus, 4G/5G WWAN &amp; M90n-1 IoT (v0.8.11, PR #28, oleh @wenasong)</strong>: 4 helper ELF statis, kontrol daya M.2 pure-Rust (<code>/system i2c</code>), <code>/interface lte</code>, dan profil bare-metal Lenovo ThinkCentre M90n-1 Nano IoT.</li>
+          <li><strong>WinBox Traffic Monitor Owner &amp; Unique IPv4 IDs (v0.8.12, PR #29 &amp; #30)</strong>: Stempel <code>owner</code> di WinBox Traffic Monitor &amp; CLI <code>enable</code> (@bembenk18), serta <code>merge_ipv4_records()</code> agar IP <code>/32</code> P2P selalu tampil di WinBox (@arunnurhuda).</li>
+        </ul>
+
         <h3>Adaptive Memory, Firewall Resilience, SFP DDM &amp; WebFig Fixes (v0.7.21–v0.8.5)</h3>
         <ul>
           <li><strong>Adaptive Memory &amp; OOM Protection (v0.8.5)</strong>: Tier <code>conntrack</code> khusus RAM 128 MB (<code>&le; 192 MiB &rarr; 16.384</code> entri, <code>hashsize</code> <code>[4.096 .. 1.048.576]</code>), <code>tmpfs</code> adaptif berbasis persen <code>MemTotal</code> (<code>/run</code>, <code>/tmp</code>, <code>/mnt/overlay</code>, fallback <code>/rw</code>), perluasan <code>zram</code> swap hingga <code>&lt; 512 MiB</code> RAM + <code>vm.swappiness=60</code>, proteksi <code>oom_score_adj</code> (<code>openrosd</code>/<code>dropbear</code> <code>-500</code>, <code>BIRD 3</code>/<code>FRR</code>/<code>charon</code> <code>-200</code>), serta peringatan dini <code>system,warning</code> ke <code>/log</code> bila <code>MemAvailable &lt; max(16 MiB, 10% RAM)</code>.</li>
