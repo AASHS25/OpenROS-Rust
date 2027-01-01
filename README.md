@@ -497,6 +497,19 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <a href="https://armeda.id">armeda.id</a>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="25%">
+      <a href="https://roostercorp.id" target="_blank">
+        <img src="sponsor/roostercorp.png" alt="RoosterCorp - RST IT Solutions" height="60" />
+      </a>
+      <br />
+      <strong>RoosterCorp</strong><br />
+      <a href="https://roostercorp.id">roostercorp.id</a>
+    </td>
+    <td width="25%"></td>
+    <td width="25%"></td>
+    <td width="25%"></td>
+  </tr>
 </table>
 
 ## Contributors
