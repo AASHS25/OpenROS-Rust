@@ -7391,16 +7391,16 @@ impl<B: SystemBackend> Engine<B> {
                     vec![raw_address]
                 } else {
                     use std::net::ToSocketAddrs;
-                    let resolved: Vec<String> =
-                        match (raw_address.as_str(), 0u16).to_socket_addrs() {
-                            Ok(it) => it
-                                .filter_map(|sa| match sa {
-                                    std::net::SocketAddr::V4(v4) => Some(v4.ip().to_string()),
-                                    _ => None,
-                                })
-                                .collect(),
-                            Err(_) => Vec::new(),
-                        };
+                    let resolved: Vec<String> = match (raw_address.as_str(), 0u16).to_socket_addrs()
+                    {
+                        Ok(it) => it
+                            .filter_map(|sa| match sa {
+                                std::net::SocketAddr::V4(v4) => Some(v4.ip().to_string()),
+                                _ => None,
+                            })
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    };
                     if resolved.is_empty() {
                         return Err(format!(
                             "cannot resolve address-list hostname '{raw_address}'"
@@ -7410,7 +7410,9 @@ impl<B: SystemBackend> Engine<B> {
                 };
                 let mut first_id = None;
                 for address in addresses {
-                    let id = self.backend.add_address_list(list.clone(), address, comment.clone())?;
+                    let id =
+                        self.backend
+                            .add_address_list(list.clone(), address, comment.clone())?;
                     if disabled {
                         self.backend.set_address_list_disabled(&id, true)?;
                     }
@@ -8114,9 +8116,7 @@ impl<B: SystemBackend> Engine<B> {
                 let forward_to = kv.get("forward-to").cloned().unwrap_or_default();
                 let match_subdomain = kv
                     .get("match-subdomain")
-                    .map(|v| {
-                        Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))
-                    })
+                    .map(|v| Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'")))
                     .transpose()?
                     .unwrap_or_default();
                 let name = match kv.get("name") {
@@ -8128,11 +8128,10 @@ impl<B: SystemBackend> Engine<B> {
                 let address = match kv.get("address") {
                     Some(a) => a.clone(),
                     // FWD (forward zone) records have no address.
-                    None
-                        if kv
-                            .get("type")
-                            .map(|t| t.eq_ignore_ascii_case("FWD"))
-                            .unwrap_or(false) =>
+                    None if kv
+                        .get("type")
+                        .map(|t| t.eq_ignore_ascii_case("FWD"))
+                        .unwrap_or(false) =>
                     {
                         String::new()
                     }
@@ -11494,7 +11493,13 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "query-total-timeout",
             "use-doh-server",
         ],
-        "ip/dns/static" => &["forward-to", "match-subdomain", "regexp", "ttl", "address-list"],
+        "ip/dns/static" => &[
+            "forward-to",
+            "match-subdomain",
+            "regexp",
+            "ttl",
+            "address-list",
+        ],
         "ip/dns/forwarders" => &["dns-servers", "verify-doh-cert", "doh-servers"],
         "ip/service" => &["available-from", "certificate", "tls-version", "vrf"],
         "snmp" => &[

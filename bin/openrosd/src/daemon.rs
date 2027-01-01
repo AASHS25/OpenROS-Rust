@@ -528,9 +528,10 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                             .map(|s| {
                                 s.split(',')
                                     .filter_map(|x| {
-                                        x.trim().parse::<IpAddr>().ok().map(|ip| {
-                                            SocketAddr::new(ip, 53)
-                                        })
+                                        x.trim()
+                                            .parse::<IpAddr>()
+                                            .ok()
+                                            .map(|ip| SocketAddr::new(ip, 53))
                                     })
                                     .collect()
                             })
@@ -548,8 +549,7 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         let mut regex_static = Vec::new();
         for r in snap.dns_static.iter().filter(|r| !r.disabled) {
             if r.record_type.eq_ignore_ascii_case("FWD") {
-                if let Some(servers) =
-                    forwarder_map.get(&r.forward_to.trim().to_ascii_lowercase())
+                if let Some(servers) = forwarder_map.get(&r.forward_to.trim().to_ascii_lowercase())
                 {
                     forward_zones.push((r.name.clone(), r.match_subdomain, servers.clone()));
                 }

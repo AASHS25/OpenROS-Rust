@@ -4425,7 +4425,15 @@ impl SystemBackend for MockBackend {
         record_type: String,
         comment: String,
     ) -> Result<String, String> {
-        self.add_dns_static_ex(name, address, record_type, comment, String::new(), false, String::new())
+        self.add_dns_static_ex(
+            name,
+            address,
+            record_type,
+            comment,
+            String::new(),
+            false,
+            String::new(),
+        )
     }
 
     fn add_dns_static_ex(

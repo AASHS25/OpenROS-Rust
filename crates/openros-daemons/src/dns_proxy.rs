@@ -912,14 +912,32 @@ mod tests {
 
     #[test]
     fn routeros_regexp_patterns_match_expected() {
-        assert!(ros_pattern_matches(r"(^|.*\.)mikrotik\.com$", "foo.mikrotik.com"));
-        assert!(ros_pattern_matches(r"(^|.*\.)mikrotik\.com$", "mikrotik.com"));
-        assert!(ros_pattern_matches(r"^.*\.mikrotik\.com$", "foo.mikrotik.com"));
-        assert!(ros_pattern_matches(r"^.*\.mikrotik\.com$", "a.b.mikrotik.com"));
+        assert!(ros_pattern_matches(
+            r"(^|.*\.)mikrotik\.com$",
+            "foo.mikrotik.com"
+        ));
+        assert!(ros_pattern_matches(
+            r"(^|.*\.)mikrotik\.com$",
+            "mikrotik.com"
+        ));
+        assert!(ros_pattern_matches(
+            r"^.*\.mikrotik\.com$",
+            "foo.mikrotik.com"
+        ));
+        assert!(ros_pattern_matches(
+            r"^.*\.mikrotik\.com$",
+            "a.b.mikrotik.com"
+        ));
         assert!(!ros_pattern_matches(r"^.*\.mikrotik\.com$", "mikrotik.com"));
-        assert!(!ros_pattern_matches(r"(^|.*\.)mikrotik\.com$", "notmikrotik.com"));
+        assert!(!ros_pattern_matches(
+            r"(^|.*\.)mikrotik\.com$",
+            "notmikrotik.com"
+        ));
         assert!(ros_pattern_matches(r".*\.example\.net$", "x.example.net"));
-        assert!(!ros_pattern_matches(r"(", "whatever.com"), "invalid regexp must not match");
+        assert!(
+            !ros_pattern_matches(r"(", "whatever.com"),
+            "invalid regexp must not match"
+        );
     }
 
     #[test]
@@ -934,6 +952,9 @@ mod tests {
         ]);
         assert_eq!(r.upstreams_for("host.sub.example.com"), vec![b]);
         assert_eq!(r.upstreams_for("example.com"), vec![a]);
-        assert_eq!(r.upstreams_for("other.org"), vec!["192.0.2.9:53".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(
+            r.upstreams_for("other.org"),
+            vec!["192.0.2.9:53".parse::<SocketAddr>().unwrap()]
+        );
     }
 }
