@@ -1893,14 +1893,12 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
             let mut job_st = st.clone();
             std::thread::spawn(move || {
                 let _guard = openros_engine::packages::UpdateJobGuard;
-                let mut last_save =
-                    std::time::Instant::now() - std::time::Duration::from_secs(1);
+                let mut last_save = std::time::Instant::now() - std::time::Duration::from_secs(1);
                 let mut last_state = job_st.state;
                 let mut on_progress = |s: &openros_engine::packages::PackageUpdateState| {
                     let phase_changed =
                         s.state != last_state || !s.status.starts_with("downloading:");
-                    if phase_changed
-                        || last_save.elapsed() >= std::time::Duration::from_millis(400)
+                    if phase_changed || last_save.elapsed() >= std::time::Duration::from_millis(400)
                     {
                         last_save = std::time::Instant::now();
                         last_state = s.state;
@@ -3366,7 +3364,9 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
                 return Ok(());
             }
         }
-    } else if !is_mock && let Some((program, args)) = openros_cli::parse_streaming_command(&cmd, &[]) {
+    } else if !is_mock
+        && let Some((program, args)) = openros_cli::parse_streaming_command(&cmd, &[])
+    {
         use std::io::Read;
         use std::process::{Command, Stdio};
 

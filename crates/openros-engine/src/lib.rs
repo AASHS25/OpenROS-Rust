@@ -1684,6 +1684,14 @@ impl<B: SystemBackend> Engine<B> {
                     "disabled".into(),
                     if verb == "disable" { "yes" } else { "no" }.into(),
                 );
+                if verb == "enable"
+                    && matches!(
+                        path,
+                        "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                    )
+                {
+                    upd.insert("owner".into(), actor.to_string());
+                }
                 for t in targets {
                     self.backend.set_generic(path, &t, upd.clone())?;
                 }
@@ -9313,6 +9321,12 @@ impl<B: SystemBackend> Engine<B> {
                 let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
                 let mut upd = BTreeMap::new();
                 upd.insert("disabled".into(), "no".into());
+                if matches!(
+                    path,
+                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                ) {
+                    upd.insert("owner".into(), actor.to_string());
+                }
                 for t in targets {
                     self.backend.set_generic(path, &t, upd.clone())?;
                 }

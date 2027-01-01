@@ -14138,9 +14138,10 @@ pub(crate) fn handle_system_package_update<B: SystemBackend + 'static>(
                         std::time::Instant::now() - std::time::Duration::from_secs(1);
                     let mut last_state = job_st.state;
                     let mut on_progress = |s: &openros_engine::packages::PackageUpdateState| {
-                        let phase_changed = s.state != last_state
-                            || !s.status.starts_with("downloading:");
-                        if phase_changed || last_save.elapsed() >= std::time::Duration::from_millis(500)
+                        let phase_changed =
+                            s.state != last_state || !s.status.starts_with("downloading:");
+                        if phase_changed
+                            || last_save.elapsed() >= std::time::Duration::from_millis(500)
                         {
                             last_save = std::time::Instant::now();
                             last_state = s.state;
@@ -14176,7 +14177,10 @@ pub(crate) fn handle_system_package_update<B: SystemBackend + 'static>(
                                 };
                                 let _ = g.save_package_update_state(&job_st);
                             }
-                            g.record_log("system,warning", format!("{username}: {}", job_st.status));
+                            g.record_log(
+                                "system,warning",
+                                format!("{username}: {}", job_st.status),
+                            );
                         }
                     }
                 });
@@ -14574,6 +14578,7 @@ fn encode_traffic_monitor_obj(
 }
 
 pub(crate) fn handle_traffic_monitor<B: SystemBackend>(
+    session: &SessionState,
     msg: &M2Message,
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
@@ -14680,6 +14685,10 @@ pub(crate) fn handle_traffic_monitor<B: SystemBackend>(
             if let Some(c) = msg.get_text(STD_COMMENT) {
                 fields.insert("comment".into(), c);
             }
+            // Stamp/re-stamp `owner` to the authenticated WinBox session user on both add & edit
+            // so WinBox-created rules execute in the daemon and a `write` user editing an
+            // `admin`-created rule never inherits `admin` privileges.
+            fields.insert("owner".into(), session.username.clone());
 
             if cmd == STD_ADD {
                 match g.add_generic_entry(TABLE, fields) {
