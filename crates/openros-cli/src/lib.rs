@@ -435,7 +435,11 @@ pub trait CliSession {
     }
     fn execute_line(&mut self, line: &str) -> Result<String, String>;
     /// Optional hook for streaming live progress during `/system package update ...`.
-    fn execute_package_update_stream(&mut self, _action: &str, _stdout: &mut io::Stdout) -> Option<io::Result<()>> {
+    fn execute_package_update_stream(
+        &mut self,
+        _action: &str,
+        _stdout: &mut io::Stdout,
+    ) -> Option<io::Result<()>> {
         None
     }
 }

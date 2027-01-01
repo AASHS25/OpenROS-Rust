@@ -1434,7 +1434,7 @@ fn dispatch_message<B: SystemBackend + 'static>(
         ([29, 2], _) => vec![windows::handle_speed_test(session, msg, cmd)],
         ([29, 1], _) => vec![windows::handle_btest_server(msg, cmd, engine)],
         // Tools -> Traffic Monitor ([20, 49]), Traffic Generator ([119, 1]), Email ([40]), Packet Sniffer ([45, 1])
-        ([20, 49], _) => vec![windows::handle_traffic_monitor(msg, cmd, engine)],
+        ([20, 49], _) => vec![windows::handle_traffic_monitor(session, msg, cmd, engine)],
         ([119, 1], _) => vec![windows::handle_traffic_generator(session, msg, cmd, engine)],
         ([40], _) => vec![windows::handle_email(session, msg, cmd, engine)],
         ([45, 1], _) => vec![windows::handle_packet_sniffer_settings(msg, cmd, engine)],
@@ -4940,9 +4940,7 @@ fn handle_terminal<B: SystemBackend + 'static>(
                                             {
                                                 Ok(out) => {
                                                     let _ = tx.send(
-                                                        out.text
-                                                            .replace('\n', "\r\n")
-                                                            .into_bytes(),
+                                                        out.text.replace('\n', "\r\n").into_bytes(),
                                                     );
                                                 }
                                                 Err(e) => {
@@ -8718,5 +8716,98 @@ mod tests {
             None,
             "hash without winbox-verifier must not be treated as plaintext password"
         );
+    }
+
+    #[test]
+    fn winbox_traffic_monitor_stamps_and_updates_owner() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/user add name=noc group=write password=nocpw", "admin")
+                .unwrap();
+            g.execute(
+                "/tool traffic-monitor add name=tm-cli interface=ether1 threshold=1000 on-event=\":log info init\"",
+                "admin",
+            )
+            .unwrap();
+        }
+
+        // 1. STD_ADD via WinBox [20, 49] must stamp `owner` so daemon executes `on-event`
+        let mut admin_sess = SessionState::new("admin".into());
+        let mut add_msg = M2Message::new();
+        add_msg.add_u32_array(SYS_TO, vec![20, 49]);
+        add_msg.add_u32(SYS_CMD, STD_ADD);
+        add_msg.add_string(STD_NAME, "tm-winbox");
+        add_msg.add_string(0x09, ":log info from-winbox");
+        let add_rep = dispatch_message(&mut admin_sess, &add_msg, &engine)
+            .pop()
+            .unwrap();
+        assert!(add_rep.get_u32(SYS_ERRNO).is_none());
+
+        // 2. STD_SET via WinBox [20, 49] by `noc` (group=write) on an `admin`-owned rule must re-stamp `owner` to `noc`
+        let tm_cli_obj_id = {
+            let g = engine.lock().unwrap();
+            let rows = g.backend().list_generic("tool/traffic-monitor");
+            let r = rows
+                .iter()
+                .find(|r| r.get("name").map(String::as_str) == Some("tm-cli"))
+                .unwrap();
+            stable_obj_id(r.get(".id").unwrap())
+        };
+        let mut noc_sess = SessionState::new("noc".into());
+        let mut set_msg = M2Message::new();
+        set_msg.add_u32_array(SYS_TO, vec![20, 49]);
+        set_msg.add_u32(SYS_CMD, STD_SET);
+        set_msg.add_u32_array(STD_ID, vec![tm_cli_obj_id]);
+        set_msg.add_string(0x09, ":log info edited-by-noc");
+        let set_rep = dispatch_message(&mut noc_sess, &set_msg, &engine)
+            .pop()
+            .unwrap();
+        assert!(set_rep.get_u32(SYS_ERRNO).is_none());
+
+        let rows = engine
+            .lock()
+            .unwrap()
+            .backend()
+            .list_generic("tool/traffic-monitor");
+        let tm_winbox = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("tm-winbox"))
+            .unwrap();
+        let tm_cli = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("tm-cli"))
+            .unwrap();
+
+        assert_eq!(
+            tm_winbox.get("owner").map(String::as_str),
+            Some("admin"),
+            "WinBox STD_ADD must stamp owner"
+        );
+        assert_eq!(
+            tm_cli.get("owner").map(String::as_str),
+            Some("noc"),
+            "WinBox STD_SET must re-stamp owner to editing session user"
+        );
+
+        // 3. CLI `enable` by `noc` on a disabled `admin`-owned rule must also re-stamp `owner` to `noc`
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/tool traffic-monitor disable tm-winbox", "admin")
+                .unwrap();
+            g.execute("/tool traffic-monitor enable tm-winbox", "noc")
+                .unwrap();
+            let after = g
+                .backend()
+                .list_generic("tool/traffic-monitor")
+                .into_iter()
+                .find(|r| r.get("name").map(String::as_str) == Some("tm-winbox"))
+                .unwrap();
+            assert_eq!(
+                after.get("owner").map(String::as_str),
+                Some("noc"),
+                "CLI enable must re-stamp owner to enabling actor"
+            );
+        }
     }
 }
