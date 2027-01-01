@@ -1639,6 +1639,7 @@ fn dispatch_message<B: SystemBackend + 'static>(
         ([44, 34], _) => vec![routing_mpls::handle_bgp_connections(msg, cmd, engine)],
         ([44, 33], _) => vec![routing_mpls::handle_bgp_sessions(msg, cmd, engine)],
         ([44, 44], _) => vec![routing_mpls::handle_bgp_vpn(msg, cmd, engine)],
+        ([44, 80], STD_LIST) => vec![routing_mpls::handle_routing_filter_chains(msg, engine)],
         ([44, 81], _) => vec![routing_mpls::handle_routing_filter_rules(msg, cmd, engine)],
         ([44, 20], _) => vec![windows::handle_routing_tables(session, msg, cmd, engine)],
         ([44, 18], _) => vec![windows::handle_routing_rules(session, msg, cmd, engine)],
@@ -4356,6 +4357,24 @@ fn extract_addr_msg_v4(m: &M2Message) -> Option<(String, Option<u8>)> {
     None
 }
 
+/// WinBox route kind (`0x112`) for a route. WinBox derives the protocol letter of the flags
+/// column from it: 1 = none, 2 = connect (`C`), 3 = static (`S`), 4 = RIP (`r`),
+/// 6 = OSPF (`o`), 8 = BGP (`b`), 10 = DHCP (`d`).
+pub(crate) fn route_kind_code(protocol: &str, dynamic: bool) -> u32 {
+    match protocol {
+        "connect" => 2,
+        "static" => 3,
+        "rip" => 4,
+        "ospf" => 6,
+        "bgp" => 8,
+        "dhcp" => 10,
+        // Dynamic route of an origin WinBox has no letter for: plain dynamic.
+        _ if dynamic => 1,
+        // Routes configured through OpenROS carry no protocol label.
+        _ => 3,
+    }
+}
+
 fn handle_ip_routes<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -4367,7 +4386,7 @@ fn handle_ip_routes<B: SystemBackend>(
         o.add_u32(STD_ID, stable_obj_id(&r.id));
         o.add_u32(0x81, 2); // rtype = 2 (IPv4 route)
         o.add_u32(0x22, if r.disabled { 0 } else { 4 }); // active
-        o.add_u32(0x112, if r.dynamic { 2 } else { 3 }); // kind: 2=connected, 3=static
+        o.add_u32(0x112, route_kind_code(&r.protocol, r.dynamic));
         o.add_u32(0x29, 1); // AFI = ip
         o.add_u32(0x4F, 1); // Routing Table = main (id=1)
         o.add_u32(0x10C, 30); // scope
@@ -5523,6 +5542,51 @@ fn handle_gui_transfer<B: SystemBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_filter_chain_dropdown_lists_rule_and_bgp_chains() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        {
+            let mut g = engine.lock().unwrap();
+            let mut rule = BTreeMap::new();
+            rule.insert("chain".to_string(), "RTBH-IN".to_string());
+            rule.insert("rule".to_string(), "set blackhole yes; accept;".to_string());
+            g.add_generic_entry("routing/filter/rule", rule).unwrap();
+            let mut conn = BTreeMap::new();
+            conn.insert("name".to_string(), "peer1".to_string());
+            conn.insert("input-filter".to_string(), "RTBH-IN".to_string());
+            conn.insert("output-filter".to_string(), "export-out".to_string());
+            g.add_generic_entry("routing/bgp/connection", conn).unwrap();
+        }
+        let mut session = SessionState::new("admin".into());
+        let mut req = M2Message::new();
+        req.add_u32_array(SYS_TO, vec![44, 80]);
+        req.add_u32(SYS_CMD, STD_LIST);
+        let rep = dispatch_message(&mut session, &req, &engine);
+        let mut names = Vec::new();
+        for (_, v) in &rep[0].fields {
+            if let crate::m2::M2Value::MsgArray(arr) = v {
+                names.extend(arr.iter().filter_map(|m| m.get_text(STD_NAME)));
+            }
+        }
+        names.sort();
+        assert_eq!(names, vec!["RTBH-IN".to_string(), "export-out".to_string()]);
+    }
+
+    #[test]
+    fn route_kind_matches_winbox_protocol_letters() {
+        assert_eq!(route_kind_code("bgp", true), 8);
+        assert_eq!(route_kind_code("connect", true), 2);
+        assert_eq!(route_kind_code("dhcp", true), 10);
+        assert_eq!(route_kind_code("ospf", true), 6);
+        assert_eq!(route_kind_code("rip", true), 4);
+        assert_eq!(route_kind_code("static", false), 3);
+        // Routes configured through OpenROS have no protocol label and stay static.
+        assert_eq!(route_kind_code("", false), 3);
+        // Unknown dynamic origins are plain dynamic, not "connected".
+        assert_eq!(route_kind_code("dynamic", true), 1);
+    }
+
     use crate::ecsrp5::{
         ec_add, ec_mul, ec_neg, gen_stream_keys, generator_g, lift_x, password_validator_priv,
         redp1, to_montgomery,
