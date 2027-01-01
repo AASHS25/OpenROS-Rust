@@ -443,10 +443,7 @@ fn compile_time_match(raw: &str, state: &StateSnapshot) -> Result<String, String
             }
         }
         if !idx.is_empty() && idx.len() < 7 {
-            let names: Vec<String> = idx
-                .iter()
-                .map(|i| format!("\"{}\"", DAYS[*i].1))
-                .collect();
+            let names: Vec<String> = idx.iter().map(|i| format!("\"{}\"", DAYS[*i].1)).collect();
             out.push_str(&format!(" meta day {{ {} }}", names.join(", ")));
         }
     }
@@ -483,7 +480,12 @@ fn compile_rule_expr(
         }
         terms.push(format_ct_state(cs)?);
     }
-    if let Some(window) = rule.params.get("time").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(window) = rule
+        .params
+        .get("time")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         let window_expr = compile_time_match(window, state)?;
         if !window_expr.is_empty() {
             terms.push(window_expr);
@@ -906,7 +908,12 @@ fn render_nftables_inner(
                 r.id
             ));
         }
-        if let Some(list) = r.params.get("address-list").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(list) = r
+            .params
+            .get("address-list")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             let sid = address_list_set_name(list)?;
             let timeout = match r.params.get("address-list-timeout").map(|s| s.trim()) {
                 None | Some("") => Some("30m".to_string()),
@@ -2255,11 +2262,19 @@ mod tests {
         let state = clock_state("Asia/Jakarta");
         let out = compile_time_match("7h40m-23h,sun,mon,tue,wed,thu,fri,sat", &state).unwrap();
         assert!(out.starts_with("meta hour \"00:40\"-16:00"), "{out}");
-        assert!(!out.contains("meta day"), "all 7 days must not filter: {out}");
+        assert!(
+            !out.contains("meta day"),
+            "all 7 days must not filter: {out}"
+        );
 
         let out = compile_time_match("8h-17h,mon-fri", &state).unwrap();
         assert!(out.contains("meta hour \"01:00\"-10:00"), "{out}");
-        assert!(out.contains("meta day { \"Monday\", \"Tuesday\", \"Wednesday\", \"Thursday\", \"Friday\" }"), "{out}");
+        assert!(
+            out.contains(
+                "meta day { \"Monday\", \"Tuesday\", \"Wednesday\", \"Thursday\", \"Friday\" }"
+            ),
+            "{out}"
+        );
 
         let out = compile_time_match("08:30:00-20:00:00,mon", &state).unwrap();
         assert!(out.contains("meta hour \"01:30\"-13:00"), "{out}");
@@ -2304,7 +2319,8 @@ mod tests {
             comment: String::new(),
         };
         rule.params.insert("address-list".into(), "Kantor".into());
-        rule.params.insert("address-list-timeout".into(), "1d".into());
+        rule.params
+            .insert("address-list-timeout".into(), "1d".into());
         rule.params.insert("protocol".into(), "tcp".into());
         rule.params.insert("dst-port".into(), "8443".into());
         let mut state = backend.snapshot();
@@ -2337,12 +2353,17 @@ mod tests {
         };
         rule.params.insert("protocol".into(), "tcp".into());
         rule.params.insert("dst-port".into(), "8443".into());
-        rule.params.insert("src-address-list".into(), "Kantor".into());
-        rule.params.insert("to-addresses".into(), "192.168.100.12".into());
+        rule.params
+            .insert("src-address-list".into(), "Kantor".into());
+        rule.params
+            .insert("to-addresses".into(), "192.168.100.12".into());
         rule.params.insert("to-ports".into(), "3389".into());
         state.firewall_rules.push(rule);
         let out = render_nftables(&state).unwrap();
         let nat_table = out.split("table ip openros_nat {").nth(1).unwrap();
-        assert!(nat_table.contains("set addr_") && nat_table.contains("203.0.113.0/24"), "{nat_table}");
+        assert!(
+            nat_table.contains("set addr_") && nat_table.contains("203.0.113.0/24"),
+            "{nat_table}"
+        );
     }
 }
